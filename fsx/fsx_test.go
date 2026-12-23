@@ -1,0 +1,164 @@
+package fsx
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/fastabc/fastkit/iox"
+)
+
+func TestWriteFileAtomic(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "sub", "data.txt")
+	if err := WriteFileAtomic(dst, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("got %q, want %q", got, "hello")
+	}
+}
+
+func TestAcquireLock(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "state.lock")
+	l1, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock 1: %v", err)
+	}
+	if _, err := AcquireLock(lockPath); !errors.Is(err, ErrLocked) {
+		t.Fatalf("AcquireLock 2 err = %v, want ErrLocked", err)
+	}
+	if err := l1.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	l2, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock 3 after release: %v", err)
+	}
+	_ = l2.Release()
+}
+
+func TestRootsCheck(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	roots, err := NewRoots([]string{root})
+	if err != nil {
+		t.Fatalf("NewRoots: %v", err)
+	}
+	inside := filepath.Join(root, "nested", "file.json")
+	if _, err := roots.Check(inside); err != nil {
+		t.Fatalf("Check inside: %v", err)
+	}
+	if _, err := roots.Check(filepath.Join(outside, "secret.txt")); err == nil {
+		t.Fatal("expected error for path outside root")
+	}
+	link := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := roots.Check(filepath.Join(link, "secret.txt")); err == nil {
+		t.Fatal("expected error for symlink escape")
+	}
+}
+
+func TestWriteFileAtomicWithOptionsAndStage(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "state.json")
+	res, err := WriteFileAtomicWithOptions(dst, []byte(`{"v":1}`), WriteOptions{
+		Perm:     0o600,
+		SyncFile: true,
+		SyncDir:  true,
+	})
+	if err != nil || !res.Renamed {
+		t.Fatalf("WriteFileAtomicWithOptions = (%+v, %v)", res, err)
+	}
+	staged, err := StageFileAtomic(dst, []byte(`{"v":2}`), WriteOptions{Perm: 0o600, SyncFile: true})
+	if err != nil {
+		t.Fatalf("StageFileAtomic: %v", err)
+	}
+	tmpPath := staged.TempPath()
+	if _, err := os.Stat(tmpPath); err != nil {
+		t.Fatalf("staged temp missing: %v", err)
+	}
+	// Discarding before Commit must leave original intact and delete temp file.
+	staged.Discard()
+	if _, err := os.Stat(tmpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temp file not cleaned: %v", err)
+	}
+	got, _ := os.ReadFile(dst)
+	if string(got) != `{"v":1}` {
+		t.Fatalf("destination mutated on discard: %q", got)
+	}
+}
+
+func TestAcquireDirLockAndContext(t *testing.T) {
+	dir := t.TempDir()
+	dl, err := AcquireDirLock(dir)
+	if err != nil {
+		t.Fatalf("AcquireDirLock 1: %v", err)
+	}
+	if _, err := AcquireDirLock(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("AcquireDirLock 2 = %v, want ErrLocked", err)
+	}
+	_ = dl.Release()
+
+	lockPath := filepath.Join(dir, "ctx.lock")
+	l1, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := AcquireLockContext(ctx, lockPath, 10*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AcquireLockContext timeout = %v, want DeadlineExceeded", err)
+	}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		_ = l1.Release()
+	}()
+	l2, err := AcquireLockContext(context.Background(), lockPath, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("AcquireLockContext retry: %v", err)
+	}
+	_ = l2.Release()
+}
+
+func TestOpenRootAndReadFileWithin(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "ok.txt"), []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := NewRoots([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := roots.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	_ = r.Close()
+	if _, err := roots.OpenRoot(outside); err == nil {
+		t.Fatal("expected OpenRoot outside rejection")
+	}
+	got, err := ReadFileWithin(root, "ok.txt", 5)
+	if err != nil || string(got) != "12345" {
+		t.Fatalf("ReadFileWithin = (%q, %v)", got, err)
+	}
+	if _, err := ReadFileWithin(root, "ok.txt", 4); !errors.Is(err, iox.ErrLimitExceeded) {
+		t.Fatalf("ReadFileWithin limit = %v, want ErrLimitExceeded", err)
+	}
+	if _, err := ReadFileWithin(root, ".", 16); err == nil {
+		t.Fatal("expected directory rejection")
+	}
+}

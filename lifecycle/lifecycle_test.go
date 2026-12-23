@@ -1,0 +1,123 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestShutdownRunsOnceAndTracksPhase(t *testing.T) {
+	var s Shutdown
+	var runs atomic.Int32
+	gate := make(chan struct{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	err := s.Wait(ctx, func(progress func(string)) error {
+		runs.Add(1)
+		progress("draining connections")
+		<-gate
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "draining connections") {
+		t.Fatalf("expected timeout with phase, got: %v", err)
+	}
+	close(gate)
+	if err := s.Wait(context.Background(), func(func(string)) error {
+		runs.Add(1)
+		return errors.New("must not run")
+	}); err != nil {
+		t.Fatalf("second Wait err = %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("cleanup ran %d times, want 1", runs.Load())
+	}
+}
+
+func TestTwoPhaseSwapAndRollback(t *testing.T) {
+	var drained, closed atomic.Int32
+	tp := NewTwoPhase(
+		func(_ context.Context, next *int) error {
+			if *next < 0 {
+				return errors.New("bad next")
+			}
+			return nil
+		},
+		func(_ context.Context, _ *int) error {
+			drained.Add(1)
+			return nil
+		},
+		func(_ *int) error {
+			closed.Add(1)
+			return nil
+		},
+	)
+	v1, v2, bad := 1, 2, -1
+	if err := tp.Swap(context.Background(), &v1, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := tp.Swap(context.Background(), &bad, time.Second); err == nil {
+		t.Fatal("expected prepare error")
+	}
+	if *tp.Current() != 1 {
+		t.Fatalf("current = %d, want 1", *tp.Current())
+	}
+	if err := tp.Swap(context.Background(), &v2, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for (drained.Load() == 0 || closed.Load() == 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if drained.Load() != 1 || closed.Load() != 1 || *tp.Current() != 2 {
+		t.Fatalf("drained=%d closed=%d current=%d", drained.Load(), closed.Load(), *tp.Current())
+	}
+}
+
+func TestRunPeriodicWakeAndPanicSafe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wake := make(chan struct{}, 1)
+	var runs atomic.Int32
+	var errs atomic.Int32
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		RunPeriodic(ctx, PeriodicOptions{
+			Every: time.Hour,
+			Wake:  wake,
+			OnError: func(err error) {
+				if strings.Contains(err.Error(), "secret-panic") {
+					t.Errorf("panic value leaked: %v", err)
+				}
+				errs.Add(1)
+			},
+		}, func(context.Context) error {
+			if runs.Add(1) == 1 {
+				panic("secret-panic")
+			}
+			cancel()
+			return nil
+		})
+	}()
+
+	wake <- struct{}{}
+	time.Sleep(20 * time.Millisecond)
+	wake <- struct{}{}
+	<-done
+	if runs.Load() != 2 || errs.Load() != 1 {
+		t.Fatalf("runs=%d errs=%d, want 2/1", runs.Load(), errs.Load())
+	}
+}
+
+func TestSignalContextCancel(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, stop := SignalContext(parent)
+	defer stop()
+	cancelParent()
+	<-ctx.Done()
+}
