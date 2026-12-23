@@ -62,6 +62,7 @@ func TestSPAHandlerPrecompressedETagSharedAndIsolation(t *testing.T) {
 		t.Fatal("missing ETag")
 	}
 	req304 := httptest.NewRequest(http.MethodGet, "/console/assets/app.js", nil)
+	req304.Header.Set("Accept-Encoding", "gzip")
 	req304.Header.Set("If-None-Match", etag)
 	rec304 := httptest.NewRecorder()
 	h.ServeHTTP(rec304, req304)
@@ -138,5 +139,37 @@ func TestModuleBundleAndLoopbackProxy(t *testing.T) {
 	ph.ServeHTTP(pr, httptest.NewRequest(http.MethodGet, "/", nil))
 	if pr.Code != http.StatusOK || pr.Body.String() != "vite-ok" {
 		t.Fatalf("dev proxy = (%d, %q)", pr.Code, pr.Body.String())
+	}
+}
+
+func TestVariantETags(t *testing.T) {
+	files := fstest.MapFS{"app.js.gz": {Data: gzipBytes(t, []byte("hello"))}}
+	app, err := NewHandler(files, Options{Precompressed: true, EnableETag: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := NewModuleBundleHandler(ModuleBundleOptions{
+		Precompressed:  true,
+		EnableETag:     true,
+		AllowedModules: func() map[string]fs.FS { return map[string]fs.FS{"mod": files} },
+	})
+	for path, h := range map[string]http.Handler{"/app.js": app, "/mod/app.js": mod} {
+		get := func(enc, tag string, want int) string {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Accept-Encoding", enc)
+			req.Header.Set("If-None-Match", tag)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != want || rec.Header().Get("Vary") != "Accept-Encoding" || rec.Header().Get("ETag") == "" {
+				t.Errorf("%s %s: got %d, want %d, %v", path, enc, rec.Code, want, rec.Header())
+			}
+			return rec.Header().Get("ETag")
+		}
+		plain := get("identity", "", 200)
+		gz := get("gzip", plain, 200)
+		get("gzip", gz, 304)
+		get("identity", gz, 200)
+		get("gzip;q=0", plain, 304)
 	}
 }

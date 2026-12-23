@@ -372,15 +372,24 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, clea
 	} else if ct := contentTypeForPath(cleanPath); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	useGzip := acceptsGzip(r)
+	if useGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
 	if etag != "" {
+		// Both variants are derived from the same compressed file.
+		variant := "identity"
+		if useGzip {
+			variant = "gzip"
+		}
+		etag = strings.TrimSuffix(etag, `"`) + "-" + variant + `"`
 		w.Header().Set("ETag", etag)
 		if matchETag(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return true
 		}
 	}
-	if acceptsGzip(r) {
-		w.Header().Set("Content-Encoding", "gzip")
+	if useGzip {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {

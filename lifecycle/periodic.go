@@ -66,7 +66,11 @@ func RunPeriodic(ctx context.Context, opts PeriodicOptions, run func(context.Con
 		select {
 		case <-ctx.Done():
 			return
-		case <-opts.Wake:
+		case _, ok := <-opts.Wake:
+			if !ok {
+				opts.Wake = nil
+				continue
+			}
 			if !timer.Stop() {
 				select {
 				case <-timer.C:

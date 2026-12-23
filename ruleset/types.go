@@ -29,7 +29,7 @@ type ParseOptions struct {
 	// Strict rejects unsupported directives (such as GEOIP, PROCESS-NAME,
 	// domain_regex, logical, invert) instead of skipping them.
 	Strict bool
-	// AllowKeywords permits DOMAIN-KEYWORD / domain_keyword entries.
+	// AllowKeywords permits host_keywords, DOMAIN-KEYWORD and domain_keyword entries.
 	// When false, keyword entries are treated as unsupported.
 	AllowKeywords bool
 	// MaxKeywords caps the number of keyword entries when AllowKeywords is true.

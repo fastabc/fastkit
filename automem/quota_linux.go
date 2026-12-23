@@ -32,21 +32,7 @@ func newPlatformHostAvailReader(quota Quota) func() (uint64, bool) {
 	}
 }
 
-func newPlatformOSUsageReader(quota Quota) func() (workingSet, totalRSS uint64) {
-	if quota.IsCgroup() && quota.UsageFile != "" {
-		usageFile := quota.UsageFile
-		statFile := quota.StatFile
-		inactiveKey := "inactive_file"
-		if quota.Source == SourceCgroupV1 {
-			inactiveKey = "total_inactive_file"
-		}
-		return func() (uint64, uint64) {
-			if ws, total, ok := readCgroupWorkingSetZeroAlloc(usageFile, statFile, inactiveKey); ok {
-				return ws, total
-			}
-			return 0, 0
-		}
-	}
+func newPlatformOSUsageReader(Quota) func() (workingSet, totalRSS uint64) {
 	pageSize := int64(os.Getpagesize())
 	const statmPath = "/proc/self/statm"
 	return func() (uint64, uint64) {

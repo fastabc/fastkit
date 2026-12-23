@@ -76,7 +76,7 @@ func TestWriteFileAtomicWithOptionsAndStage(t *testing.T) {
 		SyncFile: true,
 		SyncDir:  true,
 	})
-	if err != nil || !res.Renamed {
+	if !res.Renamed || !errors.Is(err, wantSyncDirErr) {
 		t.Fatalf("WriteFileAtomicWithOptions = (%+v, %v)", res, err)
 	}
 	staged, err := StageFileAtomic(dst, []byte(`{"v":2}`), WriteOptions{Perm: 0o600, SyncFile: true})
@@ -160,5 +160,49 @@ func TestOpenRootAndReadFileWithin(t *testing.T) {
 	}
 	if _, err := ReadFileWithin(root, ".", 16); err == nil {
 		t.Fatal("expected directory rejection")
+	}
+}
+
+func TestOpenRootRejectsReplacedRoot(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "allowed")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := NewRoots([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, filepath.Join(parent, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := roots.OpenRoot(filepath.Join(dir, "nested")); err == nil {
+		r.Close()
+		t.Fatal("new directory reused trusted name")
+	}
+}
+
+func TestOpenRootDescendant(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := NewRoots([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nested", filepath.Join(dir, "alias")); err != nil {
+		t.Skip(err)
+	}
+	r, err := roots.OpenRoot(filepath.Join(dir, "alias"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Open(".."); err == nil {
+		t.Fatal("opened parent")
 	}
 }

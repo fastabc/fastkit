@@ -2,6 +2,8 @@
 
 package fsx
 
+import "errors"
+
 func syncDir(string) error {
-	return nil
+	return errors.ErrUnsupported
 }

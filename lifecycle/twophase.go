@@ -115,7 +115,9 @@ func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration, start t
 		t.recordResult("ok_initial", time.Since(start), 0)
 		return
 	}
-	go t.drainOld(old, drainTimeout)
+	if old != next {
+		go t.drainOld(old, drainTimeout)
+	}
 	t.recordResult("ok", time.Since(start), 0)
 }
 

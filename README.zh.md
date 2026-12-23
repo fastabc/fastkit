@@ -51,7 +51,16 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 | 子模块 | 依赖 | 职责说明 |
 | --- | --- | --- |
-| `automem/sysprobe` | `fastkit`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（Jetsam）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `automem/sysprobe` | `fastkit v0.1.0-alpha.1`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+
+## 调用约定
+
+- `FormatAuto` 遇到以 `{` 开头的无效 JSON 会报错，识别 Clash 时会检查后续指令。所有格式的关键词都需显式启用，默认上限为 256。非严格模式会整条跳过无效的 sing-box 规则。
+- `NewHTTPClient` 每次发送前都会校验 URL，包括首跳和复用连接。请通过 `client.CloseIdleConnections()` 释放空闲连接，避免将 `client.Transport` 断言为 `*http.Transport`。单独使用 `NewTransport` 时需自行逐次调用 `ValidateURL`。NAT64 外层和内嵌地址均受拒绝列表约束。
+- 裸 IPv6 地址按完整主机处理，带端口时请写成 `[地址]:端口`。可信代理的 IPv4 映射前缀在掩码长度至少为 96 位时按 IPv4 匹配。预压缩资源的 gzip 和原文使用不同的强 ETag。
+- 受信目录被替换后需要重新创建 `Roots`。`Roots.OpenRoot` 会核对目录身份。Unix 上 `ReadFileWithin` 会直接拒绝没有写入方的 FIFO。
+- `RunPeriodic` 的 `Wake` 关闭后仍按定时器运行。`TwoPhase` 重复发布当前指针时不会回收该对象。`Semaphore.Acquire` 在取消或监控进入危险水位时结束等待。
+- `Quota.CgroupRoot` 限定祖先检查范围，构造 `Quota` 时请使用具名字段。`UsageBytes` 保留叶子用量，`AvailBytes` 取各层最小余量。默认监控的 `UsagePct` 取各层最高压力，自定义 `ReadOSUsed` 会替代层级采样。`Read*ZeroAlloc` 使用固定缓冲区解析，打开文件仍可能分配内存。
 
 ## 快速示例
 
@@ -59,7 +68,8 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 ```go
 rs, rep, err := ruleset.Parse(reader, ruleset.FormatAuto, ruleset.ParseOptions{
-    Strict: true,
+    Strict:        true,
+    AllowKeywords: false, // 含关键词的规则将触发错误
 })
 if err != nil {
     return err
@@ -96,7 +106,8 @@ res, err := fsx.WriteFileAtomicWithOptions(path, data, fsx.WriteOptions{
     SyncDir:  true,
 })
 if err != nil {
-    // 若 res.Renamed 为 true，说明新文件已替换生效，仅父目录 fsync 失败
+    // res.Renamed 为 true 时新文件已可见，父目录同步未完成。
+    // 非 Unix 平台可用 errors.Is(err, errors.ErrUnsupported) 判断不支持目录同步。
     return fmt.Errorf("write failed (renamed=%v): %w", res.Renamed, err)
 }
 ```
@@ -124,6 +135,15 @@ plain, err := box.Open(env, []byte("scope:a"))
 // sysprobe.Enable()
 
 result := automem.AutoTune(automem.WithSystemRatio(0))
+_ = result
+```
+
+iOS 探针只报告系统内存。扩展进程已知自身预算时，可改用宿主提供的字节数。
+
+```go
+result := automem.AutoTune(automem.WithProvider(func() automem.Quota {
+    return automem.Quota{Source: automem.SourceJetsam, LimitBytes: budgetBytes}
+}))
 _ = result
 ```
 

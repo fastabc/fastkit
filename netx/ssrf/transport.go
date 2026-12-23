@@ -16,9 +16,14 @@ const (
 )
 
 // NewTransport builds an *http.Transport with DNS-rebinding-safe dialing,
-// disabled environment HTTP proxies, and TLS >= 1.2.
+// disabled environment HTTP proxies, and TLS >= 1.2. Callers of this low-level
+// transport must validate URLs separately or use NewHTTPClient.
 func NewTransport(policy Policy) *http.Transport {
-	dialer := NewDialer(policy)
+	return newTransport(NewDialer(policy))
+}
+
+func newTransport(dialer *SafeDialer) *http.Transport {
+	policy := dialer.policy
 	maxIdle := policy.MaxIdleConns
 	if maxIdle <= 0 {
 		maxIdle = defaultMaxIdleConns
@@ -52,7 +57,22 @@ func NewTransport(policy Policy) *http.Transport {
 	}
 }
 
-// NewHTTPClient builds an *http.Client backed by NewTransport. When
+type validatingTransport struct {
+	*http.Transport
+	policy Policy
+}
+
+func (t *validatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := ValidateURL(req.URL.String(), t.policy); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.Transport.RoundTrip(req)
+}
+
+// NewHTTPClient validates the URL before every request, including the first. When
 // policy.MaxRedirects <= 0 (default), all HTTP redirects are blocked. When
 // MaxRedirects > 0, each redirect destination URL is re-validated against policy.
 func NewHTTPClient(policy Policy) *http.Client {
@@ -60,10 +80,12 @@ func NewHTTPClient(policy Policy) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
+	dialer := NewDialer(policy)
+	policy = dialer.policy
 	maxRedir := policy.MaxRedirects
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: NewTransport(policy),
+		Transport: &validatingTransport{Transport: newTransport(dialer), policy: policy},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if maxRedir <= 0 || len(via) > maxRedir {
 				return ErrRedirectBlocked

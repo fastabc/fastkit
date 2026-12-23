@@ -31,7 +31,7 @@ func Parse(r io.Reader, format Format, opts ParseOptions) (*RuleSet, *ParseRepor
 	}
 	switch format {
 	case FormatCanonicalJSON:
-		return parseCanonicalJSON(data)
+		return parseCanonicalJSON(data, opts)
 	case FormatSingBox:
 		return parseSingBoxJSON(data, opts)
 	case FormatClashDomain, FormatClashIPCIDR, FormatClashClassical:
@@ -41,7 +41,7 @@ func Parse(r io.Reader, format Format, opts ParseOptions) (*RuleSet, *ParseRepor
 	}
 }
 
-func parseCanonicalJSON(data []byte) (*RuleSet, *ParseReport, error) {
+func parseCanonicalJSON(data []byte, opts ParseOptions) (*RuleSet, *ParseReport, error) {
 	var raw struct {
 		Name          string   `json:"name,omitempty"`
 		HostExact     []string `json:"host_exact,omitempty"`
@@ -49,29 +49,38 @@ func parseCanonicalJSON(data []byte) (*RuleSet, *ParseReport, error) {
 		HostKeywords  []string `json:"host_keywords,omitempty"`
 		IPCIDRs       []string `json:"ip_cidrs,omitempty"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
+	if err := decodeStrictJSON(data, &raw); err != nil {
 		return nil, nil, fmt.Errorf("ruleset: decode canonical json: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, nil, fmt.Errorf("ruleset: decode canonical json: unexpected trailing data")
 	}
 	rs := &RuleSet{Name: raw.Name}
 	rep := &ParseReport{Format: FormatCanonicalJSON}
-	for _, h := range raw.HostExact {
-		if rs.AddHostExact(h) {
-			rep.Added++
-		}
-	}
-	for _, h := range raw.HostSubdomain {
-		if rs.AddHostSubdomain(h) {
-			rep.Added++
-		}
-	}
-	for _, kw := range raw.HostKeywords {
-		if rs.AddHostKeyword(kw) {
-			rep.Added++
+	for _, field := range []struct {
+		name   string
+		values []string
+		add    func(string) bool
+	}{
+		{"host_exact", raw.HostExact, rs.AddHostExact},
+		{"host_subdomain", raw.HostSubdomain, rs.AddHostSubdomain},
+		{"host_keywords", raw.HostKeywords, rs.AddHostKeyword},
+	} {
+		for i, value := range field.values {
+			var reason string
+			switch {
+			case field.name == "host_keywords" && !opts.AllowKeywords:
+				reason = "keywords disabled"
+			case field.name == "host_keywords" && len(rs.HostKeywords) >= opts.maxKeywords():
+				reason = fmt.Sprintf("keyword limit (%d) exceeded", opts.maxKeywords())
+			case !field.add(value):
+				reason = "invalid entry"
+			default:
+				rep.Added++
+				continue
+			}
+			msg := fmt.Sprintf("%s[%d]: %s", field.name, i, reason)
+			if opts.Strict {
+				return nil, nil, fmt.Errorf("ruleset: %s", msg)
+			}
+			rep.Skipped = append(rep.Skipped, SkippedRule{Raw: value, Reason: msg})
 		}
 	}
 	for _, c := range raw.IPCIDRs {
@@ -94,12 +103,13 @@ func detectFormat(data []byte) Format {
 			if _, hasVer := probe["version"]; hasVer {
 				return FormatSingBox
 			}
-			return FormatCanonicalJSON
 		}
+		// Malformed objects must reach a JSON decoder, never a line parser.
+		return FormatCanonicalJSON
 	}
 
 	sc := bufio.NewScanner(bytes.NewReader(trimmed))
-	hasComma := false
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	ipCount := 0
 	domainCount := 0
 	for sc.Scan() {
@@ -115,8 +125,7 @@ func detectFormat(data []byte) Format {
 			continue
 		}
 		if strings.IndexByte(line, ',') >= 0 {
-			hasComma = true
-			break
+			return FormatClashClassical
 		}
 		if _, err := netip.ParsePrefix(line); err == nil {
 			ipCount++
@@ -125,14 +134,11 @@ func detectFormat(data []byte) Format {
 		} else {
 			domainCount++
 		}
-		if ipCount+domainCount >= 16 {
-			break
+		if ipCount > 0 && domainCount > 0 {
+			return FormatClashClassical
 		}
 	}
-	if hasComma {
-		return FormatClashClassical
-	}
-	if ipCount > 0 && domainCount == 0 {
+	if ipCount > 0 {
 		return FormatClashIPCIDR
 	}
 	return FormatClashDomain

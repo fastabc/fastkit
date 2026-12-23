@@ -298,19 +298,28 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.monitor != nil && s.monitor.IsDanger() {
 		return ErrMemoryDanger
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-s.monitor.dangerSignal():
+		return ErrMemoryDanger
 	case s.tokens <- struct{}{}:
-		if s.monitor != nil && s.monitor.IsDanger() {
-			<-s.tokens
-			return ErrMemoryDanger
-		}
-		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		s.Release()
+		return err
+	}
+	if s.monitor != nil && s.monitor.IsDanger() {
+		s.Release()
+		return ErrMemoryDanger
+	}
+	return nil
 }
 
 // InFlight returns the number of currently held semaphore tokens.

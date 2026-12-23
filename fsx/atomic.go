@@ -93,7 +93,8 @@ func (s *StagedFile) TempPath() string {
 
 // Commit atomically replaces the destination path with the staged file. If
 // SyncDir was enabled and fails after rename succeeds, WriteResult.Renamed is
-// true so callers know the new file is already visible on disk.
+// true so callers know the new file is already visible on disk. Platforms
+// without directory sync return an error wrapping errors.ErrUnsupported.
 func (s *StagedFile) Commit() (WriteResult, error) {
 	if s == nil || s.tmp == "" {
 		return WriteResult{}, os.ErrClosed

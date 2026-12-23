@@ -51,7 +51,16 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 | Submodule | Dependencies | Summary |
 | --- | --- | --- |
-| `automem/sysprobe` | `fastkit`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (Jetsam), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `automem/sysprobe` | `fastkit v0.1.0-alpha.1`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+
+## Usage notes
+
+- `FormatAuto` rejects malformed JSON starting with `{` and checks for later Clash directives. Keywords require explicit opt-in across formats and default to a limit of 256. Non-strict import skips an invalid sing-box rule as a whole.
+- `NewHTTPClient` checks the URL on every request, including the first and those sent over reused connections. Use `client.CloseIdleConnections()` and avoid asserting `client.Transport` to `*http.Transport`. When using `NewTransport` directly, call `ValidateURL` for each request. Deny lists apply to both the NAT64 address and the embedded IPv4 address.
+- Bare IPv6 literals stay intact. Use `[address]:port` to specify a port. Trusted proxies match IPv4-mapped prefixes of at least 96 bits as IPv4. Precompressed assets use separate strong ETags for gzip and identity responses.
+- Recreate `Roots` after replacing an allowed directory. `Roots.OpenRoot` checks its identity. On Unix, `ReadFileWithin` rejects FIFOs without waiting for a writer.
+- `RunPeriodic` keeps its timer after `Wake` closes. Republishing the current pointer through `TwoPhase` leaves it active. `Semaphore.Acquire` stops waiting on cancellation or a transition into memory danger.
+- `Quota.CgroupRoot` bounds ancestor checks. Use keyed `Quota` literals. `UsageBytes` tracks the leaf and `AvailBytes` takes the minimum headroom across levels. By default, `UsagePct` tracks the highest pressure across levels. Supplying `ReadOSUsed` replaces hierarchical sampling. The `Read*ZeroAlloc` functions parse in fixed buffers. Opening files can still allocate.
 
 ## Quick Examples
 
@@ -59,7 +68,8 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 ```go
 rs, rep, err := ruleset.Parse(reader, ruleset.FormatAuto, ruleset.ParseOptions{
-    Strict: true,
+    Strict:        true,
+    AllowKeywords: false, // reject rules containing keywords
 })
 if err != nil {
     return err
@@ -96,8 +106,8 @@ res, err := fsx.WriteFileAtomicWithOptions(path, data, fsx.WriteOptions{
     SyncDir:  true,
 })
 if err != nil {
-    // When res.Renamed is true, the new file is already visible on disk
-    // and only the parent directory fsync failed.
+    // If res.Renamed is true, the file is visible and directory sync failed.
+    // On non-Unix platforms, errors.Is(err, errors.ErrUnsupported) detects missing sync support.
     return fmt.Errorf("write failed (renamed=%v): %w", res.Renamed, err)
 }
 ```
@@ -126,6 +136,15 @@ plain, err := box.Open(env, []byte("scope:a"))
 // sysprobe.Enable()
 
 result := automem.AutoTune(automem.WithSystemRatio(0))
+_ = result
+```
+
+The iOS probe reports system memory. An extension with a known process budget can supply the host-provided byte limit directly.
+
+```go
+result := automem.AutoTune(automem.WithProvider(func() automem.Quota {
+    return automem.Quota{Source: automem.SourceJetsam, LimitBytes: budgetBytes}
+}))
 _ = result
 ```
 

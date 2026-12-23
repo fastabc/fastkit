@@ -107,3 +107,23 @@ func BenchmarkTrustedProxyClientAddr(b *testing.B) {
 		_ = m.ClientAddr(remote, h)
 	}
 }
+
+func TestMappedTrustedProxy(t *testing.T) {
+	hdr := http.Header{"X-Forwarded-For": {"198.51.100.11"}}
+	for _, entry := range []string{"::ffff:192.0.2.0/120", "192.0.2.0/24", "::ffff:192.0.2.4"} {
+		m, err := NewTrustedProxyMatcher([]string{entry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, peer := range []string{"192.0.2.4", "::ffff:192.0.2.4"} {
+			addr := netip.MustParseAddr(peer)
+			if !m.Trusts(addr) || m.ClientAddr(addr, hdr).String() != "198.51.100.11" {
+				t.Errorf("failed for %s via %s", peer, entry)
+			}
+		}
+	}
+	m, err := NewTrustedProxyMatcher([]string{"::ffff:192.0.2.0/80"})
+	if err != nil || m.Trusts(netip.MustParseAddr("192.0.2.4")) || !m.Trusts(netip.MustParseAddr("::1")) {
+		t.Errorf("short prefix: %v", err)
+	}
+}

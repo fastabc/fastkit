@@ -125,15 +125,15 @@ func ValidateAddr(ip netip.Addr, policy Policy, explicitLoopback bool) error {
 	rawIP := ip
 	ip = ip.Unmap()
 
+	// Explicit DenyCIDRs always win (checking both unmapped and original forms).
+	if prefixMatches(policy.DenyCIDRs, ip) || (rawIP != ip && prefixMatches(policy.DenyCIDRs, rawIP)) {
+		return fmt.Errorf("%w: address %s matches deny CIDR", ErrBlockedDestination, ip)
+	}
+	// A translation prefix cannot authorize the embedded destination.
 	if ip.Is6() && (nat64WellKnown.Contains(ip) || nat64Local.Contains(ip)) {
 		b := ip.As16()
 		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		return ValidateAddr(embedded, policy, false)
-	}
-
-	// Explicit DenyCIDRs always win (checking both unmapped and original forms).
-	if prefixMatches(policy.DenyCIDRs, ip) || (rawIP != ip && prefixMatches(policy.DenyCIDRs, rawIP)) {
-		return fmt.Errorf("%w: address %s matches deny CIDR", ErrBlockedDestination, ip)
 	}
 	// Explicit AllowCIDRs bypass built-in default deny rules (never DenyCIDRs or zone checks).
 	if prefixMatches(policy.AllowCIDRs, ip) || (rawIP != ip && prefixMatches(policy.AllowCIDRs, rawIP)) {

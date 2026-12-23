@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -120,4 +121,54 @@ func TestSignalContextCancel(t *testing.T) {
 	defer stop()
 	cancelParent()
 	<-ctx.Done()
+}
+
+func TestClosedWakePreservesSchedule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		wake := make(chan struct{}, 1)
+		wake <- struct{}{}
+		close(wake)
+		start := time.Now()
+		calls := 0
+		RunPeriodic(ctx, PeriodicOptions{Every: time.Hour, Wake: wake}, func(context.Context) error {
+			calls++
+			if calls == 2 {
+				cancel()
+			}
+			return nil
+		})
+		if calls != 2 || time.Since(start) != time.Hour {
+			t.Fatalf("ran %d times in %s", calls, time.Since(start))
+		}
+	})
+}
+
+func TestTwoPhaseRepublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var drained, closed atomic.Int32
+		p := NewTwoPhase[int](nil, func(context.Context, *int) error {
+			drained.Add(1)
+			return nil
+		}, func(*int) error {
+			closed.Add(1)
+			return nil
+		})
+		a, b := 1, 2
+		p.Publish(&a, time.Second)
+		p.Publish(&a, time.Second)
+		if err := p.Swap(context.Background(), &a, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if closed.Load() != 0 || drained.Load() != 0 {
+			t.Fatal("retired current resource")
+		}
+		p.Publish(&b, time.Second)
+		synctest.Wait()
+		if closed.Load() != 1 || drained.Load() != 1 {
+			t.Fatal("expected one retirement")
+		}
+	})
 }

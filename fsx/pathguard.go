@@ -5,21 +5,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/fastabc/fastkit/iox"
 )
 
 // Roots is an immutable set of canonical allowed directories for path traversal
 // protection after resolving symlinks.
-type Roots struct{ values []string }
+type Roots struct{ values []allowedRoot }
+
+type allowedRoot struct {
+	path string
+	info os.FileInfo
+}
 
 // NewRoots validates and canonicalizes allowedRoots.
 func NewRoots(allowedRoots []string) (Roots, error) {
 	if len(allowedRoots) == 0 {
 		return Roots{}, errors.New("fsx: allowed roots are empty")
 	}
-	values := make([]string, 0, len(allowedRoots))
+	values := make([]allowedRoot, 0, len(allowedRoots))
 	for _, raw := range allowedRoots {
 		if !filepath.IsAbs(raw) {
 			return Roots{}, fmt.Errorf("fsx: root %q is not absolute", raw)
@@ -28,14 +32,21 @@ func NewRoots(allowedRoots []string) (Roots, error) {
 		if err != nil {
 			return Roots{}, fmt.Errorf("fsx: resolve root %q: %w", raw, err)
 		}
-		info, err := os.Stat(root)
+		// Capture the ID from a handle. On Windows os.Stat can defer the ID
+		// lookup until SameFile, when the path may name a different directory.
+		f, err := os.OpenFile(root, os.O_RDONLY|nonblock, 0)
+		if err != nil {
+			return Roots{}, fmt.Errorf("fsx: open root %q: %w", raw, err)
+		}
+		info, err := f.Stat()
+		_ = f.Close()
 		if err != nil {
 			return Roots{}, fmt.Errorf("fsx: stat root %q: %w", raw, err)
 		}
 		if !info.IsDir() {
 			return Roots{}, fmt.Errorf("fsx: root %q is not a directory", raw)
 		}
-		values = append(values, root)
+		values = append(values, allowedRoot{root, info})
 	}
 	return Roots{values: values}, nil
 }
@@ -45,42 +56,57 @@ func NewRoots(allowedRoots []string) (Roots, error) {
 // need not exist; its nearest existing ancestor is resolved first. Device files
 // are always rejected.
 func (r Roots) Check(path string) (string, error) {
-	if len(r.values) == 0 {
-		return "", errors.New("fsx: allowed roots are empty")
-	}
-	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("fsx: path %q is not absolute", path)
-	}
-	clean := filepath.Clean(path)
-	resolved, err := resolveExistingAncestor(clean)
+	root, rel, err := r.resolve(path)
 	if err != nil {
-		return "", fmt.Errorf("fsx: resolve %q: %w", path, err)
+		return "", err
 	}
-	allowed := false
-	for _, root := range r.values {
-		rel, relErr := filepath.Rel(root, resolved)
-		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return "", fmt.Errorf("fsx: path %q is outside configured roots", path)
-	}
-	if info, statErr := os.Stat(resolved); statErr == nil && info.Mode()&os.ModeDevice != 0 {
-		return "", fmt.Errorf("fsx: path %q is a device", path)
-	}
-	return resolved, nil
+	return filepath.Join(root.path, rel), nil
 }
 
-// OpenRoot validates dir against the configured allowed roots and opens it as
-// a symlink-confined *os.Root (Go 1.24+) to prevent TOCTOU escapes.
+func (r Roots) resolve(path string) (allowedRoot, string, error) {
+	if len(r.values) == 0 {
+		return allowedRoot{}, "", errors.New("fsx: allowed roots are empty")
+	}
+	if !filepath.IsAbs(path) {
+		return allowedRoot{}, "", fmt.Errorf("fsx: path %q is not absolute", path)
+	}
+	resolved, err := resolveExistingAncestor(filepath.Clean(path))
+	if err != nil {
+		return allowedRoot{}, "", fmt.Errorf("fsx: resolve %q: %w", path, err)
+	}
+	for _, root := range r.values {
+		rel, err := filepath.Rel(root.path, resolved)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		if info, err := os.Stat(resolved); err == nil && info.Mode()&os.ModeDevice != 0 {
+			return allowedRoot{}, "", fmt.Errorf("fsx: path %q is a device", path)
+		}
+		return root, rel, nil
+	}
+	return allowedRoot{}, "", fmt.Errorf("fsx: path %q is outside configured roots", path)
+}
+
+// OpenRoot opens dir relative to the verified allowed directory. Callers
+// must close the returned root. Recreate Roots if a configured root changes.
 func (r Roots) OpenRoot(dir string) (*os.Root, error) {
-	checked, err := r.Check(dir)
+	root, rel, err := r.resolve(dir)
 	if err != nil {
 		return nil, err
 	}
-	return os.OpenRoot(checked)
+	base, err := os.OpenRoot(root.path)
+	if err != nil {
+		return nil, err
+	}
+	defer base.Close()
+	info, err := base.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(root.info, info) {
+		return nil, fmt.Errorf("fsx: allowed root %q changed", root.path)
+	}
+	return base.OpenRoot(rel)
 }
 
 // ReadFileWithin reads a regular file strictly confined inside root using
@@ -96,7 +122,7 @@ func ReadFileWithin(root, name string, maxBytes int64) ([]byte, error) {
 	}
 	defer func() { _ = r.Close() }()
 
-	f, err := r.Open(name)
+	f, err := r.OpenFile(name, os.O_RDONLY|nonblock, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -8,7 +8,7 @@
 //  2. Application primitives: context-aware concurrency semaphores, lock-free
 //     admission gates, byte-level cache budgets, and capacity-capped buffer
 //     pools that discard oversized (>64 KiB) allocations.
-//  3. Real-RSS / container watermark self-protection: periodic zero-alloc
+//  3. Real-RSS / container watermark self-protection: periodic
 //     polling with Normal (<70%), Warning (70%–85%), and Danger (>85% fast-fail)
 //     states, plus automatic atomic pprof heap snapshot capture above 80% usage.
 package automem
@@ -52,20 +52,20 @@ func currentProber() PlatformProber {
 	return nil
 }
 
-// ReadHostMemAvailableZeroAlloc exposes zero-allocation /proc/meminfo polling
-// for platform prober submodules.
+// ReadHostMemAvailableZeroAlloc parses /proc/meminfo in a fixed buffer.
+// Opening the file may allocate.
 func ReadHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
 	return readHostMemAvailableZeroAlloc(meminfoPath)
 }
 
-// ReadCgroupWorkingSetZeroAlloc exposes zero-allocation cgroup working-set
-// polling for platform prober submodules.
+// ReadCgroupWorkingSetZeroAlloc parses cgroup counters in fixed buffers.
+// Opening the files may allocate.
 func ReadCgroupWorkingSetZeroAlloc(usageFile, statFile, inactiveKey string) (workingSet, totalUsage uint64, ok bool) {
 	return readCgroupWorkingSetZeroAlloc(usageFile, statFile, inactiveKey)
 }
 
-// ReadProcSelfPrivateRSSZeroAlloc exposes zero-allocation /proc/self/statm
-// polling for platform prober submodules.
+// ReadProcSelfPrivateRSSZeroAlloc parses /proc/self/statm in a fixed buffer.
+// Opening the file may allocate.
 func ReadProcSelfPrivateRSSZeroAlloc(statmPath string, pageSize int64) (privateBytes, totalRSS uint64, ok bool) {
 	return readProcSelfPrivateRSSZeroAlloc(statmPath, pageSize)
 }
@@ -100,8 +100,9 @@ const (
 
 // Quota describes the memory limit and current usage detected for the process.
 type Quota struct {
-	AvailBytes       int64
-	CgroupPath       string
+	AvailBytes       int64  // smallest available headroom across known cgroup limits
+	CgroupPath       string // leaf containing the process
+	CgroupRoot       string // mount root bounding ancestor pressure checks
 	LimitBytes       int64
 	Source           QuotaSource
 	StatFile         string
@@ -436,42 +437,7 @@ func readCgroupV1Quota(cgroupRoot, relPath string, sysTotal int64) (Quota, bool)
 		v1Base = cgroupRoot
 	}
 
-	var minLimit int64
-	for _, dir := range ancestorDirs(v1Base, leaf) {
-		if lim, ok := readCgroupUintFile(filepath.Join(dir, "memory.limit_in_bytes")); ok {
-			if minLimit == 0 || lim < minLimit {
-				minLimit = lim
-			}
-		}
-		if statBytes, err := os.ReadFile(filepath.Join(dir, "memory.stat")); err == nil {
-			if hlim, ok := ParseCgroupStatValue(string(statBytes), "hierarchical_memory_limit"); ok {
-				if minLimit == 0 || hlim < minLimit {
-					minLimit = hlim
-				}
-			}
-		}
-	}
-
-	effLimit, ok := clampToSystemTotal(minLimit, sysTotal)
-	if !ok {
-		return Quota{}, false
-	}
-
-	usageFile := filepath.Join(leaf, "memory.usage_in_bytes")
-	usage, _ := readCgroupUintFile(usageFile)
-	avail := effLimit - usage
-	if avail < 0 {
-		avail = 0
-	}
-	return Quota{
-		AvailBytes: avail,
-		CgroupPath: leaf,
-		LimitBytes: effLimit,
-		Source:     SourceCgroupV1,
-		StatFile:   filepath.Join(leaf, "memory.stat"),
-		UsageBytes: usage,
-		UsageFile:  usageFile,
-	}, true
+	return readCgroupQuota(v1Base, leaf, SourceCgroupV1, sysTotal)
 }
 
 func readCgroupV2Quota(cgroupRoot, relPath string, sysTotal int64) (Quota, bool) {
@@ -483,37 +449,62 @@ func readCgroupV2Quota(cgroupRoot, relPath string, sysTotal int64) (Quota, bool)
 		}
 	}
 
-	// Walk from leaf up to cgroupRoot so ancestor slice/pod ceilings apply even
-	// when the leaf cgroup's local memory.max is "max" (automemlimit behavior).
-	var minLimit int64
-	for _, dir := range ancestorDirs(cgroupRoot, leaf) {
-		if lim, ok := readCgroupUintFile(filepath.Join(dir, "memory.max")); ok {
-			if minLimit == 0 || lim < minLimit {
-				minLimit = lim
+	return readCgroupQuota(cgroupRoot, leaf, SourceCgroupV2, sysTotal)
+}
+
+type cgroupLevel struct {
+	limit               int64
+	usageFile, statFile string
+}
+
+func cgroupLevels(root, leaf string, source QuotaSource) []cgroupLevel {
+	limitName, usageName := "memory.max", "memory.current"
+	if source == SourceCgroupV1 {
+		limitName, usageName = "memory.limit_in_bytes", "memory.usage_in_bytes"
+	}
+	var levels []cgroupLevel
+	for _, dir := range ancestorDirs(root, leaf) {
+		limit, _ := readCgroupUintFile(filepath.Join(dir, limitName))
+		stat := filepath.Join(dir, "memory.stat")
+		if source == SourceCgroupV1 {
+			if data, err := os.ReadFile(stat); err == nil {
+				if inherited, ok := ParseCgroupStatValue(string(data), "hierarchical_memory_limit"); ok && (limit == 0 || inherited < limit) {
+					limit = inherited
+				}
 			}
 		}
+		if limit > 0 || len(levels) == 0 {
+			levels = append(levels, cgroupLevel{limit, filepath.Join(dir, usageName), stat})
+		}
 	}
+	return levels
+}
 
-	effLimit, ok := clampToSystemTotal(minLimit, sysTotal)
-	if !ok {
+func readCgroupQuota(root, leaf string, source QuotaSource, sysTotal int64) (Quota, bool) {
+	levels := cgroupLevels(root, leaf, source)
+	q := Quota{Source: source, CgroupRoot: root, CgroupPath: leaf, UsageFile: levels[0].usageFile, StatFile: levels[0].statFile}
+	q.UsageBytes, _ = readCgroupUintFile(q.UsageFile)
+	// Leaf usage is a lower bound when an ancestor's counter is unavailable.
+	q.AvailBytes = cgroupUnlimitedThreshold
+	for _, level := range levels {
+		limit, ok := clampToSystemTotal(level.limit, sysTotal)
+		if !ok {
+			continue
+		}
+		if q.LimitBytes == 0 || limit < q.LimitBytes {
+			q.LimitBytes = limit
+		}
+		usage := q.UsageBytes
+		if level.usageFile != q.UsageFile {
+			parent, _ := readCgroupUintFile(level.usageFile)
+			usage = max(usage, parent)
+		}
+		q.AvailBytes = min(q.AvailBytes, max(0, limit-usage))
+	}
+	if q.LimitBytes == 0 {
 		return Quota{}, false
 	}
-
-	usageFile := filepath.Join(leaf, "memory.current")
-	usage, _ := readCgroupUintFile(usageFile)
-	avail := effLimit - usage
-	if avail < 0 {
-		avail = 0
-	}
-	return Quota{
-		AvailBytes: avail,
-		CgroupPath: leaf,
-		LimitBytes: effLimit,
-		Source:     SourceCgroupV2,
-		StatFile:   filepath.Join(leaf, "memory.stat"),
-		UsageBytes: usage,
-		UsageFile:  usageFile,
-	}, true
+	return q, true
 }
 
 func readProcMemInfo(path string) (totalBytes, availBytes int64, ok bool) {

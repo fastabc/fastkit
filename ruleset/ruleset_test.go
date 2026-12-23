@@ -272,3 +272,92 @@ func BenchmarkMatcherHostAndIP(b *testing.B) {
 		}
 	})
 }
+
+func TestStrictAutoRejectsBrokenJSON(t *testing.T) {
+	for _, s := range []string{`{"host_exact":["svc.example"]}{}`, `{"rules":[`, `{"version":2,"rules":[]}x`} {
+		for _, f := range []Format{FormatAuto, FormatCanonicalJSON, FormatSingBox} {
+			if rs, rep, err := Parse(strings.NewReader(s), f, ParseOptions{Strict: true}); err == nil || rs != nil || rep != nil {
+				t.Errorf("format %s accepted %q", f, s)
+			}
+		}
+	}
+}
+
+func TestCanonicalEntryOptions(t *testing.T) {
+	for _, f := range []Format{FormatAuto, FormatCanonicalJSON} {
+		opts := ParseOptions{Strict: true, AllowKeywords: true, MaxKeywords: 1}
+		rs, rep, err := Parse(strings.NewReader(`{"host_keywords":["one"]}`), f, opts)
+		if err != nil || rep.Added != 1 || !rs.Compile().MatchHost("one.example") {
+			t.Errorf("keyword at limit: %+v %v", rep, err)
+		}
+		for _, tc := range []struct {
+			input string
+			allow bool
+			added int
+		}{
+			{`{"host_exact":["ok.example","bad name"]}`, false, 1},
+			{`{"host_subdomain":["*.invalid"]}`, false, 0},
+			{`{"host_keywords":["service"]}`, false, 0},
+			{`{"host_keywords":[""]}`, true, 0},
+			{`{"host_keywords":["one","two"]}`, true, 1},
+		} {
+			opt := ParseOptions{Strict: true, AllowKeywords: tc.allow, MaxKeywords: 1}
+			if _, _, err := Parse(strings.NewReader(tc.input), f, opt); err == nil {
+				t.Errorf("accepted %s", tc.input)
+			}
+			opt.Strict = false
+			rs, rep, err := Parse(strings.NewReader(tc.input), f, opt)
+			if err != nil || rep.Added != tc.added || len(rep.Skipped) != 1 || rs.Compile().MatchHost("two.service") {
+				t.Errorf("%s: report %+v, err %v", tc.input, rep, err)
+			}
+		}
+	}
+}
+
+func TestAutoLateClashDirective(t *testing.T) {
+	for _, n := range []int{0, 15, 16, 100} {
+		src := strings.Repeat("a.example\n", n) + "DOMAIN-SUFFIX,b.example\n"
+		rs, rep, err := Parse(strings.NewReader(src), FormatAuto, ParseOptions{Strict: true})
+		if err != nil || rep.Format != FormatClashClassical {
+			t.Errorf("line %d: %+v %v", n+1, rep, err)
+			continue
+		}
+		m := rs.Compile()
+		if !m.MatchHost("b.example") || !m.MatchHost("x.b.example") {
+			t.Errorf("lost suffix at line %d", n+1)
+		}
+	}
+}
+
+func TestAutoMixedBareRules(t *testing.T) {
+	for _, src := range []string{"a.example\n192.0.2.0/24", "192.0.2.0/24\na.example"} {
+		rs, rep, err := Parse(strings.NewReader(src), FormatAuto, ParseOptions{Strict: true})
+		if err != nil || rep.Format != FormatClashClassical || rep.Added != 2 {
+			t.Fatalf("%q: %+v %v", src, rep, err)
+		}
+		m := rs.Compile()
+		if !m.MatchHost("a.example") || !m.MatchIP(netip.MustParseAddr("192.0.2.1")) {
+			t.Errorf("lost host or prefix in %q", src)
+		}
+	}
+}
+
+func TestSingBoxInvalidEntrySkipsEntireRule(t *testing.T) {
+	for _, field := range []string{`"ip_cidr":["bad"]`, `"domain_suffix":["*"]`, `"domain_keyword":["one","two"]`, `"domain_keyword":[""]`} {
+		raw := `{"version":2,"rules":[{"domain":["before.test"]},{"domain":["partial.test"],` + field + `},{"domain_keyword":["after"]}]}`
+		opts := ParseOptions{AllowKeywords: true, MaxKeywords: 1}
+		rs, rep, err := Parse(strings.NewReader(raw), FormatSingBox, opts)
+		if err != nil || rep.Added != 2 || len(rep.Skipped) != 1 || rep.Skipped[0].Line != 2 {
+			t.Errorf("%s: %+v %v", field, rep, err)
+			continue
+		}
+		m := rs.Compile()
+		if m.MatchHost("partial.test") || m.MatchHost("one.test") || !m.MatchHost("before.test") || !m.MatchHost("after.test") {
+			t.Errorf("partial rule kept for %s", field)
+		}
+		opts.Strict = true
+		if _, _, err := Parse(strings.NewReader(raw), FormatSingBox, opts); err == nil {
+			t.Errorf("accepted %s", field)
+		}
+	}
+}

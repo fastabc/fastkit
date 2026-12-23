@@ -75,7 +75,7 @@ func ParseHostPort(s string) (host, port string) {
 			return
 		}
 	}
-	if i := strings.LastIndexByte(s, ':'); i >= 0 && !strings.ContainsRune(s[i+1:], ':') {
+	if i := strings.IndexByte(s, ':'); i >= 0 && !strings.ContainsRune(s[i+1:], ':') {
 		return s[:i], s[i+1:]
 	}
 	return s, ""

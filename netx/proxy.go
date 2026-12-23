@@ -28,8 +28,12 @@ func NewTrustedProxyMatcher(entries []string) (*TrustedProxyMatcher, error) {
 		if entry == "" {
 			continue
 		}
-		if p, err := netip.ParsePrefix(entry); err == nil {
-			m.prefixes = append(m.prefixes, p.Masked())
+		if strings.Contains(entry, "/") {
+			p, err := ParsePrefixOrAddr(entry)
+			if err != nil {
+				return nil, fmt.Errorf("netx: invalid trusted proxy %q: %w", raw, err)
+			}
+			m.prefixes = append(m.prefixes, p)
 			continue
 		}
 		addr, err := netip.ParseAddr(entry)
@@ -49,9 +53,10 @@ func NewTrustedProxyMatcher(entries []string) (*TrustedProxyMatcher, error) {
 
 // Trusts reports whether addr matches one of the configured trusted proxies.
 func (m *TrustedProxyMatcher) Trusts(addr netip.Addr) bool {
-	if m == nil || !addr.IsValid() {
+	if m == nil || !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
+	addr = addr.Unmap()
 	for _, literal := range m.addrs {
 		if addr == literal {
 			return true

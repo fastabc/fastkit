@@ -103,56 +103,51 @@ func parseSingBoxJSON(data []byte, opts ParseOptions) (*RuleSet, *ParseReport, e
 			}
 			continue
 		}
-		for _, d := range r.Domain {
-			if !rs.AddHostExact(d) {
-				if err := skipOrErr(idx, d, fmt.Sprintf("invalid sing-box domain %q", d)); err != nil {
-					return nil, nil, err
-				}
-				continue
+		// Stage appends on a copy of the slice headers. Publish lengths and
+		// counts together only once every entry in the rule has passed.
+		next := *rs
+		if err := addSingBoxEntries(&next, r, opts); err != nil {
+			if err := skipOrErr(idx, string(rawRule), fmt.Sprintf("rules[%d]: %v", idx, err)); err != nil {
+				return nil, nil, err
 			}
-			rep.Added++
+			continue
 		}
-		for _, sfx := range r.DomainSuffix {
-			raw := strings.TrimSpace(sfx)
-			var ok bool
-			if strings.HasPrefix(raw, ".") {
-				ok = rs.AddHostSubdomain(raw[1:])
-			} else {
-				ok = rs.AddHostSuffixInclusive(raw)
-			}
-			if !ok {
-				if err := skipOrErr(idx, sfx, fmt.Sprintf("invalid sing-box domain_suffix %q", sfx)); err != nil {
-					return nil, nil, err
-				}
-				continue
-			}
-			rep.Added++
-		}
-		for _, kw := range r.DomainKeyword {
-			if len(rs.HostKeywords) >= opts.maxKeywords() {
-				if err := skipOrErr(idx, kw, fmt.Sprintf("domain_keyword limit (%d) exceeded", opts.maxKeywords())); err != nil {
-					return nil, nil, err
-				}
-				continue
-			}
-			if !rs.AddHostKeyword(kw) {
-				if err := skipOrErr(idx, kw, fmt.Sprintf("invalid sing-box domain_keyword %q", kw)); err != nil {
-					return nil, nil, err
-				}
-				continue
-			}
-			rep.Added++
-		}
-		for _, cidr := range r.IPCIDR {
-			if err := rs.AddIPCIDR(cidr); err != nil {
-				if opts.Strict {
-					return nil, nil, err
-				}
-				rep.Skipped = append(rep.Skipped, SkippedRule{Line: idx + 1, Raw: cidr, Reason: err.Error()})
-				continue
-			}
-			rep.Added++
-		}
+		*rs = next
+		rep.Added += len(r.Domain) + len(r.DomainSuffix) + len(r.DomainKeyword) + len(r.IPCIDR)
 	}
 	return rs, rep, nil
+}
+
+func addSingBoxEntries(rs *RuleSet, r singBoxRule, opts ParseOptions) error {
+	for _, d := range r.Domain {
+		if !rs.AddHostExact(d) {
+			return fmt.Errorf("invalid sing-box domain %q", d)
+		}
+	}
+	for _, sfx := range r.DomainSuffix {
+		raw := strings.TrimSpace(sfx)
+		var ok bool
+		if strings.HasPrefix(raw, ".") {
+			ok = rs.AddHostSubdomain(raw[1:])
+		} else {
+			ok = rs.AddHostSuffixInclusive(raw)
+		}
+		if !ok {
+			return fmt.Errorf("invalid sing-box domain_suffix %q", sfx)
+		}
+	}
+	for _, kw := range r.DomainKeyword {
+		if len(rs.HostKeywords) >= opts.maxKeywords() {
+			return fmt.Errorf("domain_keyword limit (%d) exceeded", opts.maxKeywords())
+		}
+		if !rs.AddHostKeyword(kw) {
+			return fmt.Errorf("invalid sing-box domain_keyword %q", kw)
+		}
+	}
+	for _, cidr := range r.IPCIDR {
+		if err := rs.AddIPCIDR(cidr); err != nil {
+			return err
+		}
+	}
+	return nil
 }

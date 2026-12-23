@@ -55,3 +55,11 @@ func TestHostHelpers(t *testing.T) {
 		t.Fatalf("FirstIPv4 = (%v, %v)", v4, err)
 	}
 }
+
+func TestBareIPv6HasNoPort(t *testing.T) {
+	for _, addr := range []string{"2001:db8::1", "::1", "::ffff:192.0.2.1", "2001:db8:1:2:3:4:5:6"} {
+		if h, p := ParseHostPort(addr); h != addr || p != "" {
+			t.Errorf("%s split into %q and %q", addr, h, p)
+		}
+	}
+}

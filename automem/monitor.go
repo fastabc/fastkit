@@ -85,7 +85,7 @@ type Event struct {
 	RuntimeInUseBytes uint64
 	Source            QuotaSource
 	State             State
-	UsagePct          int
+	UsagePct          int // highest percentage across the leaf and its limited ancestors
 }
 
 // HeapDumpConfig configures pre-OOM heap profile persistence (pprof.WriteHeapProfile).
@@ -114,7 +114,7 @@ type MonitorConfig struct {
 	OnEvent               func(Event)
 	Quota                 Quota
 	ReadHostAvail         func() (uint64, bool)
-	ReadOSUsed            func() uint64
+	ReadOSUsed            func() uint64 // replaces built-in OS and cgroup ancestor sampling
 	ReadRtUsed            func() uint64
 	Relief                []ReliefHook
 	WarningPct            int
@@ -137,7 +137,7 @@ type Snapshot struct {
 	RuntimeInUseBytes uint64
 	Source            QuotaSource
 	State             State
-	UsagePct          int
+	UsagePct          int // highest percentage across the leaf and its limited ancestors
 }
 
 // Monitor periodically samples container/process RSS alongside Go runtime metrics
@@ -148,12 +148,16 @@ type Monitor struct {
 	heapDumpsTotal atomic.Uint64
 	lastHostAvail  atomic.Uint64
 	lastInUse      atomic.Uint64
+	lastUsagePct   atomic.Uint64
 	lastPrivateRSS atomic.Uint64
 	lastRSS        atomic.Uint64
 	lastRtInUse    atomic.Uint64
 	reliefTotal    atomic.Uint64
 
+	parents             []cgroupLevel
+	inactiveKey         string
 	cooldown            time.Duration
+	dangerCh            atomic.Value // chan struct{}, closed on entry to StateDanger
 	dangerBp            uint64
 	dangerExitBp        uint64
 	dangerReliefRepeat  time.Duration
@@ -296,6 +300,7 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 		warningReliefRepeat: warnRepeat,
 		writeProfile:        writeProf,
 	}
+	m.dangerCh.Store(make(chan struct{}))
 	m.samples[0].Name = "/memory/classes/total:bytes"
 	m.samples[1].Name = "/memory/classes/heap/released:bytes"
 
@@ -309,6 +314,18 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 		m.readOSUsed = func() (uint64, uint64) {
 			v := fn()
 			return v, v
+		}
+	} else if q := cfg.Quota; q.IsCgroup() && q.UsageFile != "" {
+		m.inactiveKey = "inactive_file"
+		if q.Source == SourceCgroupV1 {
+			m.inactiveKey = "total_inactive_file"
+		}
+		if q.CgroupRoot != "" && q.CgroupPath != "" {
+			m.parents = cgroupLevels(q.CgroupRoot, q.CgroupPath, q.Source)[1:]
+		}
+		m.readOSUsed = func() (uint64, uint64) {
+			ws, total, _ := readCgroupWorkingSetZeroAlloc(q.UsageFile, q.StatFile, m.inactiveKey)
+			return ws, total
 		}
 	} else {
 		m.readOSUsed = newPlatformOSUsageReader(cfg.Quota)
@@ -331,7 +348,7 @@ func (m *Monitor) hasActiveGuard() bool {
 // CheckOnce samples real OS/container memory, Go runtime memory, and optional
 // bare-metal host MemAvailable once, updates the active State, triggers relief
 // hooks, and writes a pre-OOM heap snapshot if needed.
-// Under steady-state StateNormal it performs zero heap allocations.
+// Sampling may allocate when readers open files or run user callbacks.
 func (m *Monitor) CheckOnce() State {
 	if !m.hasActiveGuard() {
 		return StateNormal
@@ -357,7 +374,14 @@ func (m *Monitor) CheckOnce() State {
 	if m.limitBytes > 0 {
 		limitU := uint64(m.limitBytes)
 		usageBp = inUse * 10000 / limitU
+		// Keep process/leaf byte counters intact while honoring shared ceilings.
+		for _, level := range m.parents {
+			if ws, _, ok := readCgroupWorkingSetZeroAlloc(level.usageFile, level.statFile, m.inactiveKey); ok {
+				usageBp = max(usageBp, ws*10000/uint64(level.limit))
+			}
+		}
 		pct = int(usageBp / 100)
+		m.lastUsagePct.Store(uint64(pct))
 		switch m.lastState {
 		case StateDanger:
 			switch {
@@ -421,7 +445,13 @@ func (m *Monitor) CheckOnce() State {
 	}
 
 	st := max(procState, hostState)
+	if m.lastState == StateDanger && st != StateDanger {
+		m.dangerCh.Store(make(chan struct{}))
+	}
 	m.state.Store(int32(st))
+	if st == StateDanger && m.lastState != StateDanger {
+		close(m.dangerCh.Load().(chan struct{}))
+	}
 
 	if st == StateNormal {
 		if m.lastState == StateNormal {
@@ -529,6 +559,15 @@ func (m *Monitor) HeapDumpsTotal() uint64 {
 	return m.heapDumpsTotal.Load()
 }
 
+// dangerSignal lets blocked callers observe the next danger transition.
+func (m *Monitor) dangerSignal() <-chan struct{} {
+	if m == nil {
+		return nil
+	}
+	ch, _ := m.dangerCh.Load().(chan struct{})
+	return ch
+}
+
 // IsDanger reports whether current memory usage exceeds the danger threshold (>85%).
 func (m *Monitor) IsDanger() bool {
 	return m.State() >= StateDanger
@@ -579,10 +618,7 @@ func (m *Monitor) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 	inUse := m.lastInUse.Load()
-	var pct int
-	if m.limitBytes > 0 {
-		pct = int(inUse * 100 / uint64(m.limitBytes))
-	}
+	pct := int(m.lastUsagePct.Load())
 	var lastDump string
 	if v := m.lastDumpPath.Load(); v != nil {
 		lastDump, _ = v.(string)

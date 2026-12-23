@@ -93,7 +93,7 @@ func (d *SafeDialer) DialContext(ctx context.Context, network, addr string) (net
 	if len(ordered) == 0 {
 		return nil, fmt.Errorf("%w: no matching IP family resolved for %q", ErrBlockedDestination, host)
 	}
-	return happyEyeballsDial(ctx, d.dialer, network, port, ordered, d.policy.FallbackDelay)
+	return happyEyeballsDial(ctx, d.dialer.DialContext, network, port, ordered, d.policy.FallbackDelay)
 }
 
 func dialNetworkForAddr(network string, ip netip.Addr) string {
@@ -160,10 +160,10 @@ type dialResult struct {
 	err  error
 }
 
-func happyEyeballsDial(ctx context.Context, dialer *net.Dialer, network, port string, ordered []netip.Addr, fallbackDelay time.Duration) (net.Conn, error) {
+func happyEyeballsDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, port string, ordered []netip.Addr, fallbackDelay time.Duration) (net.Conn, error) {
 	if len(ordered) == 1 {
 		ip := ordered[0]
-		return dialer.DialContext(ctx, dialNetworkForAddr(network, ip), net.JoinHostPort(ip.String(), port))
+		return dial(ctx, dialNetworkForAddr(network, ip), net.JoinHostPort(ip.String(), port))
 	}
 	if fallbackDelay <= 0 {
 		fallbackDelay = defaultFallbackDelay
@@ -171,16 +171,18 @@ func happyEyeballsDial(ctx context.Context, dialer *net.Dialer, network, port st
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make(chan dialResult, len(ordered))
+	// Ownership transfers only when the coordinator receives the result.
+	results := make(chan dialResult)
 	start := func(ip netip.Addr) {
 		go func(target netip.Addr) {
-			conn, err := dialer.DialContext(raceCtx, dialNetworkForAddr(network, target), net.JoinHostPort(target.String(), port))
-			if err == nil && raceCtx.Err() != nil {
-				_ = conn.Close()
-				results <- dialResult{err: raceCtx.Err()}
-				return
+			conn, err := dial(raceCtx, dialNetworkForAddr(network, target), net.JoinHostPort(target.String(), port))
+			select {
+			case results <- dialResult{conn: conn, err: err}:
+			case <-raceCtx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
 			}
-			results <- dialResult{conn: conn, err: err}
 		}(ip)
 	}
 
@@ -199,6 +201,10 @@ func happyEyeballsDial(ctx context.Context, dialer *net.Dialer, network, port st
 		case res := <-results:
 			completed++
 			if res.err == nil && res.conn != nil {
+				if err := ctx.Err(); err != nil {
+					_ = res.conn.Close()
+					return nil, err
+				}
 				cancel()
 				return res.conn, nil
 			}

@@ -3,10 +3,16 @@ package ssrf
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type staticResolver map[string][]netip.Addr
@@ -76,5 +82,129 @@ func TestValidateURLAndRedirectBlocking(t *testing.T) {
 	client := NewHTTPClient(Policy{AllowLoopback: true, AllowPlainHTTP: true})
 	if _, err := client.Get(redir.URL); !errors.Is(err, ErrRedirectBlocked) {
 		t.Fatalf("default client must block redirect, got: %v", err)
+	}
+}
+
+type rejectingResolver struct{}
+
+var errLookup = errors.New("unexpected lookup")
+
+func (rejectingResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	return nil, errLookup
+}
+
+func TestInitialURLPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		url       string
+		allowHTTP bool
+		want      error
+	}{
+		{"http://example.invalid/", false, ErrBlockedDestination},
+		{"https://user@example.invalid/", false, ErrInvalidURL},
+		{"http://example.invalid/", true, errLookup},
+		{"https://example.invalid/", false, errLookup},
+	} {
+		c := NewHTTPClient(Policy{AllowPlainHTTP: tc.allowHTTP, Resolver: rejectingResolver{}})
+		if _, err := c.Get(tc.url); !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.url, err, tc.want)
+		}
+	}
+}
+
+func TestNAT64DenyPrecedence(t *testing.T) {
+	outer := netip.MustParsePrefix("64:ff9b::/96")
+	inner := netip.MustParsePrefix("192.0.2.0/24")
+	ip := netip.MustParseAddr("64:ff9b::192.0.2.1")
+	for _, pair := range [][2]netip.Prefix{{outer, inner}, {inner, outer}} {
+		p := Policy{DenyCIDRs: []netip.Prefix{pair[0]}, AllowCIDRs: []netip.Prefix{pair[1]}}
+		if err := ValidateAddr(ip, p, false); !errors.Is(err, ErrBlockedDestination) {
+			t.Fatalf("deny %s: %v", pair[0], err)
+		}
+	}
+	if err := ValidateAddr(ip, Policy{AllowCIDRs: []netip.Prefix{inner}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAddr(ip, Policy{AllowCIDRs: []netip.Prefix{outer}}, false); !errors.Is(err, ErrBlockedDestination) {
+		t.Fatal("translation prefix must not authorize embedded reserved address")
+	}
+}
+
+type countedConn struct {
+	net.Conn
+	closed atomic.Int32
+}
+
+func (c *countedConn) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func TestDialRaceClosesUnclaimedConnections(t *testing.T) {
+	for _, cancelEarly := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var both sync.WaitGroup
+			both.Add(2)
+			conns := map[string]*countedConn{"192.0.2.1:443": {}, "192.0.2.2:443": {}}
+			dial := func(_ context.Context, _, addr string) (net.Conn, error) {
+				both.Done()
+				both.Wait()
+				if cancelEarly {
+					cancel()
+				}
+				return conns[addr], nil
+			}
+			addrs := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+			winner, err := happyEyeballsDial(ctx, dial, "tcp", "443", addrs, time.Millisecond)
+			if winner != nil {
+				if cancelEarly {
+					t.Fatal("canceled dial returned a live connection")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = winner.Close()
+			} else if !cancelEarly || !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected dial result: %v", err)
+			}
+			synctest.Wait()
+			for addr, c := range conns {
+				if n := c.closed.Load(); n != 1 {
+					t.Errorf("%s closed %d times", addr, n)
+				}
+			}
+		})
+	}
+}
+
+type requestBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *requestBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestClientChecksURLWithIdleConnection(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	client := NewHTTPClient(Policy{AllowLoopback: true})
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	body := &requestBody{Reader: strings.NewReader("test")}
+	u := strings.Replace(srv.URL, "://", "://user@", 1)
+	if _, err := client.Post(u, "text/plain", body); !errors.Is(err, ErrInvalidURL) || !body.closed || requests.Load() != 1 {
+		t.Fatalf("rejected request: err=%v closed=%t requests=%d", err, body.closed, requests.Load())
 	}
 }

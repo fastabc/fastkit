@@ -1,4 +1,4 @@
-//go:build darwin && !ios
+//go:build darwin
 
 package sysprobe
 
@@ -7,6 +7,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Both macOS and iOS report system memory. Extension budgets belong to
+// the host and can be supplied explicitly with automem.WithProvider.
 func detectPlatformQuota() automem.Quota {
 	totalU, err := unix.SysctlUint64("hw.memsize")
 	if err != nil || totalU == 0 || totalU >= uint64(automem.UnlimitedThreshold) {
