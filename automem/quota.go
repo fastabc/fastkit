@@ -15,6 +15,7 @@ package automem
 
 import (
 	"bufio"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -228,7 +229,6 @@ func ParseProcMemInfoBytes(content string) (totalBytes, availBytes int64, ok boo
 			target = &totalBytes
 		case strings.HasPrefix(line, "MemAvailable:"):
 			target = &availBytes
-			hasAvail = true
 		case strings.HasPrefix(line, "MemFree:"):
 			target = &freeKB
 		case strings.HasPrefix(line, "Buffers:"):
@@ -240,15 +240,20 @@ func ParseProcMemInfoBytes(content string) (totalBytes, availBytes int64, ok boo
 		}
 		fields := strings.Fields(line)
 		if len(fields) >= 2 {
-			if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kb >= 0 {
+			if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kb >= 0 && kb <= math.MaxInt64/1024 {
 				*target = kb * 1024
+				if target == &availBytes {
+					hasAvail = true
+				}
 			}
 		}
 	}
 	if !hasAvail && totalBytes > 0 {
-		availBytes = freeKB + buffersKB + cachedKB
+		availBytes = min(freeKB, totalBytes)
+		availBytes += min(buffersKB, totalBytes-availBytes)
+		availBytes += min(cachedKB, totalBytes-availBytes)
 	}
-	return totalBytes, availBytes, totalBytes > 0
+	return totalBytes, min(availBytes, totalBytes), totalBytes > 0
 }
 
 // ParseProcSelfCgroup parses /proc/self/cgroup and returns the unified v2 path
@@ -284,6 +289,9 @@ func ParseProcSelfCgroup(content string) (v2Path, v1MemPath string, hasV2, hasV1
 func ancestorDirs(baseRoot, leafDir string) []string {
 	cleanBase := filepath.Clean(baseRoot)
 	cur := filepath.Clean(leafDir)
+	if rel, err := filepath.Rel(cleanBase, cur); err != nil || !filepath.IsLocal(rel) {
+		return nil
+	}
 	var dirs []string
 	for {
 		dirs = append(dirs, cur)
@@ -291,7 +299,7 @@ func ancestorDirs(baseRoot, leafDir string) []string {
 			break
 		}
 		parent := filepath.Dir(cur)
-		if parent == cur || !strings.HasPrefix(parent, cleanBase) {
+		if parent == cur {
 			break
 		}
 		cur = parent
@@ -314,7 +322,11 @@ func joinSubPath(baseRoot, relPath string) string {
 	if trimmed == "" || trimmed == "." {
 		return filepath.Clean(baseRoot)
 	}
-	return filepath.Join(baseRoot, filepath.FromSlash(trimmed))
+	rel := filepath.FromSlash(trimmed)
+	if !filepath.IsLocal(rel) {
+		return ""
+	}
+	return filepath.Join(baseRoot, rel)
 }
 
 func readCgroupUintFile(path string) (int64, bool) {
@@ -361,20 +373,7 @@ func readCgroupStatKeyZeroAlloc(statFile, key string) (uint64, bool) {
 				}
 			}
 			if match {
-				var v uint64
-				digits := 0
-				for j := lineStart + keyLen + 1; j < i; j++ {
-					c := buf[j]
-					if c >= '0' && c <= '9' {
-						v = v*10 + uint64(c-'0')
-						digits++
-					} else if digits > 0 {
-						break
-					}
-				}
-				if digits > 0 {
-					return v, true
-				}
+				return parseCounter(buf[lineStart+keyLen+1 : i])
 			}
 		}
 		lineStart = i + 1
@@ -407,23 +406,37 @@ func readCgroupUsageZeroAlloc(path string) (uint64, bool) {
 	if n <= 0 {
 		return 0, false
 	}
-	var val uint64
-	digits := 0
-	for i := 0; i < n; i++ {
-		c := buf[i]
-		if c >= '0' && c <= '9' {
-			val = val*10 + uint64(c-'0')
-			digits++
-			continue
-		}
-		if digits > 0 {
-			break
-		}
-	}
-	if digits == 0 {
+	if n == len(buf) {
 		return 0, false
 	}
-	return val, true
+	return parseCounter(buf[:n])
+}
+
+// parseCounter reads exactly one unsigned ASCII decimal counter, allowing
+// whitespace but never accepting a numeric fragment of malformed input.
+func parseCounter(raw []byte) (uint64, bool) {
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+	for len(raw) > 0 && isSpace(raw[0]) {
+		raw = raw[1:]
+	}
+	for len(raw) > 0 && isSpace(raw[len(raw)-1]) {
+		raw = raw[:len(raw)-1]
+	}
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		digit := uint64(c - '0')
+		if v > (math.MaxUint64-digit)/10 {
+			return 0, false
+		}
+		v = v*10 + digit
+	}
+	return v, true
 }
 
 func readCgroupV1Quota(cgroupRoot, relPath string, sysTotal int64) (Quota, bool) {
@@ -482,6 +495,9 @@ func cgroupLevels(root, leaf string, source QuotaSource) []cgroupLevel {
 
 func readCgroupQuota(root, leaf string, source QuotaSource, sysTotal int64) (Quota, bool) {
 	levels := cgroupLevels(root, leaf, source)
+	if len(levels) == 0 {
+		return Quota{}, false
+	}
 	q := Quota{Source: source, CgroupRoot: root, CgroupPath: leaf, UsageFile: levels[0].usageFile, StatFile: levels[0].statFile}
 	q.UsageBytes, _ = readCgroupUintFile(q.UsageFile)
 	// Leaf usage is a lower bound when an ancestor's counter is unavailable.
@@ -517,7 +533,7 @@ func readProcMemInfo(path string) (totalBytes, availBytes int64, ok bool) {
 
 func readProcSelfRSS(procRoot string) int64 {
 	rss, ok := readProcSelfRSSZeroAlloc(filepath.Join(procRoot, "self", "statm"), int64(os.Getpagesize()))
-	if !ok {
+	if !ok || rss > math.MaxInt64 {
 		return 0
 	}
 	return int64(rss)
@@ -538,29 +554,13 @@ func readProcSelfPrivateRSSZeroAlloc(statmPath string, pageSize int64) (privateB
 		return 0, 0, false
 	}
 	var fields [3]uint64
-	fieldIdx := 0
-	i := 0
-	for fieldIdx < 3 && i < n {
-		for i < n && (buf[i] == ' ' || buf[i] == '\t') {
-			i++
-		}
-		var v uint64
-		digits := 0
-		for i < n && buf[i] >= '0' && buf[i] <= '9' {
-			v = v*10 + uint64(buf[i]-'0')
-			digits++
-			i++
-		}
-		if digits == 0 {
-			return 0, 0, false
-		}
-		fields[fieldIdx] = v
-		fieldIdx++
-	}
-	if fieldIdx < 3 {
+	if !parseStatmFields(buf[:n], fields[:], n < len(buf)) {
 		return 0, 0, false
 	}
 	resident, shared := fields[1], fields[2]
+	if resident > math.MaxUint64/uint64(pageSize) {
+		return 0, 0, false
+	}
 	totalRSS = resident * uint64(pageSize)
 	if resident > shared {
 		privateBytes = (resident - shared) * uint64(pageSize)
@@ -582,33 +582,41 @@ func readProcSelfRSSZeroAlloc(statmPath string, pageSize int64) (uint64, bool) {
 	if n <= 0 {
 		return 0, false
 	}
-	// Skip field 1 (VmSize pages), parse field 2 (VmRSS pages).
-	i := 0
-	for i < n && buf[i] == ' ' {
-		i++
-	}
-	for i < n && buf[i] != ' ' {
-		i++
-	}
-	for i < n && buf[i] == ' ' {
-		i++
-	}
-	var pages uint64
-	digits := 0
-	for i < n && buf[i] >= '0' && buf[i] <= '9' {
-		pages = pages*10 + uint64(buf[i]-'0')
-		digits++
-		i++
-	}
-	if digits == 0 {
+	var fields [2]uint64
+	if !parseStatmFields(buf[:n], fields[:], n < len(buf)) || fields[1] > math.MaxUint64/uint64(pageSize) {
 		return 0, false
 	}
-	return pages * uint64(pageSize), true
+	return fields[1] * uint64(pageSize), true
+}
+
+// parseStatmFields decodes the required leading fields without allocating;
+// a truncated final token cannot be interpreted as a complete counter.
+func parseStatmFields(raw []byte, fields []uint64, complete bool) bool {
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+	for i := range fields {
+		for len(raw) > 0 && isSpace(raw[0]) {
+			raw = raw[1:]
+		}
+		end := 0
+		for end < len(raw) && !isSpace(raw[end]) {
+			end++
+		}
+		if end == len(raw) && !complete {
+			return false
+		}
+		v, ok := parseCounter(raw[:end])
+		if !ok {
+			return false
+		}
+		fields[i] = v
+		raw = raw[end:]
+	}
+	return true
 }
 
 func resolveCgroupLeaf(baseRoot, relPath, probeFile string) string {
 	candidate := joinSubPath(baseRoot, relPath)
-	if candidate != filepath.Clean(baseRoot) {
+	if candidate != "" && candidate != filepath.Clean(baseRoot) {
 		if _, err := os.Stat(filepath.Join(candidate, probeFile)); err == nil {
 			return candidate
 		}
@@ -635,14 +643,12 @@ func parseMeminfoKeyKB(line []byte, key string) (uint64, bool) {
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 		i++
 	}
-	var val uint64
-	digits := 0
-	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
-		val = val*10 + uint64(line[i]-'0')
-		digits++
-		i++
+	end := i
+	for end < len(line) && line[end] != ' ' && line[end] != '\t' && line[end] != '\r' {
+		end++
 	}
-	return val, digits > 0
+	val, ok := parseCounter(line[i:end])
+	return val, ok && val <= math.MaxUint64/1024
 }
 
 func readHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
@@ -674,6 +680,10 @@ func readHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
 		} else if kb, ok := parseMeminfoKeyKB(line, "Cached:"); ok {
 			cachedKB = kb
 		}
+	}
+	const maxKB = math.MaxUint64 / 1024
+	if freeKB > maxKB-buffersKB || freeKB+buffersKB > maxKB-cachedKB {
+		return 0, false
 	}
 	sum := freeKB + buffersKB + cachedKB
 	return sum * 1024, sum > 0

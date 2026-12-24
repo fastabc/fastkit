@@ -64,7 +64,9 @@ type Resolver interface {
 }
 
 // Policy defines zero-trust outbound destination and transport controls.
-// CIDR precedence is strictly: DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny.
+// CIDR precedence is DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny. Invalid
+// addresses/zones and unknown local-use NAT64 translation layouts cannot be
+// authorized by an outer allow prefix; well-known NAT64 is checked as IPv4.
 type Policy struct {
 	AllowLoopback          bool
 	AllowPrivateIPs        bool
@@ -73,7 +75,7 @@ type Policy struct {
 	DenyCIDRs              []netip.Prefix
 	AllowedPorts           []string
 	Timeout                time.Duration
-	DialTimeout            time.Duration
+	DialTimeout            time.Duration // total DNS resolution and connection-attempt budget
 	MaxIdleConns           int
 	ResponseHeaderTimeout  time.Duration
 	MaxResponseHeaderBytes int64
@@ -116,8 +118,10 @@ func prefixMatches(list []netip.Prefix, ip netip.Addr) bool {
 	return false
 }
 
-// ValidateAddr recursively unwraps IPv4-mapped IPv6 and NAT64 addresses and
-// enforces DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny precedence.
+// ValidateAddr unwraps IPv4-mapped IPv6 and the well-known /96 NAT64 prefix
+// and enforces CIDR precedence. Local-use NAT64 can contain several prefix
+// lengths, so its actual embedded target cannot be inferred and is denied.
+// explicitLoopback must only be true for an allowed explicit loopback host.
 func ValidateAddr(ip netip.Addr, policy Policy, explicitLoopback bool) error {
 	if !ip.IsValid() || ip.Zone() != "" {
 		return fmt.Errorf("%w: invalid address or zone identifier", ErrBlockedDestination)
@@ -129,8 +133,14 @@ func ValidateAddr(ip netip.Addr, policy Policy, explicitLoopback bool) error {
 	if prefixMatches(policy.DenyCIDRs, ip) || (rawIP != ip && prefixMatches(policy.DenyCIDRs, rawIP)) {
 		return fmt.Errorf("%w: address %s matches deny CIDR", ErrBlockedDestination, ip)
 	}
-	// A translation prefix cannot authorize the embedded destination.
-	if ip.Is6() && (nat64WellKnown.Contains(ip) || nat64Local.Contains(ip)) {
+	// Only the well-known /96 layout has a known embedded IPv4 offset.
+	// RFC 6052 local-use networks can use shorter subprefixes, where the
+	// last 32 bits are not the destination (e.g. /64 encodes octets at
+	// offsets 9..12). Without the configured translator prefix, fail closed.
+	if ip.Is6() && nat64Local.Contains(ip) {
+		return fmt.Errorf("%w: unsupported local NAT64 translation layout", ErrBlockedDestination)
+	}
+	if ip.Is6() && nat64WellKnown.Contains(ip) {
 		b := ip.As16()
 		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		return ValidateAddr(embedded, policy, false)

@@ -2,10 +2,15 @@ package pagex
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -52,5 +57,69 @@ func TestSignedCursorCodec(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if _, err := codec.Decode(tok, []byte("scope:alpha")); !errors.Is(err, ErrExpiredCursor) {
 		t.Fatalf("expired err = %v, want ErrExpiredCursor", err)
+	}
+}
+
+func TestPageOffsetRange(t *testing.T) {
+	for _, mode := range []Mode{ModeOffset, ModeNumber} {
+		policy := Policy{Modes: mode, DefaultLimit: 2, MaxLimit: 2}
+		values := make(url.Values)
+		if mode == ModeOffset {
+			values.Set("offset", strconv.Itoa(math.MaxInt-1))
+		} else {
+			// The page-to-offset multiplication fits, but adding the
+			// limit does not. A caller must be able to safely add them.
+			values.Set("page", strconv.Itoa(math.MaxInt/2+1))
+		}
+		if _, err := ParseValues(values, policy); !errors.Is(err, ErrInvalidPageQuery) {
+			t.Errorf("overflowed page bound accepted for mode %d: %v", mode, err)
+		}
+	}
+	q, err := ParseValues(url.Values{"offset": {strconv.Itoa(math.MaxInt - 2)}}, Policy{DefaultLimit: 2})
+	if err != nil || q.Offset+q.Limit != math.MaxInt {
+		t.Fatalf("largest valid end offset rejected: %+v %v", q, err)
+	}
+}
+
+func TestCursorFormatAndExpiryBoundary(t *testing.T) {
+	var nilCodec *CursorCodec
+	// Nil receiver has always selected unsigned cursor mode. A TTL must
+	// not change that contract or dereference the nil configuration.
+	t.Run("nil unsigned codec", func(t *testing.T) {
+		token, err := nilCodec.Encode([]byte("row"), nil, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := nilCodec.Decode(token, nil); err != nil || string(got) != "row" {
+			t.Fatal("nil unsigned codec did not round-trip", err)
+		}
+	})
+	codec := NewCursorCodec(nil, "")
+	now := time.Unix(1000, 0)
+	codec.now = func() time.Time { return now }
+	if _, err := codec.Encode([]byte("row"), nil, -time.Second); err == nil {
+		t.Error("negative TTL silently disabled expiry")
+	}
+	token, err := codec.Encode([]byte("row"), nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, malformed := range []string{
+		token + "~ignored",
+		token + "~",
+		token[:2] + "\n" + token[2:],
+	} {
+		if _, err := codec.Decode(malformed, nil); !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("malformed unsigned cursor accepted: %v", err)
+		}
+	}
+	raw := make([]byte, 8)
+	binary.BigEndian.PutUint64(raw, math.MaxUint64)
+	if _, err := codec.Decode(base64.RawURLEncoding.EncodeToString(raw), nil); !errors.Is(err, ErrInvalidCursor) {
+		t.Errorf("negative expiry accepted as nonexpiring: %v", err)
+	}
+	now = now.Add(time.Second)
+	if _, err := codec.Decode(token, nil); !errors.Is(err, ErrExpiredCursor) {
+		t.Errorf("cursor usable at expiration instant: %v", err)
 	}
 }

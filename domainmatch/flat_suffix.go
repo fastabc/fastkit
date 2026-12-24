@@ -186,8 +186,8 @@ func freezeEntriesChecked(n int, iter func(fn func(k string, v uint32))) (*FlatS
 			boundErr = fmt.Errorf("%w: %d > %d", ErrDomainTooLong, len(k), MaxDomainBytes)
 			return
 		}
-		if totalBytes > math.MaxUint32-uint64(len(k)) {
-			boundErr = fmt.Errorf("%w: > %d bytes", ErrArenaOverflow, uint64(math.MaxUint32))
+		if maxArena := uint64(min(int64(math.MaxInt), int64(math.MaxUint32))); totalBytes > maxArena-uint64(len(k)) {
+			boundErr = fmt.Errorf("%w: > %d bytes", ErrArenaOverflow, maxArena)
 			return
 		}
 		totalBytes += uint64(len(k))

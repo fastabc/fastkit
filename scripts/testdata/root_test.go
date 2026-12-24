@@ -1,0 +1,153 @@
+package consumer
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/fastabc/fastkit/cryptox"
+	"github.com/fastabc/fastkit/fsx"
+	"github.com/fastabc/fastkit/httpx"
+	"github.com/fastabc/fastkit/httpx/spa"
+	"github.com/fastabc/fastkit/jsonx"
+	"github.com/fastabc/fastkit/netx"
+)
+
+func TestStrictConfigurationConsumer(t *testing.T) {
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	file := filepath.Join(dir, "settings.json")
+	check(t, os.WriteFile(file, []byte(`{"server":"https://service.example.test","listen":"127.0.0.1:8089"}`), 0600))
+	raw, err := fsx.ReadProtectedFile(file, fsx.ReadPolicy{
+		MaxBytes: 4096, Permissions: fsx.OwnerOnly, RequireNonEmpty: true,
+	})
+	check(t, err)
+	type config struct {
+		Server string `json:"server"`
+		Listen string `json:"listen"`
+	}
+	var cfg config
+	opt := jsonx.Options{RequireObject: true, RejectNull: true, DisallowUnknownFields: true,
+		MaxDepth: 16, DuplicateKeys: jsonx.StructFold}
+	check(t, jsonx.DecodeBytes(raw, 4096, &cfg, opt))
+	if err := jsonx.DecodeOne(strings.NewReader(`{"server":"one","ſerver":"two"}`), 4096, &config{}, opt); err == nil {
+		t.Fatal("accepted Unicode-equivalent duplicate struct field")
+	}
+	origin, err := httpx.ParseOrigin(cfg.Server, httpx.OriginOptions{
+		HTTPSOnly: true, Authority: netx.AuthorityOptions{RequireCanonical: true},
+	})
+	check(t, err)
+	if origin.Canonical != cfg.Server || origin.Authority.Port != 443 {
+		t.Fatal("unexpected parsed origin")
+	}
+	if _, err := httpx.ParseOrigin(cfg.Server+"/path", httpx.OriginOptions{HTTPSOnly: true}); err == nil {
+		t.Fatal("non-origin URL accepted")
+	}
+	addr, err := netx.ParseExplicitBind(cfg.Listen)
+	check(t, err)
+	if !addr.Addr().IsLoopback() || addr.Port() != 8089 {
+		t.Fatal("unexpected bind")
+	}
+	rawToken, err := cryptox.RandomBase64URL(32)
+	check(t, err)
+	token, err := base64.RawURLEncoding.DecodeString(rawToken)
+	check(t, err)
+	if len(token) != 32 {
+		t.Fatal("unexpected random token byte size")
+	}
+	delay, err := httpx.ParseRetryAfter("30", time.Unix(0, 0))
+	check(t, err)
+	if delay != 30*time.Second {
+		t.Fatal("retry delay changed")
+	}
+}
+
+func TestVersionedDirectoryConsumer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("native filesystem ACL/symlink/directory-sync qualification is separate")
+	}
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	check(t, os.Mkdir(filepath.Join(dir, "versions"), 0700))
+	root, err := os.OpenRoot(dir)
+	check(t, err)
+	defer root.Close()
+	lock, err := fsx.AcquireDirLockAt(root)
+	check(t, err)
+	defer lock.Release()
+	files := []fsx.StagedFileSpec{{Name: "config", Data: []byte("local fixture"), Perm: 0600}}
+	err = fsx.StageDir(root, "versions/v1", files)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("directory sync unsupported")
+	}
+	check(t, err)
+	// Identical replay must not replace the immutable target.
+	check(t, fsx.StageDir(root, "versions/v1", files))
+	result, err := fsx.PromoteLink(root, "current", "versions/v1", "")
+	check(t, err)
+	if !result.Renamed || !result.Durable {
+		t.Fatal("promotion not durably committed")
+	}
+	target, err := root.Readlink("current")
+	check(t, err)
+	if target != "versions/v1" {
+		t.Fatal("unexpected active generation")
+	}
+	generation, err := root.OpenRoot(target)
+	check(t, err)
+	defer generation.Close()
+	raw, err := fsx.ReadRegularAt(generation, "config", fsx.ReadPolicy{MaxBytes: 1024, Permissions: fsx.OwnerOnly})
+	check(t, err)
+	if string(raw) != "local fixture" {
+		t.Fatal("wrong generation")
+	}
+	if _, err := fsx.PromoteLink(root, "current", "versions/v1", ""); !errors.Is(err, fsx.ErrLinkConflict) {
+		t.Fatal("stale active selection was not rejected")
+	}
+}
+
+func TestBoundedAssetConsumer(t *testing.T) {
+	var compressed bytes.Buffer
+	z := gzip.NewWriter(&compressed)
+	_, err := z.Write([]byte("local fixture"))
+	check(t, err)
+	check(t, z.Close())
+	dist := fstest.MapFS{
+		"index.html":       {Data: []byte("<html>local fixture</html>")},
+		"assets/app.js.gz": {Data: compressed.Bytes()},
+	}
+	limits := spa.AssetLimits{MaxFiles: 8, MaxBytes: 1024,
+		MaxFileBytes: 512, MaxDecompressedBytes: 1024,
+		MaxIndexBytes: 128, MaxIndexCacheBytes: 256}
+	h, err := spa.NewHandler(dist, spa.Options{
+		BasePath: "/", APIPrefixes: []string{"/api"},
+		Precompressed: true, EnableETag: true, Limits: limits,
+	})
+	check(t, err)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "local fixture" {
+		t.Fatal("valid asset was not served as identity")
+	}
+	limits.MaxDecompressedBytes = 2
+	if _, err := spa.NewHandler(dist, spa.Options{Precompressed: true, Limits: limits}); err == nil {
+		t.Fatal("over-budget compressed distribution accepted")
+	}
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

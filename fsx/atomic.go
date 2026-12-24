@@ -20,7 +20,8 @@ type WriteResult struct {
 }
 
 // StagedFile owns a closed temporary file next to its target destination for
-// two-step validation and atomic Commit (or Discard on failure).
+// two-step validation and Commit (or Discard on failure). The caller must
+// serialize access and keep the parent path trusted and stable.
 type StagedFile struct {
 	tmp     string
 	path    string
@@ -28,15 +29,19 @@ type StagedFile struct {
 }
 
 // WriteFileAtomic writes data to a unique temporary file in path's directory
-// and atomically renames it into place without calling fsync. Callers requiring
-// crash durability must use WriteFileAtomicWithOptions.
+// and renames it into place without calling fsync. Same-directory rename is
+// atomic on Unix; other systems provide their native rename guarantees.
+// Callers requiring crash durability must use WriteFileAtomicWithOptions.
+// This path-based helper assumes trusted parent directories; use the rooted
+// generation helpers for untrusted relative names.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	_, err := WriteFileAtomicWithOptions(path, data, WriteOptions{Perm: perm})
 	return err
 }
 
-// WriteFileAtomicWithOptions performs an atomic write with explicit file and
-// parent-directory fsync control and reports whether rename completed.
+// WriteFileAtomicWithOptions uses the same rename semantics as WriteFileAtomic,
+// with explicit file and parent-directory fsync controls. It reports whether
+// rename completed even when a subsequent directory sync fails.
 func WriteFileAtomicWithOptions(path string, data []byte, opts WriteOptions) (WriteResult, error) {
 	staged, err := StageFileAtomic(path, data, opts)
 	if err != nil {
@@ -48,7 +53,8 @@ func WriteFileAtomicWithOptions(path string, data []byte, opts WriteOptions) (Wr
 
 // StageFileAtomic writes, optionally fsyncs, sets permissions, and closes a
 // sibling temporary file without modifying path. Defer Discard immediately and
-// call Commit after any caller-side validation succeeds.
+// call Commit after any caller-side validation succeeds. Do not change the
+// working directory during the lifecycle of a staged relative path.
 func StageFileAtomic(path string, data []byte, opts WriteOptions) (*StagedFile, error) {
 	perm := opts.Perm
 	if perm == 0 {
@@ -91,7 +97,8 @@ func (s *StagedFile) TempPath() string {
 	return s.tmp
 }
 
-// Commit atomically replaces the destination path with the staged file. If
+// Commit renames the staged file over the destination with WriteFileAtomic's
+// platform-specific rename semantics. If
 // SyncDir was enabled and fails after rename succeeds, WriteResult.Renamed is
 // true so callers know the new file is already visible on disk. Platforms
 // without directory sync return an error wrapping errors.ErrUnsupported.

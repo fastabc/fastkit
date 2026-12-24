@@ -16,9 +16,10 @@ type TokenBucket struct {
 }
 
 // NewTokenBucket creates a TokenBucket initialized full at now.
-// When burst <= 0, burst defaults to max(1, ceil(rps)).
+// When burst <= 0, burst defaults to max(1, ceil(rps)). Nonfinite or
+// negative rates deny all requests until a valid rate is configured.
 func NewTokenBucket(rps float64, burst int, now time.Time) *TokenBucket {
-	b := effectiveBurst(rps, burst)
+	rps, b := effectiveBucket(rps, burst)
 	return &TokenBucket{
 		rps:    rps,
 		burst:  b,
@@ -27,21 +28,23 @@ func NewTokenBucket(rps float64, burst int, now time.Time) *TokenBucket {
 	}
 }
 
-func effectiveBurst(rps float64, burst int) float64 {
+func effectiveBucket(rps float64, burst int) (float64, float64) {
+	// NaN would make comparisons such as tokens < 1 always false,
+	// incorrectly turning a misconfigured limiter into unlimited admission.
+	if rps < 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
+		return 0, 0
+	}
 	if burst > 0 {
-		return float64(burst)
+		return rps, float64(burst)
 	}
-	b := math.Ceil(rps)
-	if b < 1 {
-		b = 1
-	}
-	return b
+	return rps, max(1, math.Ceil(rps))
 }
 
 // Configure updates rate and burst atomically while preserving remaining tokens
-// (clamped to the new burst).
+// (clamped to the new burst). Nonfinite or negative rates remove all tokens
+// and disable refilling until a valid rate is configured.
 func (b *TokenBucket) Configure(rps float64, burst int, now time.Time) {
-	nb := effectiveBurst(rps, burst)
+	rps, nb := effectiveBucket(rps, burst)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rps == rps && b.burst == nb {
@@ -73,7 +76,7 @@ func (b *TokenBucket) AllowAt(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.refillLocked(now)
-	if b.tokens < 1 {
+	if !(b.tokens >= 1) {
 		return false
 	}
 	b.tokens--

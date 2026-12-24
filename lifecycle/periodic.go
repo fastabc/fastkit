@@ -21,7 +21,7 @@ type PeriodicOptions struct {
 // are recovered via errx.RecoverPanic (omitting potentially sensitive panic
 // values) and forwarded to OnError.
 func RunPeriodic(ctx context.Context, opts PeriodicOptions, run func(context.Context) error) {
-	if opts.Every <= 0 || run == nil {
+	if opts.Every <= 0 || run == nil || ctx.Err() != nil {
 		return
 	}
 	jitter := opts.Jitter
@@ -77,9 +77,15 @@ func RunPeriodic(ctx context.Context, opts PeriodicOptions, run func(context.Con
 				default:
 				}
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			invoke()
 			timer.Reset(nextDelay())
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
 			invoke()
 			timer.Reset(nextDelay())
 		}

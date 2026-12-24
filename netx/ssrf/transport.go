@@ -62,9 +62,19 @@ type validatingTransport struct {
 	policy Policy
 }
 
+func validateRequestURL(req *http.Request, policy Policy) error {
+	// URL.String serializes Opaque instead of Host when both are present.
+	// The HTTP transport still dials URL.Host, so validating only the
+	// serialization can authorize a different authority than the dial.
+	if req == nil || req.URL == nil || req.URL.Opaque != "" {
+		return fmt.Errorf("%w: request must use a hierarchical URL", ErrInvalidURL)
+	}
+	return ValidateURL(req.URL.String(), policy)
+}
+
 func (t *validatingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := ValidateURL(req.URL.String(), t.policy); err != nil {
-		if req.Body != nil {
+	if err := validateRequestURL(req, t.policy); err != nil {
+		if req != nil && req.Body != nil {
 			_ = req.Body.Close()
 		}
 		return nil, err
@@ -90,7 +100,7 @@ func NewHTTPClient(policy Policy) *http.Client {
 			if maxRedir <= 0 || len(via) > maxRedir {
 				return ErrRedirectBlocked
 			}
-			if err := ValidateURL(req.URL.String(), policy); err != nil {
+			if err := validateRequestURL(req, policy); err != nil {
 				return fmt.Errorf("%w: %v", ErrRedirectBlocked, err)
 			}
 			return nil

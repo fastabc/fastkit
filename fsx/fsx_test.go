@@ -109,7 +109,26 @@ func TestAcquireDirLockAndContext(t *testing.T) {
 	}
 	_ = dl.Release()
 
+	// The directory lock must not silently lock a regular file inode.
+	ordinary := filepath.Join(dir, "ordinary")
+	if err := os.WriteFile(ordinary, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := AcquireDirLock(ordinary); err == nil {
+		_ = lock.Release()
+		t.Fatal("AcquireDirLock accepted a regular file")
+	}
+	// Cancellation before admission must not create a lock file or hold it.
 	lockPath := filepath.Join(dir, "ctx.lock")
+	canceled, stop := context.WithCancel(context.Background())
+	stop()
+	if lock, err := AcquireLockContext(canceled, lockPath, 0); lock != nil || !errors.Is(err, context.Canceled) {
+		_ = lock.Release()
+		t.Fatalf("pre-canceled lock admission = (%v, %v)", lock, err)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled call created a lock file: %v", err)
+	}
 	l1, err := AcquireLock(lockPath)
 	if err != nil {
 		t.Fatalf("AcquireLock: %v", err)

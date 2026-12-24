@@ -172,3 +172,19 @@ func TestTwoPhaseRepublish(t *testing.T) {
 		}
 	})
 }
+
+func TestRunPeriodicCanceledContextDoesNotConsumeWake(t *testing.T) {
+	for range 32 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		wake := make(chan struct{}, 1)
+		wake <- struct{}{}
+		RunPeriodic(ctx, PeriodicOptions{Every: time.Hour, Wake: wake}, func(context.Context) error {
+			t.Fatal("a canceled periodic runner invoked work")
+			return nil
+		})
+		if len(wake) != 1 {
+			t.Fatal("already canceled runner consumed a pending wake")
+		}
+	}
+}

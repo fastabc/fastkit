@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime/metrics"
@@ -196,12 +198,12 @@ type Monitor struct {
 // NewMonitor constructs a Monitor from cfg with sensible cross-platform defaults.
 func NewMonitor(cfg MonitorConfig) *Monitor {
 	warnPct := cfg.WarningPct
-	if warnPct <= 0 {
+	if warnPct <= 0 || warnPct >= 100 {
 		warnPct = DefaultWarningPct
 	}
 	dangerPct := cfg.DangerPct
-	if dangerPct <= warnPct {
-		dangerPct = DefaultDangerPct
+	if dangerPct <= warnPct || dangerPct > 100 {
+		dangerPct = max(DefaultDangerPct, warnPct+1)
 	}
 	dumpPct := cfg.HeapDump.ThresholdPct
 	if dumpPct <= 0 {
@@ -260,6 +262,8 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 	} else if hystPct < 0 {
 		hystPct = 0
 	}
+	// A positive warning exit threshold guarantees recovery at zero usage.
+	hystPct = min(hystPct, warnPct-1)
 	dangerBp := uint64(dangerPct) * 100
 	warningBp := uint64(warnPct) * 100
 	hystBp := uint64(hystPct) * 100
@@ -321,7 +325,9 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 			m.inactiveKey = "total_inactive_file"
 		}
 		if q.CgroupRoot != "" && q.CgroupPath != "" {
-			m.parents = cgroupLevels(q.CgroupRoot, q.CgroupPath, q.Source)[1:]
+			if levels := cgroupLevels(q.CgroupRoot, q.CgroupPath, q.Source); len(levels) > 1 {
+				m.parents = levels[1:]
+			}
 		}
 		m.readOSUsed = func() (uint64, uint64) {
 			ws, total, _ := readCgroupWorkingSetZeroAlloc(q.UsageFile, q.StatFile, m.inactiveKey)
@@ -343,6 +349,20 @@ func (m *Monitor) hasActiveGuard() bool {
 		return false
 	}
 	return m.limitBytes > 0 || (m.readHostAvail != nil && (m.hostAvailWarn > 0 || m.hostAvailDanger > 0))
+}
+
+// usageBasisPoints returns floor(used*10000/limit) without losing the
+// high bits of large measurements; an unrepresentable ratio saturates.
+func usageBasisPoints(used, limit uint64) uint64 {
+	hi, lo := bits.Mul64(used, 10000)
+	if hi >= limit {
+		return math.MaxUint64
+	}
+	if hi == 0 {
+		return lo / limit
+	}
+	q, _ := bits.Div64(hi, lo, limit)
+	return q
 }
 
 // CheckOnce samples real OS/container memory, Go runtime memory, and optional
@@ -373,14 +393,14 @@ func (m *Monitor) CheckOnce() State {
 	procState := StateNormal
 	if m.limitBytes > 0 {
 		limitU := uint64(m.limitBytes)
-		usageBp = inUse * 10000 / limitU
+		usageBp = usageBasisPoints(inUse, limitU)
 		// Keep process/leaf byte counters intact while honoring shared ceilings.
 		for _, level := range m.parents {
 			if ws, _, ok := readCgroupWorkingSetZeroAlloc(level.usageFile, level.statFile, m.inactiveKey); ok {
-				usageBp = max(usageBp, ws*10000/uint64(level.limit))
+				usageBp = max(usageBp, usageBasisPoints(ws, uint64(level.limit)))
 			}
 		}
-		pct = int(usageBp / 100)
+		pct = int(min(usageBp/100, uint64(math.MaxInt)))
 		m.lastUsagePct.Store(uint64(pct))
 		switch m.lastState {
 		case StateDanger:

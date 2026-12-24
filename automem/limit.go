@@ -129,7 +129,7 @@ func AutoTune(opts ...Option) TuneResult {
 	reserve := cfg.offHeapReserve
 	if cfg.envPrefix != "" {
 		if envReserve := strings.TrimSpace(os.Getenv(cfg.envPrefix + "OFFHEAP_RESERVE_MB")); envReserve != "" {
-			if mb, err := strconv.ParseInt(envReserve, 10, 64); err == nil && mb >= 0 {
+			if mb, err := strconv.ParseInt(envReserve, 10, 64); err == nil && mb >= 0 && mb <= math.MaxInt64>>20 {
 				reserve = mb << 20
 			}
 		}

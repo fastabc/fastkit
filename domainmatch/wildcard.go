@@ -18,7 +18,7 @@ func StripAuthority(authority string) string {
 func NormalizeHost(authority string) string {
 	host := StripAuthority(authority)
 	for i := 0; i < len(host); i++ {
-		if c := host[i]; c >= 'A' && c <= 'Z' {
+		if c := host[i]; c >= 0x80 || c >= 'A' && c <= 'Z' {
 			return strings.ToLower(host)
 		}
 	}

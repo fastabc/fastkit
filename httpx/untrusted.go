@@ -30,7 +30,12 @@ type UntrustedObject struct {
 
 // SetPassiveHeaders applies defense-in-depth headers blocking script execution.
 func SetPassiveHeaders(h http.Header, corp string) {
-	if strings.TrimSpace(corp) == "" {
+	// Invalid policy tokens are ignored by browsers. Fall back to the
+	// strict default rather than emitting an ineffective isolation header.
+	corp = strings.Trim(corp, " \t")
+	switch corp {
+	case "same-origin", "same-site", "cross-origin":
+	default:
 		corp = "same-origin"
 	}
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -43,6 +48,10 @@ func SetPassiveHeaders(h http.Header, corp string) {
 func ServeUntrusted(w http.ResponseWriter, r *http.Request, o UntrustedObject) {
 	h := w.Header()
 	SetPassiveHeaders(h, o.CORP)
+	if o.Body == nil {
+		http.Error(w, "object body is unavailable", http.StatusInternalServerError)
+		return
+	}
 
 	ctype := strings.TrimSpace(o.MIMEType)
 	base, _, err := mime.ParseMediaType(ctype)

@@ -1,0 +1,58 @@
+name: Verify
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+permissions:
+  contents: read
+env:
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+  GOFLAGS: "-mod=readonly"
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ['1.25.0', '1.27.5']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: '**/go.sum'
+      - name: Verify independent import and module graphs
+        shell: bash
+        run: |
+          ./scripts/check-deps.sh root
+          ./scripts/check-deps.sh sysprobe
+      - name: Locate native C compiler for Windows race builds
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            foreach ($dir in @('C:\msys64\mingw64\bin','C:\mingw64\bin')) {
+              if (Test-Path "$dir\gcc.exe") {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+                exit 0
+              }
+            }
+            throw 'Windows race detector requires an installed MinGW GCC'
+          }
+      - name: Vet and run native race tests
+        shell: bash
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          go -C automem/sysprobe vet ./...
+          go -C automem/sysprobe test -race -count=1 ./...
+      - name: Cross-compile library and independent module
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
+        run: ./scripts/check-platforms.sh
+      - name: Verify separate local module archives in fresh consumers
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
+        run: |
+          ./scripts/check-release-manifests.sh
+          ./scripts/test-release-dryrun.sh

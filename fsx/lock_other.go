@@ -18,3 +18,7 @@ func lockFile(*os.File) error {
 func unlockFile(*os.File) error {
 	return nil
 }
+
+func openRootDirLockFile(_ *os.Root) (*os.File, error) {
+	return nil, errors.ErrUnsupported
+}

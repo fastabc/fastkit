@@ -45,9 +45,23 @@ func NewDialer(policy Policy) *SafeDialer {
 	}
 }
 
-// DialContext resolves host, fails closed if ANY resolved IP violates policy,
-// then dials allowed candidates using Happy Eyeballs.
+// DialContext resolves host for TCP or UDP, fails closed if ANY resolved IP
+// violates policy, then dials allowed candidates using Happy Eyeballs. A
+// configured DialTimeout bounds the full lookup and all connection attempts.
 func (d *SafeDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	switch network {
+	case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
+	default:
+		return nil, fmt.Errorf("%w: unsupported IP transport network", ErrInvalidURL)
+	}
+	if d.policy.NetworkStack > StackIPv6Only {
+		return nil, fmt.Errorf("%w: invalid address family policy", ErrBlockedDestination)
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.dialer.Timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
@@ -85,6 +99,11 @@ func (d *SafeDialer) DialContext(ctx context.Context, network, addr string) (net
 	}
 	// Fail closed if ANY resolved IP violates policy (defeats dual-record DNS rebinding).
 	for _, ip := range candidates {
+		// The plain-HTTP exception for an explicit local host is safe only
+		// if resolution actually stays on loopback.
+		if explicitLoopback && !ip.Unmap().IsLoopback() {
+			return nil, fmt.Errorf("%w: explicit loopback host resolved outside loopback", ErrBlockedDestination)
+		}
 		if err := ValidateAddr(ip, d.policy, explicitLoopback); err != nil {
 			return nil, err
 		}
@@ -161,9 +180,20 @@ type dialResult struct {
 }
 
 func happyEyeballsDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, port string, ordered []netip.Addr, fallbackDelay time.Duration) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(ordered) == 1 {
 		ip := ordered[0]
-		return dial(ctx, dialNetworkForAddr(network, ip), net.JoinHostPort(ip.String(), port))
+		conn, err := dial(ctx, dialNetworkForAddr(network, ip), net.JoinHostPort(ip.String(), port))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		if err != nil && conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+		return conn, err
 	}
 	if fallbackDelay <= 0 {
 		fallbackDelay = defaultFallbackDelay
@@ -208,6 +238,9 @@ func happyEyeballsDial(ctx context.Context, dial func(context.Context, string, s
 				cancel()
 				return res.conn, nil
 			}
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
 			if firstErr == nil && res.err != nil {
 				firstErr = res.err
 			}
@@ -233,12 +266,11 @@ func happyEyeballsDial(ctx context.Context, dial func(context.Context, string, s
 				}
 			}
 		case <-ctx.Done():
-			cancel()
-			if firstErr != nil {
-				return nil, firstErr
-			}
 			return nil, ctx.Err()
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if firstErr != nil {
 		return nil, firstErr

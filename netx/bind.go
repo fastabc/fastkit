@@ -16,7 +16,7 @@ func IsLoopbackBind(listen string) bool {
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return strings.EqualFold(host, "localhost")
+		return asciiLocalhost(host)
 	}
 	return addr.IsLoopback()
 }
@@ -30,9 +30,15 @@ func IsPrivateBind(listen string) bool {
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return strings.EqualFold(host, "localhost")
+		return asciiLocalhost(host)
 	}
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+// DNS case normalization is ASCII-only. Unicode simple-folding can match
+// e.g. localhoſt even though it is not the literal localhost name.
+func asciiLocalhost(host string) bool {
+	return len(host) == len("localhost") && strings.EqualFold(host, "localhost")
 }
 
 // ParseRemoteAddr parses a remote "host:port" or bare IP string into a valid

@@ -3,6 +3,7 @@ package syncx
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -133,5 +134,40 @@ func TestTokenBucketAndCoarseClock(t *testing.T) {
 	}
 	if CoarseNowNano() <= 0 {
 		t.Fatal("expected positive CoarseNowNano")
+	}
+}
+
+func TestBackoffPlusHalfSaturatesDuration(t *testing.T) {
+	const largest = time.Duration(math.MaxInt64)
+	for range 16 {
+		b := Backoff{Base: largest, Max: largest, JitterMode: JitterPlusHalf}
+		if delay := b.Next(); delay != largest {
+			t.Fatalf("overflowing positive jitter returned %v", delay)
+		}
+	}
+}
+
+func TestTokenBucketInvalidRateFailsClosedAndRecovers(t *testing.T) {
+	now := time.Unix(0, 0)
+	for _, rate := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1} {
+		for _, burst := range []int{0, 2} {
+			b := NewTokenBucket(rate, burst, now)
+			if b.AllowAt(now) || b.AllowAt(now.Add(time.Second)) {
+				t.Fatal("invalid rate admitted a request")
+			}
+		}
+		b := NewTokenBucket(2, 2, now)
+		b.Configure(rate, 2, now)
+		if b.AllowAt(now) || b.AllowAt(now.Add(time.Second)) {
+			t.Fatal("invalid runtime rate admitted a request")
+		}
+		b.Configure(2, 2, now.Add(time.Second))
+		if b.AllowAt(now.Add(time.Second)) || !b.AllowAt(now.Add(1500*time.Millisecond)) {
+			t.Fatal("valid rate must refill from empty after invalid configuration")
+		}
+	}
+	b := NewTokenBucket(0, 1, now)
+	if !b.AllowAt(now) || b.AllowAt(now.Add(time.Hour)) {
+		t.Fatal("valid zero-rate finite initial burst changed")
 	}
 }

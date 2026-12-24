@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -32,13 +33,14 @@ var defaultStaticExts = []string{
 type Options struct {
 	BasePath      string
 	APIPrefixes   []string
-	ImmutableDirs []string // defaults to ["assets/"]
-	StaticExts    []string // defaults to common web asset extensions
-	SharedFS      fs.FS    // optional shared chunk overlay (e.g. FastDash Studio+Portal)
-	CSP           string   // defaults to strict same-origin CSP
-	Precompressed bool     // serve *.gz with transparent gunzip fallback
-	EnableETag    bool     // precompute SHA-256 ETags and answer If-None-Match (304)
-	MaxIndexCache int      // defaults to 128 when IndexCacheKey is provided
+	ImmutableDirs []string    // defaults to ["assets/"]
+	StaticExts    []string    // defaults to common web asset extensions
+	SharedFS      fs.FS       // optional shared chunk overlay (e.g. FastDash Studio+Portal)
+	CSP           string      // defaults to strict same-origin CSP
+	Precompressed bool        // serve *.gz with transparent gunzip fallback
+	EnableETag    bool        // precompute SHA-256 ETags and answer If-None-Match (304)
+	MaxIndexCache int         // defaults to 128 when IndexCacheKey is provided
+	Limits        AssetLimits // bounded asset and expanded gzip budgets
 	IndexRewriter func(r *http.Request, raw []byte) []byte
 	IndexCacheKey func(r *http.Request) string
 }
@@ -57,10 +59,13 @@ type handler struct {
 	rewriter      func(*http.Request, []byte) []byte
 	cacheKey      func(*http.Request) string
 
-	rawIndex []byte
-	etags    map[string]string
-	mu       sync.Mutex
-	indexes  map[string]cachedIndex
+	rawIndex     []byte
+	rawIndexETag string
+	limits       AssetLimits
+	manifest     map[string]assetMeta
+	mu           sync.Mutex
+	indexes      map[string]cachedIndex
+	indexBytes   int64
 }
 
 type cachedIndex struct {
@@ -68,10 +73,19 @@ type cachedIndex struct {
 	etag string
 }
 
-// NewHandler constructs an http.Handler serving dist (with optional SharedFS fallback).
+// NewHandler constructs an http.Handler serving a trusted UI distribution with
+// optional SharedFS fallback. It performs a bounded streaming metadata scan;
+// directory files must implement fs.ReadDirFile (as embed.FS and os.DirFS do).
+// It retains only metadata and the index, not copies of all asset bytes.
+// Mutable asset data is validated per read; reconstruct the handler after a
+// distribution change to refresh the index and aggregate startup validation.
 func NewHandler(dist fs.FS, opts Options) (http.Handler, error) {
 	if dist == nil {
 		return nil, errors.New("spa: dist fs.FS is required")
+	}
+	limits, err := normalizeLimits(opts.Limits)
+	if err != nil {
+		return nil, err
 	}
 	basePath := normalizeBasePath(opts.BasePath)
 	apiPrefixes := make([]string, 0, len(opts.APIPrefixes))
@@ -136,41 +150,45 @@ func NewHandler(dist fs.FS, opts Options) (http.Handler, error) {
 		maxCache:      maxCache,
 		rewriter:      opts.IndexRewriter,
 		cacheKey:      opts.IndexCacheKey,
-		etags:         make(map[string]string),
+		limits:        limits,
+		manifest:      make(map[string]assetMeta),
 		indexes:       make(map[string]cachedIndex),
 	}
 
-	if raw, err := fs.ReadFile(dist, "index.html"); err == nil {
+	// Read and hash distributions within budget, retaining only metadata and
+	// the index body; embedded asset contents are not duplicated in memory.
+	budget := &assetBudget{limits: limits}
+	if err := scanTree(dist, "d:", opts.Precompressed, budget, h.manifest); err != nil {
+		return nil, err
+	}
+	if opts.SharedFS != nil {
+		if err := scanTree(opts.SharedFS, "s:", opts.Precompressed, budget, h.manifest); err != nil {
+			return nil, err
+		}
+	}
+	if _, ok := h.manifest["d:index.html"]; ok {
+		raw, err := readAsset(dist, "index.html", min(limits.MaxFileBytes, limits.MaxIndexBytes))
+		if err != nil {
+			return nil, err
+		}
 		h.rawIndex = raw
 	} else if opts.Precompressed {
-		if gz, err := fs.ReadFile(dist, "index.html.gz"); err == nil {
-			if plain, err := gunzipAll(gz); err == nil {
-				h.rawIndex = plain
+		if _, ok := h.manifest["d:index.html.gz"]; ok {
+			gz, err := readAsset(dist, "index.html.gz", limits.MaxFileBytes)
+			if err != nil {
+				return nil, err
 			}
+			plain, err := gunzipBounded(gz, min(limits.MaxIndexBytes, limits.MaxDecompressedBytes))
+			if err != nil {
+				return nil, err
+			}
+			h.rawIndex = plain
 		}
 	}
-	if opts.EnableETag {
-		h.precomputeETags("d:", dist)
-		if opts.SharedFS != nil {
-			h.precomputeETags("s:", opts.SharedFS)
-		}
+	if opts.EnableETag && len(h.rawIndex) > 0 {
+		h.rawIndexETag = strongETag(h.rawIndex)
 	}
 	return h, nil
-}
-
-func (h *handler) precomputeETags(prefix string, fsys fs.FS) {
-	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		data, err := fs.ReadFile(fsys, p)
-		if err != nil {
-			return nil
-		}
-		sum := sha256.Sum256(data)
-		h.etags[prefix+p] = `"` + hex.EncodeToString(sum[:16]) + `"`
-		return nil
-	})
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -195,9 +213,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reqPath = "/" + strings.TrimPrefix(reqPath, h.basePath)
+		if h.isAPIPath(reqPath) {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
-	cleanPath := strings.TrimPrefix(path.Clean("/"+reqPath), "/")
+	canonicalPath := path.Clean("/" + reqPath)
+	if h.isAPIPath(canonicalPath) || h.basePath != "/" && h.isAPIPath(path.Clean(h.basePath+strings.TrimPrefix(canonicalPath, "/"))) {
+		http.NotFound(w, r)
+		return
+	}
+	cleanPath := strings.TrimPrefix(canonicalPath, "/")
 	if cleanPath == "" || cleanPath == "." {
 		cleanPath = "index.html"
 	}
@@ -223,15 +250,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, etag := h.renderIndex(r)
+	body, etag, err := h.renderIndex(r)
+	if err != nil {
+		http.Error(w, "invalid SPA index", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if etag != "" {
 		w.Header().Set("ETag", etag)
-		if matchETag(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
+	}
+	if checkTagPreconditions(w, r) {
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
@@ -240,86 +270,84 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) tryServeAsset(w http.ResponseWriter, r *http.Request, prefix string, fsys fs.FS, cleanPath string) bool {
+	headers := func(hdr http.Header) {
+		if ct := contentTypeForPath(cleanPath); ct != "" {
+			hdr.Set("Content-Type", ct)
+		}
+		if h.isImmutable(cleanPath) {
+			hdr.Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+	}
 	if h.precompressed {
-		etag := h.etags[prefix+cleanPath+".gz"]
-		ok := servePrecompressed(w, r, fsys, cleanPath, etag, func(hdr http.Header) {
-			if ct := contentTypeForPath(cleanPath); ct != "" {
-				hdr.Set("Content-Type", ct)
-			}
-			if h.isImmutable(cleanPath) {
-				hdr.Set("Cache-Control", "public, max-age=31536000, immutable")
-			}
-		})
-		if ok {
+		meta, known := h.manifest[prefix+cleanPath+".gz"]
+		if servePrecompressed(w, r, fsys, cleanPath, h.limits, meta, known, h.enableETag, headers) {
 			return true
 		}
 	}
-	info, err := fs.Stat(fsys, cleanPath)
-	if err != nil || !info.Mode().IsRegular() {
+	data, err := readAsset(fsys, cleanPath, h.limits.MaxFileBytes)
+	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	data, err := fs.ReadFile(fsys, cleanPath)
 	if err != nil {
-		return false
+		http.Error(w, "invalid static asset", http.StatusInternalServerError)
+		return true
 	}
-	if ct := contentTypeForPath(cleanPath); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	if h.isImmutable(cleanPath) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	}
+	headers(w.Header())
 	if h.enableETag {
-		etag := h.etags[prefix+cleanPath]
-		if etag != "" {
-			w.Header().Set("ETag", etag)
-			if matchETag(r.Header.Get("If-None-Match"), etag) {
-				w.WriteHeader(http.StatusNotModified)
-				return true
-			}
-		}
+		w.Header().Set("ETag", strongETag(data))
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
-	}
+	// ServeContent supplies length, ranges, HEAD and conditional semantics
+	// without introducing an unbounded filesystem reader.
+	http.ServeContent(w, r, path.Base(cleanPath), time.Time{}, bytes.NewReader(data))
 	return true
 }
 
-func (h *handler) renderIndex(r *http.Request) ([]byte, string) {
+func (h *handler) renderIndex(r *http.Request) ([]byte, string, error) {
 	if h.rewriter == nil {
-		var etag string
-		if h.enableETag {
-			etag = strongETag(h.rawIndex)
-		}
-		return h.rawIndex, etag
+		return h.rawIndex, h.rawIndexETag, nil
 	}
 	var key string
 	if h.cacheKey != nil {
 		key = h.cacheKey(r)
+		if len(key) > 1024 {
+			key = ""
+		}
 	}
 	if key != "" {
 		h.mu.Lock()
 		if entry, ok := h.indexes[key]; ok {
 			h.mu.Unlock()
-			return entry.body, entry.etag
+			return entry.body, entry.etag, nil
 		}
 		h.mu.Unlock()
 	}
 	body := h.rewriter(r, bytes.Clone(h.rawIndex))
+	if int64(len(body)) > h.limits.MaxIndexBytes {
+		return nil, "", ErrAssetLimit
+	}
 	var etag string
 	if h.enableETag {
 		etag = strongETag(body)
 	}
-	if key != "" {
+	// Cache both entry count and retained byte size. A trusted rewriter is
+	// responsible for its own allocation; this bound controls what we retain
+	// and send. Clone its result to avoid later caller mutation of cached bytes.
+	size := int64(len(body)) + int64(len(key))
+	if key != "" && size <= h.limits.MaxIndexCacheBytes {
 		h.mu.Lock()
-		if len(h.indexes) >= h.maxCache {
-			clear(h.indexes)
+		if entry, ok := h.indexes[key]; ok {
+			h.indexBytes -= int64(len(entry.body)) + int64(len(key))
 		}
-		h.indexes[key] = cachedIndex{body: body, etag: etag}
+		if len(h.indexes) >= h.maxCache || size > h.limits.MaxIndexCacheBytes-h.indexBytes {
+			clear(h.indexes)
+			h.indexBytes = 0
+		}
+		body = bytes.Clone(body)
+		h.indexes[strings.Clone(key)] = cachedIndex{body: body, etag: etag}
+		h.indexBytes += size
 		h.mu.Unlock()
 	}
-	return body, etag
+	return body, etag, nil
 }
 
 func (h *handler) isAPIPath(p string) bool {
@@ -350,22 +378,37 @@ func (h *handler) isStaticExt(cleanPath string) bool {
 }
 
 // ServePrecompressed serves cleanPath+".gz" directly for gzip clients or streams
-// transparent gunzip output for clients without Accept-Encoding: gzip.
+// transparent gunzip output. The default AssetLimits apply to this single asset.
 func ServePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, cleanPath string, headers func(http.Header)) bool {
-	return servePrecompressed(w, r, fsys, cleanPath, "", headers)
+	limits, _ := normalizeLimits(AssetLimits{})
+	return servePrecompressed(w, r, fsys, cleanPath, limits, assetMeta{}, false, false, headers)
 }
 
-func servePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, cleanPath, etag string, headers func(http.Header)) bool {
-	gzPath := cleanPath + ".gz"
-	info, err := fs.Stat(fsys, gzPath)
-	if err != nil || !info.Mode().IsRegular() {
+func servePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, cleanPath string, limits AssetLimits, meta assetMeta, known, enableETag bool, headers func(http.Header)) bool {
+	data, err := readAsset(fsys, cleanPath+".gz", limits.MaxFileBytes)
+	if errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	data, err := fs.ReadFile(fsys, gzPath)
 	if err != nil {
-		return false
+		http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
+		return true
 	}
-
+	// The startup digest binds cached gzip validation to exact bytes. For
+	// dynamic or changed FS data validate the whole compressed stream before
+	// committing any response, even for gzip clients and HEAD.
+	digest := sha256.Sum256(data)
+	expanded := meta.expanded
+	if !known || meta.size != int64(len(data)) || digest != meta.digest || expanded < 0 {
+		expanded, err = measureGzip(bytes.NewReader(data), limits.MaxDecompressedBytes)
+		if err != nil {
+			http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
+			return true
+		}
+	}
+	if expanded > limits.MaxDecompressedBytes {
+		http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
+		return true
+	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	if headers != nil {
 		headers(w.Header())
@@ -373,41 +416,41 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, clea
 		w.Header().Set("Content-Type", ct)
 	}
 	useGzip := acceptsGzip(r)
-	if useGzip {
-		w.Header().Set("Content-Encoding", "gzip")
-	}
-	if etag != "" {
-		// Both variants are derived from the same compressed file.
+	if enableETag {
 		variant := "identity"
 		if useGzip {
 			variant = "gzip"
 		}
-		etag = strings.TrimSuffix(etag, `"`) + "-" + variant + `"`
-		w.Header().Set("ETag", etag)
-		if matchETag(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return true
-		}
+		w.Header().Set("ETag", `"`+hex.EncodeToString(digest[:16])+"-"+variant+`"`)
 	}
 	if useGzip {
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(data)
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.FormatInt(int64(len(data)), 10))
+		http.ServeContent(w, r, path.Base(cleanPath), time.Time{}, bytes.NewReader(data))
+		return true
+	}
+	if checkTagPreconditions(w, r) {
+		return true
+	}
+	// Range needs random access. Materialize only a requested identity range,
+	// within the already validated expansion bound; ordinary GET streams gzip.
+	if r.Header.Get("Range") != "" && r.Method != http.MethodHead {
+		plain, err := gunzipBounded(data, expanded)
+		if err != nil || int64(len(plain)) != expanded {
+			http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
+			return true
 		}
+		http.ServeContent(w, r, path.Base(cleanPath), time.Time{}, bytes.NewReader(plain))
 		return true
 	}
-
-	gr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		http.Error(w, "corrupted compressed asset", http.StatusInternalServerError)
-		return true
-	}
-	defer func() { _ = gr.Close() }()
-
+	w.Header().Set("Content-Length", strconv.FormatInt(expanded, 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, gr)
+		gr, err := gzip.NewReader(bytes.NewReader(data))
+		if err == nil {
+			_, _ = io.CopyN(w, gr, expanded)
+			_ = gr.Close()
+		}
 	}
 	return true
 }
@@ -456,7 +499,7 @@ func acceptsGzip(r *http.Request) bool {
 			if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
 				continue
 			}
-			if qZero(params) {
+			if !positiveEncodingQuality(params) {
 				return false
 			}
 			return true
@@ -465,15 +508,39 @@ func acceptsGzip(r *http.Request) bool {
 	return false
 }
 
-func qZero(params string) bool {
+// A malformed or repeated q parameter is not evidence that compression is
+// acceptable. RFC 9110 qvalues have at most three fractional digits.
+func positiveEncodingQuality(params string) bool {
+	seen, positive := false, true
 	for p := range strings.SplitSeq(params, ";") {
-		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
-		if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			return err == nil && f == 0
+		k, v, hasValue := strings.Cut(strings.TrimSpace(p), "=")
+		if !strings.EqualFold(strings.TrimSpace(k), "q") {
+			continue
+		}
+		if seen || !hasValue {
+			return false
+		}
+		seen = true
+		v = strings.TrimSpace(v)
+		if len(v) == 0 || len(v) > 5 || v[0] != '0' && v[0] != '1' {
+			return false
+		}
+		positive = v[0] == '1'
+		if len(v) > 1 {
+			if v[1] != '.' {
+				return false
+			}
+			for _, digit := range v[2:] {
+				if digit < '0' || digit > '9' || v[0] == '1' && digit != '0' {
+					return false
+				}
+				if digit != '0' {
+					positive = true
+				}
+			}
 		}
 	}
-	return false
+	return positive
 }
 
 func strongETag(data []byte) string {
@@ -481,24 +548,65 @@ func strongETag(data []byte) string {
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 
-func matchETag(ifNoneMatch, etag string) bool {
-	if ifNoneMatch == "" || etag == "" {
-		return false
+// Mirror the entity-tag portion of ServeContent's RFC 9110 preconditions
+// for streamed identity responses and the rewritten index (no modtime).
+// If-Match precedes If-None-Match; weak tags only participate in the latter.
+func checkTagPreconditions(w http.ResponseWriter, r *http.Request) bool {
+	h := w.Header()
+	tag := h.Get("ETag")
+	if v := r.Header.Get("If-Match"); v != "" && !matchETag(v, tag, false) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return true
 	}
-	for cand := range strings.SplitSeq(ifNoneMatch, ",") {
-		c := strings.TrimSpace(cand)
-		if c == "*" || c == etag {
+	if matchETag(r.Header.Get("If-None-Match"), tag, true) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusPreconditionFailed)
 			return true
 		}
+		h.Del("Content-Type")
+		h.Del("Content-Length")
+		h.Del("Content-Encoding")
+		w.WriteHeader(http.StatusNotModified)
+		return true
 	}
 	return false
 }
 
-func gunzipAll(data []byte) ([]byte, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
+func matchETag(values, tag string, weak bool) bool {
+	for values != "" {
+		values = strings.TrimSpace(values)
+		if values == "" {
+			break
+		}
+		if values[0] == ',' {
+			values = values[1:]
+			continue
+		}
+		if values[0] == '*' {
+			return true
+		}
+		// The opaque quoted tag can contain commas; do not split it into
+		// independent tokens or recognize wildcard/valid tags inside it.
+		opaque := strings.TrimPrefix(values, "W/")
+		if len(opaque) < 2 || opaque[0] != '"' {
+			break
+		}
+		end := 1
+		for ; end < len(opaque) && opaque[end] != '"'; end++ {
+			c := opaque[end]
+			if c != 0x21 && (c < 0x23 || c == 0x7f) {
+				return false
+			}
+		}
+		if end == len(opaque) {
+			break
+		}
+		candidate := values[:len(values)-len(opaque)+end+1]
+		if weak && strings.TrimPrefix(candidate, "W/") == strings.TrimPrefix(tag, "W/") ||
+			!weak && candidate == tag && candidate[0] == '"' {
+			return true
+		}
+		values = opaque[end+1:]
 	}
-	defer func() { _ = gr.Close() }()
-	return io.ReadAll(gr)
+	return false
 }

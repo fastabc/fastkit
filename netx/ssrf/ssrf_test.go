@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -207,4 +208,146 @@ func TestClientChecksURLWithIdleConnection(t *testing.T) {
 	if _, err := client.Post(u, "text/plain", body); !errors.Is(err, ErrInvalidURL) || !body.closed || requests.Load() != 1 {
 		t.Fatalf("rejected request: err=%v closed=%t requests=%d", err, body.closed, requests.Load())
 	}
+}
+
+func TestLocalNAT64UnknownLayoutFailsClosed(t *testing.T) {
+	// RFC 6052 /64 translation within the local-use /48 embeds 10.0.0.1
+	// at indexes 9..12. Its last 32 bits look like public 1.0.0.0.
+	ip := netip.MustParseAddr("64:ff9b:1:0:a:0:100:0")
+	for _, p := range []Policy{
+		{},
+		{AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("64:ff9b:1::/48")}},
+		{AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("1.0.0.0/8")}},
+	} {
+		if err := ValidateAddr(ip, p, false); !errors.Is(err, ErrBlockedDestination) {
+			t.Fatalf("ambiguous NAT64 layout: %v", err)
+		}
+	}
+	if err := ValidateAddr(netip.MustParseAddr("64:ff9b::8.8.8.8"), Policy{}, false); err != nil {
+		t.Fatal("well-known /96 public mapping must continue to work", err)
+	}
+}
+
+func TestDialerRejectsNonIPNetworkAndInvalidStack(t *testing.T) {
+	d := NewDialer(Policy{Resolver: rejectingResolver{}})
+	for _, network := range []string{"unix", "unixgram", "unixpacket", "ip:icmp", ""} {
+		if _, err := d.DialContext(context.Background(), network, "example.invalid:443"); !errors.Is(err, ErrInvalidURL) {
+			t.Fatalf("non-IP transport %q: %v", network, err)
+		}
+	}
+	d = NewDialer(Policy{NetworkStack: NetworkStack(255), Resolver: rejectingResolver{}})
+	if _, err := d.DialContext(context.Background(), "tcp", "example.invalid:443"); !errors.Is(err, ErrBlockedDestination) {
+		t.Fatal("unknown address family policy must fail before resolution", err)
+	}
+}
+
+func TestPlainHTTPLocalhostMustResolveOnlyToLoopback(t *testing.T) {
+	var attempted atomic.Int32
+	policy := Policy{
+		AllowLoopback: true,
+		Resolver: staticResolver{
+			"localhost": {netip.MustParseAddr("93.184.216.34")},
+		},
+		// No external connection can occur: fail the socket hook before connect.
+		DialControl: func(_, _ string, _ syscall.RawConn) error {
+			attempted.Add(1)
+			return errors.New("synthetic pre-connect guard")
+		},
+	}
+	c := NewHTTPClient(policy)
+	if _, err := c.Get("http://localhost:43123/"); !errors.Is(err, ErrBlockedDestination) || attempted.Load() != 0 {
+		t.Fatalf("explicit localhost escaped loopback: %v, dial attempts=%d", err, attempted.Load())
+	}
+	// A legitimate explicit localhost still works without globally allowing
+	// plain HTTP, using the real local socket and no external DNS.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	c = NewHTTPClient(Policy{
+		AllowLoopback: true,
+		Resolver:      staticResolver{"localhost": {netip.MustParseAddr("127.0.0.1")}},
+	})
+	defer c.CloseIdleConnections()
+	resp, err := c.Get(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatal("local HTTP exception no longer works")
+	}
+}
+
+func TestClientRejectsOpaqueAuthorityMismatch(t *testing.T) {
+	var attempted atomic.Int32
+	client := NewHTTPClient(Policy{
+		AllowLoopback: true,
+		Resolver:      staticResolver{"remote.invalid": {netip.MustParseAddr("93.184.216.34")}},
+		DialControl: func(_, _ string, _ syscall.RawConn) error {
+			attempted.Add(1)
+			return errors.New("synthetic pre-connect guard")
+		},
+	})
+	body := &requestBody{Reader: strings.NewReader("fixture")}
+	req, err := http.NewRequest(http.MethodPost, "http://remote.invalid:43123/", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.URL.Opaque = "//localhost:43123/"
+	// The string representation previously passed the loopback HTTP
+	// exception even though http.Transport would dial URL.Host.
+	if _, err := client.Do(req); !errors.Is(err, ErrInvalidURL) || !body.closed || attempted.Load() != 0 {
+		t.Fatalf("opaque URL: err=%v closed=%t dial attempts=%d", err, body.closed, attempted.Load())
+	}
+}
+
+type blockedResolver struct{}
+
+func (blockedResolver) LookupNetIP(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDialTimeoutIncludesDNS(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		d := NewDialer(Policy{DialTimeout: 40 * time.Millisecond, Resolver: blockedResolver{}})
+		start := time.Now()
+		if _, err := d.DialContext(ctx, "tcp", "example.invalid:443"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 40*time.Millisecond {
+			t.Fatalf("DNS exceeded the configured dial budget: %v", elapsed)
+		}
+	})
+}
+
+func TestDialCancellationClosesSingleWinnerAndKeepsContextError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &countedConn{}
+	conn, err := happyEyeballsDial(ctx, func(context.Context, string, string) (net.Conn, error) {
+		cancel()
+		return c, nil
+	}, "tcp", "443", []netip.Addr{netip.MustParseAddr("192.0.2.1")}, time.Millisecond)
+	if conn != nil || !errors.Is(err, context.Canceled) || c.closed.Load() != 1 {
+		t.Fatalf("single connection escaped cancellation: conn=%v err=%v closed=%d", conn, err, c.closed.Load())
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if addr == "192.0.2.1:443" {
+				return nil, errors.New("first candidate failed")
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		_, err := happyEyeballsDial(ctx, dial, "tcp", "443",
+			[]netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("first dial error hid cancellation:", err)
+		}
+	})
 }

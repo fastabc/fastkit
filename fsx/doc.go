@@ -1,3 +1,3 @@
-// Package fsx provides atomic file writes, cross-platform file locking, and
-// path traversal guards.
+// Package fsx provides atomic file and generation publication, cross-platform
+// file locking, bounded protected-file reads, and path traversal guards.
 package fsx

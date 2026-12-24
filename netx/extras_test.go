@@ -127,3 +127,24 @@ func TestMappedTrustedProxy(t *testing.T) {
 		t.Errorf("short prefix: %v", err)
 	}
 }
+
+func TestBindClassifierRejectsUnicodeLookalike(t *testing.T) {
+	if !IsLoopbackBind("LOCALHOST:80") || !IsPrivateBind("LOCALHOST:80") {
+		t.Fatal("ASCII case-insensitive localhost must continue to work")
+	}
+	if IsLoopbackBind("localhoſt:80") || IsPrivateBind("localhoſt:80") {
+		t.Fatal("Unicode case-folding authorized a different hostname")
+	}
+}
+
+func TestTrustedProxyRejectsMappedPeerWithZone(t *testing.T) {
+	m, err := NewTrustedProxyMatcher([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := netip.MustParseAddr("::ffff:127.0.0.1%zone")
+	h := http.Header{"X-Forwarded-For": []string{"198.51.100.1"}}
+	if m.Trusts(remote) || m.ClientAddr(remote, h) != remote {
+		t.Fatal("unmapping a zoned peer must not grant trusted-proxy status")
+	}
+}

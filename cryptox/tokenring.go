@@ -46,7 +46,7 @@ type TokenRing struct {
 // NewTokenRing builds an immutable TokenRing copying all supplied secrets.
 func NewTokenRing(activeKeyID string, activeSecret []byte, previousKeys map[string][]byte) (*TokenRing, error) {
 	if !keyIDPattern.MatchString(activeKeyID) {
-		return nil, fmt.Errorf("%w: invalid active key ID %q", ErrInvalidKeyConfig, activeKeyID)
+		return nil, fmt.Errorf("%w: invalid active key ID", ErrInvalidKeyConfig)
 	}
 	if len(activeSecret) < MinSigningKeyBytes {
 		return nil, fmt.Errorf("%w: active secret must be at least %d bytes", ErrInvalidKeyConfig, MinSigningKeyBytes)
@@ -55,24 +55,28 @@ func NewTokenRing(activeKeyID string, activeSecret []byte, previousKeys map[stri
 		return nil, fmt.Errorf("%w: too many previous keys (%d > %d)", ErrInvalidKeyConfig, len(previousKeys), MaxPreviousSigningKeys)
 	}
 
+	// Validate the complete key set before allocating secret copies.
+	for id, sec := range previousKeys {
+		if !keyIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("%w: invalid previous key ID", ErrInvalidKeyConfig)
+		}
+		if id == activeKeyID {
+			return nil, fmt.Errorf("%w: duplicate key ID", ErrInvalidKeyConfig)
+		}
+		if len(sec) < MinSigningKeyBytes {
+			return nil, fmt.Errorf("%w: previous key must be at least %d bytes", ErrInvalidKeyConfig, MinSigningKeyBytes)
+		}
+	}
 	keys := make(map[string][]byte, 1+len(previousKeys))
 	keys[activeKeyID] = append([]byte(nil), activeSecret...)
 	for id, sec := range previousKeys {
-		if !keyIDPattern.MatchString(id) {
-			return nil, fmt.Errorf("%w: invalid previous key ID %q", ErrInvalidKeyConfig, id)
-		}
-		if id == activeKeyID {
-			return nil, fmt.Errorf("%w: duplicate key ID %q", ErrInvalidKeyConfig, id)
-		}
-		if len(sec) < MinSigningKeyBytes {
-			return nil, fmt.Errorf("%w: previous key %q must be at least %d bytes", ErrInvalidKeyConfig, id, MinSigningKeyBytes)
-		}
 		keys[id] = append([]byte(nil), sec...)
 	}
 	return &TokenRing{activeID: activeKeyID, keys: keys}, nil
 }
 
-// Close zeroizes copied signing key bytes.
+// Close zeroizes copied signing key bytes. Call only after concurrent users
+// of the ring have drained.
 func (r *TokenRing) Close() {
 	if r == nil {
 		return
@@ -204,14 +208,14 @@ func (r *TokenRing) VerifySignature(domain string, payload []byte, sig string) b
 		return false
 	}
 	id, encodedMAC, hasDot := strings.Cut(sig, ".")
-	if !hasDot || !keyIDPattern.MatchString(id) || encodedMAC == "" {
+	if !hasDot || !keyIDPattern.MatchString(id) || len(encodedMAC) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
 		return false
 	}
 	key, known := r.keys[id]
 	if !known {
 		return false
 	}
-	gotMAC, err := base64.RawURLEncoding.DecodeString(encodedMAC)
+	gotMAC, err := base64.RawURLEncoding.Strict().DecodeString(encodedMAC)
 	if err != nil || len(gotMAC) != sha256.Size {
 		return false
 	}

@@ -74,7 +74,7 @@ func (m *TrustedProxyMatcher) Trusts(addr netip.Addr) bool {
 // enforcing an 8 KiB total header budget and rejecting IPv6 zones with zero
 // heap allocations.
 func (m *TrustedProxyMatcher) ClientAddr(remote netip.Addr, header http.Header) netip.Addr {
-	if m == nil || !remote.IsValid() || header == nil {
+	if m == nil || !remote.IsValid() || remote.Zone() != "" || header == nil {
 		return remote
 	}
 	addr := remote.Unmap()

@@ -9,7 +9,7 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 - **根模块绝对零第三方依赖**：`github.com/fastabc/fastkit` 固定 `go 1.25.0` 基线，仅使用 Go 标准库——根 `go.mod` 不包含任何 `require`（连 `golang.org/x/sys` 也不进入根模块）。
 - **系统调用依赖隔离**：需要 `golang.org/x/sys` 的跨平台内存探针被隔离在独立可选子模块 `automem/sysprobe` 中，通过 `sysprobe.Enable()` 显式注册，无 `init()` 副作用。
 - **热路径零分配**：`domainmatch`、`ruleset` 与 `netx.TrustedProxyMatcher` 的规范化查询路径均保持 `0 allocs/op`。
-- **显式持久化与默认 fail-closed**：原子写显式区分无 `fsync` 与 `SyncFile`/`SyncDir` 保证；JSON、CORS、SSRF 与规则集解析器默认拒绝未知字段、不安全组合与方向混用。
+- **显式持久化与默认 fail-closed**：原子写显式区分无 `fsync` 与 `SyncFile`/`SyncDir` 保证；HTTP JSON 拒绝未知字段、多值和超限请求，`jsonx` 默认拒绝精确重复键，并可显式启用结构体折叠、null 和 object 策略。拒绝的 CORS 预检不会授予跨域访问权限，但 CORS 不等于鉴权或 CSRF；SSRF 保持 fail-closed，规则集不混淆来源与目标 CIDR。
 
 ## 环境要求与安装
 
@@ -33,17 +33,18 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 | --- | --- |
 | `domainmatch` | GC `noscan` 无指针 `FlatSuffixIndex`、构建期 `SuffixMap[V]`、紧凑 ASCII Aho-Corasick `ACMatcher`、带容量/长度溢出校验的 `TryFreeze*` 以及 RFC 6125 单级通配符匹配与 authority 解析（`StripAuthority`、`MatchWildcard*`、`ValidatePattern`）。 |
 | `ruleset` | 不可变 `HostSet`、区间合并 `IPSet`（保留 `<96` 位 IPv4-mapped IPv6 语义）及 `Matcher` 编译；支持严格校验的 canonical JSON、Clash 行式文本及 sing-box JSON 子集导入（不包含 `.mrs`/`.srs` 二进制解码）。 |
-| `fsx` | 显式 `WriteOptions{Perm, SyncFile, SyncDir}` 与 `WriteResult{Renamed}` 分级原子写、两段式 `StageFileAtomic`、跨平台排他锁（`AcquireLock`、`AcquireDirLock`、`AcquireLockContext`，Windows 使用纯 stdlib `kernel32.dll` `LockFileEx`）以及基于 `os.OpenRoot` 的防逃逸 `Roots.OpenRoot` / `ReadFileWithin`。 |
+| `fsx` | 显式文件写入/rename 与持久化边界；固定根目录安全读常规文件（`ReadRegularAt`、`ReadProtectedFile`），权限策略和有界读取；受控目录创建（`Roots.OpenOrCreateDir`）、同根排他锁（`AcquireDirLockAt`）、不可变代次及守卫式 active link 发布（`StageDir`、`PromoteLink`）。保留 `StageFileAtomic`、`AcquireLock`、`AcquireDirLock`、`AcquireLockContext`、`Roots.OpenRoot`、`ReadFileWithin`。 |
 | `iox` | 有界全量读取 `ReadAllMax` 与容量封顶池（`BufferPool`、`BytesPool`、4 档 `TieredBytesPool`）。 |
+| `jsonx` | 传输无关单值 JSON 解码（`DecodeOne`、`DecodeBytes`）、完整字节/深度/EOF 限制、Unicode 校验、顶层 object/null 策略、精确重复键与结构体 Unicode SimpleFold 等价键拒绝、可选拒绝未知字段、脱敏错误。 |
 | `syncx` | 双抖动模式 `Backoff`（`JitterHalf` / `JitterPlusHalf`、`ResetIfHealthy`）、支持 `MaxLag`/`SwapHint` 的按 key 事件合并 `Coalescer`、`context` 感知 `Gate`、支持等待者独立取消的泛型 `Singleflight[K, V]`、动态 `TokenBucket` 与 250 ms 粗粒度时钟 `CoarseNowNano`。 |
 | `lifecycle` | `SignalContext`、幂等阶段追踪 `Shutdown`、两阶段原子热切 `TwoPhase[T]`、`PreparedChange` 及 panic 安全周期循环 `RunPeriodic`。 |
 | `automem` | 纯 stdlib 的 Linux cgroup v1/v2 与 `/proc` 内存配额探测、`GOMEMLIMIT`/`GOGC` `AutoTune`、`ByteBudget`、无锁压力闸门 `Gate`、`Semaphore`、三态水位 `Monitor` 以及 `PlatformProber` 注册点。 |
-| `netx` | IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes` 超网合并、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、最多 16 层的 `UnwrapTCPConn`/`CloseWrite`、socket 缓冲区辅助以及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
-| `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、NAT64 递归解包、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
-| `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`WithLegacyRawAAD`、`AuthenticateKeyID`、`Close()` 密钥清零）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`、`ConstantTimeEqual` 与 `RedactSecret`。 |
-| `httpx` | 严格 `DecodeJSON`/`DecodeOptionalJSON`（限长、`DisallowUnknownFields`、尾随 EOF 校验）、先序列化后写状态的 `WriteJSON`、`WithMaxBodyBytes`、fail-closed `WithCORS`（严禁 `*` 与 `AllowCredentials` 共存）、`WithSecurityHeaders`、`ExtractBearerToken`、被动内容 `ServeUntrusted` 与 `HealthHandler`。 |
+| `netx` | 严格 `ParseAuthority`、`ParseExplicitBind` 语法，IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes`、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、TCP 辅助及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
+| `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、已知 /96 NAT64 解包、拒绝未知 local-use NAT64 布局、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
+| `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`WithLegacyRawAAD`、`AuthenticateKeyID`、`Close()` 原始密钥清理）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`/`RandomBase64URL`、`ConstantTimeEqual` 与 `RedactSecret`。 |
+| `httpx` | 精确 `ParseOrigin`、可指定时钟的 `ParseRetryAfter`，原有严格 `DecodeJSON`/`DecodeOptionalJSON`（限长/未知字段/EOF）、先编码后写响应、请求体限制、CORS/安全头、Bearer 提取、被动内容及健康 Handler。 |
 | `httpx/sse` | `WriteJSON` 将压紧的 JSON、可选 ID 和事件名一次写成 UTF-8 SSE 帧，上限 1 MiB。刷新、鉴权与重放由调用方负责；写失败时停止发送。 |
-| `httpx/spa` | 嵌入式 SPA 与静态资源托管器：支持 `.gz` 预压缩协商与透明流式解压、预计算 SHA-256 `ETag`/`304`、immutable 目录缓存、严格 API/静态后缀 `404` 隔离、`SharedFS` 叠加、`IndexRewriter`、`NewModuleBundleHandler` 与仅限回环目标的 `NewDevLoopbackProxy`。 |
+| `httpx/spa` | 有界 SPA/静态资源服务（`AssetLimits`、gzip/CRC 验证、index/cache 限制、按表示形式校验 ETag）、API/静态 404 隔离、`SharedFS`、`IndexRewriter`、`NewModuleBundleHandler` 和仅限回环开发代理。 |
 | `pagex` | 泛型 `Page[T]`（`NewPage` 永不输出 `null`）、互斥查询参数校验 `ParseQuery`/`ParseValues` 与可选 HMAC 签名过期游标 `CursorCodec`。 |
 | `buildinfo` | 统一的模块版本、VCS revision 与 Go pseudo-version 元数据解析器（`Resolve`）。 |
 | `errx` | 隐藏底层敏感文本且保留 `errors.Is`/`As` 的 `SafeError`，以及省略 panic 值的 `RecoverPanic` 调用栈首帧捕获。 |
@@ -56,14 +57,58 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 ## 调用约定
 
-- `FormatAuto` 遇到以 `{` 开头的无效 JSON 会报错，识别 Clash 时会检查后续指令。所有格式的关键词都需显式启用，默认上限为 256。非严格模式会整条跳过无效的 sing-box 规则。
-- `NewHTTPClient` 每次发送前都会校验 URL，包括首跳和复用连接。请通过 `client.CloseIdleConnections()` 释放空闲连接，避免将 `client.Transport` 断言为 `*http.Transport`。单独使用 `NewTransport` 时需自行逐次调用 `ValidateURL`。NAT64 外层和内嵌地址均受拒绝列表约束。
-- 裸 IPv6 地址按完整主机处理，带端口时请写成 `[地址]:端口`。可信代理的 IPv4 映射前缀在掩码长度至少为 96 位时按 IPv4 匹配。预压缩资源的 gzip 和原文使用不同的强 ETag。
-- 受信目录被替换后需要重新创建 `Roots`。`Roots.OpenRoot` 会核对目录身份。Unix 上 `ReadFileWithin` 会直接拒绝没有写入方的 FIFO。
-- `RunPeriodic` 的 `Wake` 关闭后仍按定时器运行。`TwoPhase` 重复发布当前指针时不会回收该对象。`Semaphore.Acquire` 在取消或监控进入危险水位时结束等待。
+- `FormatAuto` 遇到以 `{` 开头的无效 JSON 会报错，识别 Clash 时会检查后续指令。所有格式的关键词都需显式启用，默认上限为 256。非严格模式会整条跳过无效的 sing-box 规则；严格对象解码拒绝 null 和结构体等价字段冲突，无效 authority 与带 zone 的 IP 不匹配。
+- `NewHTTPClient` 每次发送前都会校验 URL，包括首跳和复用连接。请通过 `client.CloseIdleConnections()` 释放空闲连接，避免将 `client.Transport` 断言为 `*http.Transport`。单独使用 `NewTransport` 时需自行逐次调用 `ValidateURL`。已知 /96 NAT64 的外层与内嵌 IPv4 均受拒绝列表约束。
+- 旧 IP 匹配函数仍将裸 IPv6 当作完整主机。严格 `ParseAuthority` / `ParseOrigin` 默认要求 IPv6 使用括号，拒绝数字别名、通配符、转义、非法 URI 成分与端口，可要求输入本身即规范形式。`ParseExplicitBind` 仅接受数字 IP:port（端口 0 合法），不承担网络监听授权。可信代理的 IPv4 映射前缀在掩码长度至少为 96 位时按 IPv4 匹配。预压缩资源的 gzip 和原文使用不同的强 ETag。
+- 受信目录被替换后须重新创建 `Roots`。新安全读原语要求可信目录与所有者，拒绝观察到的软链和特殊文件，核对打开前后文件身份/权限、实际字节数；Unix 非阻塞打开。`OwnerOnly` 为 0400/0600，`GroupReadable` 另允许 0440/0640；非 Unix 由调用方保证等效 ACL，硬链接和可信发布者并发修改不由本原语授权/序列化。故意使用版本软链时先固定目标代次；旧 `ReadFileWithin` 保留有意固定根/目录语义，并加固非目录与 FIFO 拒绝。
+- `SafeDialer` 仅支持 TCP/UDP，`DialTimeout` 包含 DNS 与全部拨号；显式 localhost 只能解析至 loopback。拒绝未知 local-use NAT64 布局和 opaque URL。
+- `StageDir` / `PromoteLink` 必须在同一稳定根锁内运行，写入方协作。目标父目录必须已存在，由调用方保证创建父目录的持久化；相同代次可幂等重放；不同内容或过期预期 active link 拒绝。若 `Renamed=true`、`Durable=false`，新代次可能已可见，锁内回读确认，不能盲回滚。同目录 rename 仅在 Unix 上保证原子替换，非 Unix 遵循 OS rename 语义。此 API 非 Unix 不支持目录 fsync：StageDir 在发布前失败，PromoteLink 则可能已 rename 但报告持久化失败。
+- 需重复键和深度策略的配置使用 `jsonx`。默认深度 64 层容器，拒绝无效 UTF-8 与孤立 UTF-16 surrogate 转义；默认 exact 保留 JSON map 成员字符串大小写敏感。`StructFold` 仅对普通 Go struct 解码对象拒绝 Unicode SimpleFold 等价键，map/raw/custom decoder 保留精确字符串比较；即使 struct tag 仅大小写等价也拒绝，不推断数字/自定义 map 键的语义碰撞。顶层 `RejectNull` 不拒绝嵌套 null；错误不复述不可信字段名及读取/自定义解析细节。类型解码失败可能已部分赋值，出错时丢弃目标值；现有 HTTP JSON 入口保留原请求行为。
+- `RandomBase64URL(n)` 中 n 是可信的正随机原始字节数（不是字符数），调用方限制分配规模并保护返回 token。关闭 SecretBox/TokenRing 前须等待并发使用者退出，仅保证清理自身的原始密钥缓冲，不宣称标准库扩展密钥状态清零；`ParseRetryAfter` 使用显式时钟解析单个字段值，缺失/非法/溢出返回错误，重复头或调用方重试策略不在该原语内。
+- SPA 有界默认：4096 文件（另限目录数）、128 MiB 总原始字节、32 MiB 单原始文件、256 MiB gzip 展开、2 MiB 原始/重写 index、8 MiB index cache。应用按需配置更严格的 `AssetLimits`。构造时验证 Dist/SharedFS 总量；动态或可变资源请求逐个复验。重新构造 Handler 才刷新总库存/index。自定义 FS 必须像标准 embed.FS/DirFS 一样通过 `fs.ReadDirFile` 提供有界目录遍历。目录扫描和字节预算不是文件系统授权或运行时软链隔离。使用可信不可变 embed.FS、固定根 `os.OpenRoot(dir).FS()` 或操作员控制的不可变目录；可变 `os.DirFS` 可能跟随软链读到目录外。宿主负责插件身份授权，不暴露不可信写入者或上传目录。
+- CORS 拒绝重复/冲突权限头及不允许的预检；普通不允许跨域请求仍进入应用，但无 CORS 许可。Bearer 提取拒绝重复凭据，不等于认证。HealthCheck 共享 deadline，缺失/重复/超时检查均失败，回调须遵守 context。
+- 签名 Cursor 拒绝非规范编码，按 Unix 秒在过期时刻失效，绑定调用方提供的上下文；无签名 Cursor 不承担鉴权，外部长度须调用方限制；分页拒绝 offset+limit 溢出。
+- `RunPeriodic` 每次调用前检查 context，`Wake` 关闭后仍按定时器运行。`TwoPhase` 重复发布当前指针时不会回收该对象。`Semaphore.Acquire` 在取消或监控进入危险水位时结束等待。
 - `Quota.CgroupRoot` 限定祖先检查范围，构造 `Quota` 时请使用具名字段。`UsageBytes` 保留叶子用量，`AvailBytes` 取各层最小余量。默认监控的 `UsagePct` 取各层最高压力，自定义 `ReadOSUsed` 会替代层级采样。`Read*ZeroAlloc` 使用固定缓冲区解析，打开文件仍可能分配内存。
+- ByteBudget 至 MaxInt64 饱和（TryAdd 溢出则拒绝）；Monitor 保证 warning/danger 阈值顺序并限制 hysteresis，使零使用量可恢复，cgroup 计数器使用严格十进制解析。TokenBucket 拒绝非有限或负 rate；合法零 rate 仅保留初始 burst。
 
 ## 快速示例
+
+### 安全配置读取与严格输入
+
+```go
+raw, err := fsx.ReadProtectedFile(configPath, fsx.ReadPolicy{ // 规范绝对路径
+    MaxBytes: 64 << 10, Permissions: fsx.OwnerOnly, RequireNonEmpty: true,
+})
+if err != nil { return err }
+err = jsonx.DecodeBytes(raw, 64<<10, &cfg, jsonx.Options{
+    RequireObject: true, RejectNull: true, DisallowUnknownFields: true,
+    MaxDepth: 32, DuplicateKeys: jsonx.StructFold,
+})
+if err != nil { return err }
+origin, err := httpx.ParseOrigin(cfg.PublicOrigin, httpx.OriginOptions{
+    HTTPSOnly: true, Authority: netx.AuthorityOptions{RequireCanonical: true},
+})
+// 宿主须另行判断 origin.Canonical 和请求 Host 的授权关系。
+```
+
+### 版本目录发布与守卫式切换
+
+```go
+root, err := os.OpenRoot(trustedDir) // trustedDir 与 versions/ 已建立
+if err != nil { return err }
+defer root.Close()
+lock, err := fsx.AcquireDirLockAt(root)
+if err != nil { return err }
+defer lock.Release()
+err = fsx.StageDir(root, "versions/v1", []fsx.StagedFileSpec{
+    {Name: "config", Data: payload, Perm: 0600},
+})
+if err != nil { return err }
+result, err := fsx.PromoteLink(root, "current", "versions/v1", "") // 预期不存在
+// result.Renamed 成立时，即使 fsync 失败也应锁内回读。
+```
+
 
 ### 严格规则集解析与零分配匹配
 
@@ -160,9 +205,17 @@ make test-all
 # 运行基准测试（含内存分配统计）
 make bench
 
-# 检查根模块零第三方依赖
-make check-root-deps
+# 检查根与可选模块的精确依赖
+make check-root-deps check-submodule-deps
+
+# 五目标编译库与测试制品（并非异平台运行测试）
+make check-platforms
+
+# 隔离本地源码消费发版彩排，不创建标签或发布
+make release-check
 ```
+
+详见[模块发布验收](docs/releasing.zh.md)，包括 Go 1.25 最低基线、独立消费者和嵌套标签。
 
 ## 许可证
 

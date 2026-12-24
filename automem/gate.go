@@ -3,6 +3,7 @@ package automem
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 )
 
@@ -30,11 +31,24 @@ func NewByteBudget(maxBytes int64) *ByteBudget {
 
 // ForceAdd adds n bytes unconditionally and returns the number of bytes over
 // maxBytes (>0 means the caller should evict at least that many bytes).
+// The representable accounting ceiling is math.MaxInt64; additions beyond it
+// saturate rather than wrapping into a negative balance.
 func (b *ByteBudget) ForceAdd(n int64) int64 {
 	if b == nil || n <= 0 {
 		return 0
 	}
-	used := b.usedBytes.Add(n)
+	var used int64
+	for {
+		cur := b.usedBytes.Load()
+		if cur > math.MaxInt64-n {
+			used = math.MaxInt64
+		} else {
+			used = cur + n
+		}
+		if b.usedBytes.CompareAndSwap(cur, used) {
+			break
+		}
+	}
 	maxB := b.maxBytes.Load()
 	if maxB > 0 && used > maxB {
 		return used - maxB
@@ -88,17 +102,10 @@ func (b *ByteBudget) TryAdd(n int64) bool {
 	if b == nil || n <= 0 {
 		return true
 	}
-	maxB := b.maxBytes.Load()
-	if maxB <= 0 {
-		b.usedBytes.Add(n)
-		return true
-	}
-	if n > maxB {
-		return false
-	}
 	for {
 		cur := b.usedBytes.Load()
-		if cur+n > maxB {
+		maxB := b.maxBytes.Load()
+		if cur > math.MaxInt64-n || (maxB > 0 && (n > maxB || cur > maxB-n)) {
 			return false
 		}
 		if b.usedBytes.CompareAndSwap(cur, cur+n) {

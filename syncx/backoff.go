@@ -2,6 +2,7 @@ package syncx
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"time"
 )
@@ -46,7 +47,10 @@ func (b *Backoff) Next() time.Duration {
 	case JitterPlusHalf:
 		half := b.current / 2
 		span := max(int64(half), 1)
-		delay = b.current + time.Duration(rand.Int64N(span))
+		// Saturate the positive jitter at the largest representable
+		// duration rather than wrapping into an immediate negative wait.
+		offset := time.Duration(rand.Int64N(span))
+		delay = b.current + min(offset, time.Duration(math.MaxInt64)-b.current)
 	default:
 		half := b.current / 2
 		span := max(int64(b.current-half), 1)
@@ -84,6 +88,6 @@ func (b *Backoff) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		return ctx.Err()
 	}
 }

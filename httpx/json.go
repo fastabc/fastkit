@@ -42,7 +42,7 @@ func DecodeOptionalJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, 
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, allowEmpty bool, opts ...DecodeOption) error {
-	if r == nil || r.Body == nil {
+	if r == nil {
 		if allowEmpty {
 			return nil
 		}
@@ -50,6 +50,17 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any,
 	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxJSONBytes
+	}
+	// Reject a known oversized body even if its malformed prefix would
+	// otherwise make encoding/json stop before the streaming limit.
+	if r.ContentLength > maxBytes {
+		return ErrBodyTooLarge
+	}
+	if r.Body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return ErrInvalidJSON
 	}
 	var cfg decodeConfig
 	for _, opt := range opts {

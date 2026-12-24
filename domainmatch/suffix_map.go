@@ -107,7 +107,7 @@ func NormalizeDomain(domain string) string {
 	if domain == "" {
 		return ""
 	}
-	if domain[0] <= ' ' || domain[len(domain)-1] <= ' ' {
+	if domain[0] <= ' ' || domain[0] >= 0x80 || domain[len(domain)-1] <= ' ' || domain[len(domain)-1] >= 0x80 {
 		domain = strings.TrimSpace(domain)
 		if domain == "" {
 			return ""

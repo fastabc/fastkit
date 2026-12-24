@@ -1,11 +1,11 @@
 package ruleset
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
+
+	"github.com/fastabc/fastkit/jsonx"
 )
 
 type singBoxDocument struct {
@@ -27,15 +27,12 @@ type singBoxRule struct {
 }
 
 func decodeStrictJSON(data []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("unexpected trailing data")
-	}
-	return nil
+	// Use the same structural decoder as the other policy/config surfaces:
+	// duplicate typed field names and null rule objects cannot silently shadow
+	// previously parsed rules.
+	return jsonx.DecodeBytes(data, int64(len(data)), dst, jsonx.Options{
+		RequireObject: true, RejectNull: true, DuplicateKeys: jsonx.StructFold, DisallowUnknownFields: true,
+	})
 }
 
 func parseSingBoxJSON(data []byte, opts ParseOptions) (*RuleSet, *ParseReport, error) {

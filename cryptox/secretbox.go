@@ -111,7 +111,9 @@ func (b *SecretBox) ActiveKeyID() string {
 	return b.active
 }
 
-// Close zeroizes internal copies of all secret key bytes.
+// Close clears internal raw key copies and releases cipher references. The
+// standard library does not expose a way to zeroize expanded cipher state.
+// Call only after concurrent users of the box have drained.
 func (b *SecretBox) Close() {
 	if b == nil {
 		return
@@ -162,7 +164,7 @@ func (b *SecretBox) Open(envelope string, aad []byte) ([]byte, error) {
 		return nil, errors.New("cryptox: unknown secretbox key")
 	}
 	buf, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-	if err != nil || len(buf) < gcm.NonceSize()+gcm.Overhead() {
+	if err != nil || len(buf) < gcm.NonceSize()+gcm.Overhead() || strings.ContainsAny(encoded, "\r\n") {
 		return nil, errors.New("cryptox: invalid ciphertext")
 	}
 	plain, err := gcm.Open(nil, buf[:gcm.NonceSize()], buf[gcm.NonceSize():], b.effectiveAAD(header, aad))
@@ -189,6 +191,9 @@ func (b *SecretBox) AuthenticateKeyID(envelope string, aad []byte) (string, erro
 }
 
 func (b *SecretBox) parseEnvelope(envelope string) (keyID, header, encoded string, err error) {
+	if b == nil || len(b.keys) == 0 {
+		return "", "", "", errors.New("cryptox: secretbox closed or uninitialized")
+	}
 	rest, ok := strings.CutPrefix(envelope, b.prefix+":")
 	if !ok {
 		return "", "", "", errors.New("cryptox: invalid envelope prefix")

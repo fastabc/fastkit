@@ -67,11 +67,11 @@ func (s *IPSet) Len() int {
 	return len(s.v4) + len(s.v6)
 }
 
-// Contains reports whether addr falls within any prefix in s.
+// Contains reports whether an unzoned addr falls within any prefix in s.
 // IPv4-mapped IPv6 addresses match both their unmapped IPv4 prefix entries
 // and any enclosing IPv6 prefixes shorter than /96 (such as ::/80).
 func (s *IPSet) Contains(addr netip.Addr) bool {
-	if s == nil || !addr.IsValid() {
+	if s == nil || !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	if addr.Is4() {

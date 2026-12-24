@@ -131,7 +131,9 @@ func ParseValues(q url.Values, policy Policy) (Query, error) {
 		}
 		page.Offset = (page.Page - 1) * page.Limit
 	}
-	if policy.MaxOffset > 0 && page.Offset > policy.MaxOffset {
+	// Callers commonly form the exclusive end offset. Reject overflow even
+	// when the offset or page-to-offset multiplication itself fits in int.
+	if page.Offset > math.MaxInt-page.Limit || policy.MaxOffset > 0 && page.Offset > policy.MaxOffset {
 		return Query{}, ErrInvalidPageQuery
 	}
 	if hasCursor {

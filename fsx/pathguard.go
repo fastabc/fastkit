@@ -14,8 +14,9 @@ import (
 type Roots struct{ values []allowedRoot }
 
 type allowedRoot struct {
-	path string
-	info os.FileInfo
+	path     string
+	original string
+	info     os.FileInfo
 }
 
 // NewRoots validates and canonicalizes allowedRoots.
@@ -46,7 +47,7 @@ func NewRoots(allowedRoots []string) (Roots, error) {
 		if !info.IsDir() {
 			return Roots{}, fmt.Errorf("fsx: root %q is not a directory", raw)
 		}
-		values = append(values, allowedRoot{root, info})
+		values = append(values, allowedRoot{path: root, original: filepath.Clean(raw), info: info})
 	}
 	return Roots{values: values}, nil
 }
@@ -54,7 +55,8 @@ func NewRoots(allowedRoots []string) (Roots, error) {
 // Check resolves path through existing symlinks and returns its canonical
 // location when it stays inside one of the allowed roots. A final leaf file
 // need not exist; its nearest existing ancestor is resolved first. Device files
-// are always rejected.
+// are always rejected. This pathname preflight does not pin an inode; use
+// OpenRoot or OpenOrCreateDir for descriptor-confined subsequent I/O.
 func (r Roots) Check(path string) (string, error) {
 	root, rel, err := r.resolve(path)
 	if err != nil {
@@ -94,7 +96,7 @@ func (r Roots) OpenRoot(dir string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := os.OpenRoot(root.path)
+	base, err := os.OpenRoot(directoryPath(root.path))
 	if err != nil {
 		return nil, err
 	}
@@ -106,17 +108,59 @@ func (r Roots) OpenRoot(dir string) (*os.Root, error) {
 	if !os.SameFile(root.info, info) {
 		return nil, fmt.Errorf("fsx: allowed root %q changed", root.path)
 	}
-	return base.OpenRoot(rel)
+	return base.OpenRoot(directoryPath(rel))
+}
+
+// OpenOrCreateDir pins an existing configured root and creates missing
+// directory components below it, without creating paths outside the allowed
+// roots. Descendants must be actual operator-managed directories, not links.
+// Existing Roots.OpenRoot retains its intentional in-root symlink behavior.
+// Callers own the returned root and must close it. This does not provide
+// filesystem crash durability; sync directory creation when required.
+func (r Roots) OpenOrCreateDir(path string, perm os.FileMode) (*os.Root, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || perm == 0 || perm&^os.ModePerm != 0 || !PermissionsAllow(perm, OperatorManaged) {
+		return nil, os.ErrInvalid
+	}
+	for _, allowed := range r.values {
+		// The configured spelling may include a trusted system alias, such
+		// as /var on macOS. Pin the originally resolved root; do not resolve
+		// arbitrary descendants when creating them.
+		for _, basePath := range []string{allowed.original, allowed.path} {
+			rel, err := filepath.Rel(basePath, path)
+			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			resolved, err := filepath.EvalSymlinks(basePath)
+			if err != nil || resolved != allowed.path {
+				return nil, os.ErrPermission
+			}
+			base, err := os.OpenRoot(directoryPath(allowed.path))
+			if err != nil {
+				return nil, err
+			}
+			info, err := base.Stat(".")
+			if err != nil || !os.SameFile(allowed.info, info) || !trustedDirectory(info) {
+				_ = base.Close()
+				return nil, os.ErrPermission
+			}
+			result, err := openDirectoryAt(base, rel, true, perm)
+			_ = base.Close()
+			return result, err
+		}
+	}
+	return nil, os.ErrPermission
 }
 
 // ReadFileWithin reads a regular file strictly confined inside root using
-// os.OpenRoot and bounded to maxBytes via iox.ReadAllMax. Directories, FIFOs,
-// and device files are rejected.
+// os.OpenRoot and bounded to maxBytes via iox.ReadAllMax. The root must name
+// an actual directory; directories, FIFOs and device files are rejected as
+// requested file contents. In-root symlinks may be followed; for observed
+// no-symlink and protected-permission checks, use ReadRegularAt instead.
 func ReadFileWithin(root, name string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, iox.ErrInvalidLimit
 	}
-	r, err := os.OpenRoot(root)
+	r, err := os.OpenRoot(directoryPath(root))
 	if err != nil {
 		return nil, err
 	}

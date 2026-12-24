@@ -1,13 +1,13 @@
 package spa
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"bytes"
+	"errors"
 	"io/fs"
 	"net/http"
 	"path"
-	"strconv"
 	"strings"
+	"time"
 )
 
 // ModuleBundleOptions configures dynamic ESM plugin bundle hosting.
@@ -15,17 +15,23 @@ type ModuleBundleOptions struct {
 	AllowedModules func() map[string]fs.FS
 	Precompressed  bool
 	EnableETag     bool
-	CacheControl   string // defaults to "private, max-age=300"
+	CacheControl   string      // defaults to "private, max-age=300"
+	Limits         AssetLimits // bounds each selected dynamic asset
 }
 
 // NewModuleBundleHandler serves trusted module UI bundles keyed by the first
 // path segment ("/<moduleID>/<assetPath>"). Never pass untrusted user uploads.
 func NewModuleBundleHandler(opts ModuleBundleOptions) http.Handler {
+	limits, limitErr := normalizeLimits(opts.Limits)
 	cacheCtrl := opts.CacheControl
 	if cacheCtrl == "" {
 		cacheCtrl = "private, max-age=300"
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if limitErr != nil {
+			http.Error(w, "invalid module asset limits", http.StatusInternalServerError)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -52,41 +58,23 @@ func NewModuleBundleHandler(opts ModuleBundleOptions) http.Handler {
 			hdr.Set("Cross-Origin-Resource-Policy", "same-origin")
 			hdr.Set("Cache-Control", cacheCtrl)
 		}
-		if opts.Precompressed {
-			var etag string
-			if opts.EnableETag {
-				if gz, err := fs.ReadFile(bundle, assetPath+".gz"); err == nil {
-					sum := sha256.Sum256(gz)
-					etag = `"` + hex.EncodeToString(sum[:16]) + `"`
-				}
-			}
-			if servePrecompressed(w, r, bundle, assetPath, etag, applyHeaders) {
-				return
-			}
+		if opts.Precompressed && servePrecompressed(w, r, bundle, assetPath, limits, assetMeta{}, false, opts.EnableETag, applyHeaders) {
+			return
 		}
-		info, err := fs.Stat(bundle, assetPath)
-		if err != nil || !info.Mode().IsRegular() {
+		data, err := readAsset(bundle, assetPath, limits.MaxFileBytes)
+		if errors.Is(err, fs.ErrNotExist) {
 			http.NotFound(w, r)
 			return
 		}
-		data, err := fs.ReadFile(bundle, assetPath)
 		if err != nil {
-			http.NotFound(w, r)
+			http.Error(w, "invalid module asset", http.StatusInternalServerError)
 			return
 		}
 		applyHeaders(w.Header())
 		if opts.EnableETag {
-			etag := strongETag(data)
-			w.Header().Set("ETag", etag)
-			if matchETag(r.Header.Get("If-None-Match"), etag) {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
+			w.Header().Set("ETag", strongETag(data))
 		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(data)
-		}
+		http.ServeContent(w, r, path.Base(assetPath), time.Time{}, bytes.NewReader(data))
+
 	})
 }

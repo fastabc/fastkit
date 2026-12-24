@@ -58,3 +58,29 @@ func unlockFile(f *os.File) error {
 	}
 	return err
 }
+
+func openRootDirLockFile(root *os.Root) (*os.File, error) {
+	const name = ".lock"
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		return f, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	before, err := root.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil, os.ErrPermission
+	}
+	f, err = root.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	actual, e1 := f.Stat()
+	after, e2 := root.Lstat(name)
+	if e1 != nil || e2 != nil || !actual.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(before, actual) || !os.SameFile(actual, after) {
+		_ = f.Close()
+		return nil, os.ErrPermission
+	}
+	return f, nil
+}

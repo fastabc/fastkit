@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-// HealthCheck represents one named readiness probe.
+// HealthCheck represents one named readiness probe. Name must be non-empty
+// and unique within HealthOptions; Check must be non-nil.
 type HealthCheck struct {
 	Name  string
 	Check func(context.Context) error
@@ -25,9 +26,11 @@ type healthResponse struct {
 	Checks  map[string]string `json:"checks,omitempty"`
 }
 
-// HealthHandler returns an http.Handler executing all Checks with Timeout.
-// It responds 200 {"status":"ok"} when all pass and 503 {"status":"unavailable"}
-// if any check fails (returning only "failed" without leaking raw error text).
+// HealthHandler returns a handler executing Checks with a shared deadline.
+// It responds 200 {"status":"ok"} when all pass before the deadline and
+// 503 {"status":"unavailable"} for a failed, missing, ambiguous or expired
+// check (only "failed", never raw error text). Checks must honor context
+// cancellation themselves; the handler does not abandon running callbacks.
 func HealthHandler(opts HealthOptions) http.Handler {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -46,10 +49,12 @@ func HealthHandler(opts HealthOptions) http.Handler {
 		if len(checks) > 0 {
 			resp.Checks = make(map[string]string, len(checks))
 			for _, chk := range checks {
-				if chk.Check == nil {
-					continue
+				_, duplicate := resp.Checks[chk.Name]
+				ok := !duplicate && chk.Name != "" && chk.Check != nil && ctx.Err() == nil
+				if ok {
+					ok = chk.Check(ctx) == nil && ctx.Err() == nil
 				}
-				if err := chk.Check(ctx); err != nil {
+				if !ok {
 					resp.Checks[chk.Name] = "failed"
 					resp.Status = "unavailable"
 					status = http.StatusServiceUnavailable

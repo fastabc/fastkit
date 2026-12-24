@@ -2,6 +2,7 @@ package ruleset
 
 import (
 	"net/netip"
+	"strings"
 
 	"github.com/fastabc/fastkit/domainmatch"
 	"github.com/fastabc/fastkit/netx"
@@ -65,8 +66,16 @@ func (m *Matcher) MatchHost(host string) bool {
 	if m == nil {
 		return false
 	}
-	h, _ := netx.ParseHostPort(host)
-	return m.hosts.MatchNormalized(domainmatch.NormalizeDomain(h))
+	// Bare domains retain the normalization and allocation behavior of HostSet.
+	// An actual authority must be well-formed before any host can match.
+	if strings.ContainsAny(host, ":[]") {
+		a, err := netx.ParseAuthority(strings.TrimSpace(host), netx.AuthorityOptions{AllowBareIPv6: true, AllowTrailingDot: true})
+		if err != nil {
+			return false
+		}
+		host = a.Host
+	}
+	return m.hosts.MatchNormalized(domainmatch.NormalizeDomain(host))
 }
 
 // MatchIP reports whether addr matches any compiled IP/CIDR rule.

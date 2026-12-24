@@ -9,7 +9,7 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 - **Zero external dependencies in the root module**: `github.com/fastabc/fastkit` targets Go `1.25.0` and uses the Go standard library exclusively — zero `require` entries (not even `golang.org/x/sys`).
 - **Isolated optional submodule**: platform syscall probes that require `golang.org/x/sys` live in the standalone `automem/sysprobe` submodule and are enabled explicitly via `sysprobe.Enable()`.
 - **Zero-allocation hot paths**: normalized lookups in `domainmatch`, `ruleset`, and `netx.TrustedProxyMatcher` perform `0 allocs/op`.
-- **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees, JSON/CORS/SSRF helpers reject unsafe or ambiguous inputs by default, and rule-set importers never conflate source and destination CIDRs.
+- **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees, HTTP JSON helpers reject unknown fields, trailing values and oversized requests; `jsonx` rejects exact duplicate keys by default and offers explicit struct-fold, null and object policies. Denied CORS preflights grant no CORS permission; CORS is not authorization/CSRF. SSRF remains fail-closed and rule-set importers never conflate source and destination CIDRs.
 
 ## Requirements & Installation
 
@@ -33,17 +33,18 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 | --- | --- |
 | `domainmatch` | GC `noscan` `FlatSuffixIndex`, build-time `SuffixMap[V]`, compact ASCII Aho-Corasick `ACMatcher`, checked `TryFreeze*` constructors, and RFC 6125 single-label wildcard matching / authority stripping (`StripAuthority`, `MatchWildcard*`, `ValidatePattern`). |
 | `ruleset` | Immutable `HostSet`, merged-interval `IPSet` (preserving `<96`-bit IPv4-mapped IPv6 prefixes), and `Matcher` compilation with strict importers for canonical JSON, Clash line-oriented sets, and a sing-box JSON subset (binary `.mrs`/`.srs` decoding is excluded). |
-| `fsx` | Atomic file writes with explicit `WriteOptions{Perm, SyncFile, SyncDir}` and `WriteResult{Renamed}`, two-step `StageFileAtomic`, cross-platform exclusive locking (`AcquireLock`, `AcquireDirLock`, `AcquireLockContext`; pure-stdlib Windows `LockFileEx`), and symlink-safe `Roots.OpenRoot` / `ReadFileWithin`. |
+| `fsx` | Filesystem writes with explicit rename/durability semantics; pinned-root protected regular-file reads, permissions and byte limits (`ReadRegularAt`, `ReadProtectedFile`), safe directory creation (`Roots.OpenOrCreateDir`), same-root exclusive lock (`AcquireDirLockAt`), immutable generations and guarded active-link publication (`StageDir`, `PromoteLink`). Existing `StageFileAtomic`, `AcquireLock`, `AcquireDirLock`, `AcquireLockContext`, `Roots.OpenRoot` and `ReadFileWithin` remain available. |
 | `iox` | Bounded `ReadAllMax` reader and capacity-capped pools (`BufferPool`, `BytesPool`, 4-tier `TieredBytesPool`). |
+| `jsonx` | Transport-independent single-value JSON decoding (`DecodeOne`, `DecodeBytes`), full byte/depth/EOF bounds, Unicode validity, top-level object/null policy, exact duplicate rejection or Unicode simple-fold collision rejection for typed structs, optional unknown-field rejection and safe error sentinels. |
 | `syncx` | Jittered `Backoff` (`JitterHalf` / `JitterPlusHalf`, `ResetIfHealthy`), per-key `Coalescer` with `MaxLag`/`SwapHint`, context-aware `Gate`, generic `Singleflight[K, V]` with independent waiter cancellation, dynamic `TokenBucket`, and 250 ms `CoarseNowNano`. |
 | `lifecycle` | `SignalContext`, idempotent phase-tracking `Shutdown`, two-phase atomic reload `TwoPhase[T]`, `PreparedChange`, and panic-safe `RunPeriodic`. |
 | `automem` | Pure-stdlib Linux cgroup v1/v2 & `/proc` memory quota detection, `GOMEMLIMIT`/`GOGC` `AutoTune`, `ByteBudget`, lock-free pressure `Gate`, `Semaphore`, three-tier watermark `Monitor`, and `PlatformProber` registration hook. |
-| `netx` | IP/CIDR parsing (`ParsePrefixOrAddr` preserves `<96`-bit mapped IPv6), `CoalescePrefixes` supernet merging, `IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`, `UnwrapTCPConn`/`CloseWrite` (up to 16 layers), socket buffer helpers, and zero-allocation 8 KiB-bounded `TrustedProxyMatcher`. |
-| `netx/ssrf` | Zero-trust outbound `ValidateAddr`/`ValidateURL` (`DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`, NAT64 unwrapping, 6to4/Teredo/zone blocking), dual-record fail-closed `SafeDialer` with RFC 8305 Happy Eyeballs, and proxy-free redirect-safe HTTP `Transport`/`Client`. |
-| `cryptox` | Versioned multi-`keyID` AES-256-GCM `SecretBox` (`WithPrefix`, `WithLegacyRawAAD`, `AuthenticateKeyID`, key zeroization via `Close()`), domain-separated HMAC-SHA256 `TokenRing`, `RandomID`/`RandomHex`, `ConstantTimeEqual`, and `RedactSecret`. |
-| `httpx` | Strict `DecodeJSON`/`DecodeOptionalJSON` (bounded body, `DisallowUnknownFields`, EOF check), buffered `WriteJSON`, `WithMaxBodyBytes`, fail-closed `WithCORS` (never pairs `*` with `AllowCredentials`), `WithSecurityHeaders`, `ExtractBearerToken`, passive `ServeUntrusted`, and `HealthHandler`. |
+| `netx` | Strict `ParseAuthority` and `ParseExplicitBind` syntax, IP/CIDR parsing (`ParsePrefixOrAddr` preserves `<96`-bit mapped IPv6), `CoalescePrefixes`, `IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`, TCP helpers, and zero-allocation 8 KiB-bounded `TrustedProxyMatcher`. |
+| `netx/ssrf` | Zero-trust outbound `ValidateAddr`/`ValidateURL` (`DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`, well-known NAT64 unwrapping, unknown local-use NAT64 layouts and 6to4/Teredo/zone blocking), dual-record fail-closed `SafeDialer` with RFC 8305 Happy Eyeballs, and proxy-free redirect-safe HTTP `Transport`/`Client`. |
+| `cryptox` | Versioned multi-`keyID` AES-256-GCM `SecretBox` (`WithPrefix`, `WithLegacyRawAAD`, `AuthenticateKeyID`, raw key cleanup via `Close()`), domain-separated HMAC-SHA256 `TokenRing`, `RandomID`/`RandomHex`/`RandomBase64URL`, `ConstantTimeEqual`, and `RedactSecret`. |
+| `httpx` | Exact `ParseOrigin`, clock-injected `ParseRetryAfter`, existing strict `DecodeJSON`/`DecodeOptionalJSON` (body/unknown-field/EOF), buffered `WriteJSON`, body limits, CORS/security headers, bearer extraction, passive content and health handlers. |
 | `httpx/sse` | `WriteJSON` emits a bounded (1 MiB), single-write UTF-8 SSE frame with compact JSON data and optional ID/event. The caller owns flushing, authorization and replay; stop on write errors. |
-| `httpx/spa` | Embedded SPA and static asset host supporting precompressed `.gz` negotiation with streaming gunzip fallback, precomputed SHA-256 `ETag`/`304`, immutable directory caching, strict API/extension `404` isolation, `SharedFS` overlay, `IndexRewriter`, `NewModuleBundleHandler`, and loopback-only `NewDevLoopbackProxy`. |
+| `httpx/spa` | Bounded embedded SPA/static asset serving (`AssetLimits`, validated gzip/CRC, bounded index/cache, representation-aware ETag), strict API/static 404 isolation, `SharedFS`, `IndexRewriter`, `NewModuleBundleHandler` and loopback-only development proxy. |
 | `pagex` | Generic `Page[T]` (`NewPage` never emits `null`), mutually exclusive `ParseQuery`/`ParseValues`, and optional HMAC-signed expiring `CursorCodec`. |
 | `buildinfo` | Module version, VCS revision, and Go pseudo-version metadata resolver (`Resolve`). |
 | `errx` | Secret-safe error wrapper (`SafeError`, preserves `errors.Is`/`As`) and non-sensitive `RecoverPanic` frame capture. |
@@ -56,14 +57,56 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 ## Usage notes
 
-- `FormatAuto` rejects malformed JSON starting with `{` and checks for later Clash directives. Keywords require explicit opt-in across formats and default to a limit of 256. Non-strict import skips an invalid sing-box rule as a whole.
-- `NewHTTPClient` checks the URL on every request, including the first and those sent over reused connections. Use `client.CloseIdleConnections()` and avoid asserting `client.Transport` to `*http.Transport`. When using `NewTransport` directly, call `ValidateURL` for each request. Deny lists apply to both the NAT64 address and the embedded IPv4 address.
-- Bare IPv6 literals stay intact. Use `[address]:port` to specify a port. Trusted proxies match IPv4-mapped prefixes of at least 96 bits as IPv4. Precompressed assets use separate strong ETags for gzip and identity responses.
-- Recreate `Roots` after replacing an allowed directory. `Roots.OpenRoot` checks its identity. On Unix, `ReadFileWithin` rejects FIFOs without waiting for a writer.
-- `RunPeriodic` keeps its timer after `Wake` closes. Republishing the current pointer through `TwoPhase` leaves it active. `Semaphore.Acquire` stops waiting on cancellation or a transition into memory danger.
-- `Quota.CgroupRoot` bounds ancestor checks. Use keyed `Quota` literals. `UsageBytes` tracks the leaf and `AvailBytes` takes the minimum headroom across levels. By default, `UsagePct` tracks the highest pressure across levels. Supplying `ReadOSUsed` replaces hierarchical sampling. The `Read*ZeroAlloc` functions parse in fixed buffers. Opening files can still allocate.
+- `FormatAuto` rejects malformed JSON starting with `{` and checks for later Clash directives. Keywords require explicit opt-in across formats and default to a limit of 256. Non-strict import skips an invalid sing-box rule as a whole; strict object parsing rejects nulls and colliding typed fields. Invalid authority and zoned IP addresses do not match.
+- `NewHTTPClient` checks the URL on every request, including the first and those sent over reused connections. Use `client.CloseIdleConnections()` and avoid asserting `client.Transport` to `*http.Transport`. When using `NewTransport` directly, call `ValidateURL` for each request. The well-known NAT64 /96 is checked against both the outer and embedded IPv4 deny lists; unknown local-use NAT64 layouts and opaque URLs are rejected. `SafeDialer` supports TCP/UDP; its `DialTimeout` bounds DNS and all connection attempts, and explicit localhost must resolve only to loopback.
+- Legacy IP matching helpers keep bare IPv6 literals intact. Strict `ParseAuthority` and `ParseOrigin` require bracketed IPv6 by default and reject ambiguous numeric DNS names, wildcard/escaping, unsafe URI components, noncanonical syntax when requested, and malformed ports. `ParseExplicitBind` admits numeric IP:port, including port 0, but does not authorize listening on that network. Trusted proxies match IPv4-mapped prefixes of at least 96 bits as IPv4. Precompressed assets use separate strong ETags for gzip and identity responses.
+- Recreate `Roots` after replacing an allowed directory. Protected reads require trusted directories/owners, reject observed links and special files, check opened identity/mode, and enforce actual byte limits; Unix uses nonblocking open. `OwnerOnly` accepts 0400/0600 and `GroupReadable` also accepts 0440/0640. Non-Unix systems require equivalent ACLs; hard links and concurrent trusted writers remain the operator's responsibility. Intentional version links are handled by pinning the selected generation first. `ReadFileWithin` keeps its intended rooted semantics and hardens non-directory/FIFO rejection.
+- `StageDir` and `PromoteLink` run under the same stable root lock and require trusted cooperative writers. The target parent must already exist (the caller establishes its durability). Identical immutable generations can be replayed; never overwrite a different generation or stale expected link. If `Renamed=true` but `Durable=false`, the new active path may already be visible: read and reconcile under lock. Same-directory rename has atomic replacement semantics on Unix; non-Unix behavior follows the OS rename semantics. Directory fsync is unsupported on non-Unix in this API, so StageDir fails before publication; PromoteLink can report a completed rename and durability failure.
+- Use `jsonx` for configuration requiring duplicate-key and depth policy. Default depth is 64 containers; malformed UTF-8 and unpaired UTF-16 surrogate escapes are rejected. Exact-key comparison preserves case-sensitive JSON map-member strings; `StructFold` rejects Unicode simple-fold-equivalent names for typed struct objects, not for map/raw/custom-decoder objects; it deliberately rejects even case-fold-equivalent struct tags and does not interpret numeric/custom map-key collisions. Top-level `RejectNull` does not reject nested null. Errors contain no untrusted field names or reader/decoder details. On a typed decoding error discard the destination; ordinary decoding may partially populate it. Existing HTTP JSON helpers retain their request-level behavior.
+- `RandomBase64URL(n)` takes a positive trusted raw byte count, not a character count; caller bounds allocation and protects the returned token. Drain concurrent users before closing SecretBox/TokenRing; raw key buffers are cleared, not necessarily standard-library expanded cipher state. `ParseRetryAfter` parses one field value with an explicit clock and returns an error for absent/malformed/overflow values; host retry policy and duplicate headers remain the caller's choice.
+- The bounded SPA defaults are 4096 files (directories separately bounded), 128 MiB total raw distribution, 32 MiB per raw file, 256 MiB expanded gzip, 2 MiB raw/rewritten index, and 8 MiB index-cache bytes. Select tighter `AssetLimits` for smaller applications. Distribution and SharedFS aggregate limits are verified at construction; dynamic or mutable assets are rechecked against per-asset budgets before responding. Reconstruct the handler to refresh aggregate inventory/index. Custom filesystems must support bounded listing through `fs.ReadDirFile`, as standard embed.FS/DirFS do. This scan and byte budget are not filesystem authorization or runtime symlink containment. Use immutable trusted embed.FS, a pinned `os.OpenRoot(dir).FS()`, or an operator-controlled immutable directory; mutable `os.DirFS` can follow links beyond its directory. Keep untrusted writers/uploads outside public assets and authorize bundle identity in the host.
+- CORS rejects repeated/conflicting permission headers and disallowed preflights; ordinary disallowed requests reach the application without CORS permission. Bearer extraction rejects repeated credentials, not an authentication decision. Health checks share a deadline, fail on missing/duplicate/expired checks and must honor the supplied context.
+- Signed cursors reject noncanonical encodings, expire at the exact Unix-second boundary and remain bound to the supplied context; unsigned cursors do not authenticate. Bound external cursor inputs before decoding. Pagination rejects offset-plus-limit overflow.
+- `RunPeriodic` checks context before each callback and keeps its timer after `Wake` closes. Republishing the current pointer through `TwoPhase` leaves it active. `Semaphore.Acquire` stops waiting on cancellation or a transition into memory danger.
+- `Quota.CgroupRoot` bounds ancestor checks. Use keyed `Quota` literals. `UsageBytes` tracks the leaf and `AvailBytes` takes the minimum headroom across levels. By default, `UsagePct` tracks the highest pressure across levels. Supplying `ReadOSUsed` replaces hierarchical sampling. The `Read*ZeroAlloc` functions parse strict decimal counters in fixed buffers. Opening files can still allocate. ByteBudget saturates at MaxInt64 (TryAdd rejects overflow); Monitor orders warning/danger thresholds and clamps hysteresis so zero usage recovers. TokenBucket rejects invalid nonfinite or negative rates; valid zero rate retains only the initial burst.
 
 ## Quick Examples
+
+### Protected Configuration and Strict Input
+
+```go
+raw, err := fsx.ReadProtectedFile(configPath, fsx.ReadPolicy{ // clean absolute path
+    MaxBytes: 64 << 10, Permissions: fsx.OwnerOnly, RequireNonEmpty: true,
+})
+if err != nil { return err }
+err = jsonx.DecodeBytes(raw, 64<<10, &cfg, jsonx.Options{
+    RequireObject: true, RejectNull: true, DisallowUnknownFields: true,
+    MaxDepth: 32, DuplicateKeys: jsonx.StructFold,
+})
+if err != nil { return err }
+origin, err := httpx.ParseOrigin(cfg.PublicOrigin, httpx.OriginOptions{
+    HTTPSOnly: true, Authority: netx.AuthorityOptions{RequireCanonical: true},
+})
+// The application must separately authorize origin.Canonical and request Host.
+```
+
+### Versioned Directory Publication
+
+```go
+root, err := os.OpenRoot(trustedDir) // trustedDir and versions/ already exist
+if err != nil { return err }
+defer root.Close()
+lock, err := fsx.AcquireDirLockAt(root)
+if err != nil { return err }
+defer lock.Release()
+err = fsx.StageDir(root, "versions/v1", []fsx.StagedFileSpec{
+    {Name: "config", Data: payload, Perm: 0600},
+})
+if err != nil { return err }
+result, err := fsx.PromoteLink(root, "current", "versions/v1", "") // expect absent
+// If result.Renamed, reconcile the visible link even when fsync failed.
+```
+
 
 ### Strict Rule-Set Parsing & Zero-Alloc Matching
 
@@ -161,9 +204,17 @@ make test-all
 # Run benchmarks with allocation reporting
 make bench
 
-# Verify zero external dependencies in the root module
-make check-root-deps
+# Verify exact root and opt-in submodule dependencies
+make check-root-deps check-submodule-deps
+
+# Compile production and test packages for five targets (not remote execution)
+make check-platforms
+
+# Offline independent source-module release rehearsal; no tags or publication
+make release-check
 ```
+
+See [release qualification](docs/releasing.md) for the exact Go 1.25 baseline, isolated consumers and nested-module tags.
 
 ## License
 

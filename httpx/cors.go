@@ -77,13 +77,16 @@ func compileCORS(cfg CORSConfig) compiledCORS {
 		methodsHeader:       strings.Join(methods, ", "),
 		headersHeader:       strings.Join(headers, ", "),
 		exposedHeader:       strings.Join(cfg.ExposedHeaders, ", "),
-		maxAgeHeader:        strconv.Itoa(int(maxAge / time.Second)),
+		maxAgeHeader:        strconv.FormatInt(int64(maxAge/time.Second), 10),
 		onDenied:            cfg.OnDenied,
 	}
 }
 
-// WithCORS returns middleware enforcing an explicit CORS policy. DynamicPolicy,
-// when non-nil, is evaluated per request to support hot-reloaded origin lists.
+// WithCORS returns middleware enforcing an explicit CORS response policy.
+// DynamicPolicy, when non-nil, is evaluated per request to support hot-reloaded
+// origin lists. Disallowed preflights are rejected; ordinary requests still
+// reach next without CORS permission headers. This is not a CSRF or general
+// request authorization boundary.
 func WithCORS(cfg CORSConfig) func(http.Handler) http.Handler {
 	static := compileCORS(cfg)
 	dynamic := cfg.DynamicPolicy
@@ -93,21 +96,20 @@ func WithCORS(cfg CORSConfig) func(http.Handler) http.Handler {
 			if dynamic != nil {
 				pol = compileCORS(dynamic(r))
 			}
-			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			origins := r.Header.Values("Origin")
 			w.Header().Add("Vary", "Origin")
-			if origin == "" {
+			if len(origins) == 0 {
 				next.ServeHTTP(w, r)
 				return
 			}
-			isPreflight := r.Method == http.MethodOptions &&
-				strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")) != ""
+			requestedMethods := r.Header.Values("Access-Control-Request-Method")
+			isPreflight := r.Method == http.MethodOptions && len(requestedMethods) > 0
 			if isPreflight {
 				w.Header().Add("Vary", "Access-Control-Request-Method")
 				w.Header().Add("Vary", "Access-Control-Request-Headers")
+				w.Header().Add("Vary", "Access-Control-Request-Private-Network")
 			}
-
-			_, exactOK := pol.exact[origin]
-			if !exactOK && !pol.allowWildcard {
+			deny := func() {
 				if isPreflight {
 					if pol.onDenied != nil {
 						pol.onDenied(w, r)
@@ -117,6 +119,23 @@ func WithCORS(cfg CORSConfig) func(http.Handler) http.Handler {
 					return
 				}
 				next.ServeHTTP(w, r)
+			}
+			// Origin is a single field, not a comma-separated list. Never grant
+			// CORS from the first of conflicting field values, even under a
+			// wildcard policy. Preserve explicitly configured opaque/custom
+			// scheme origins; this check does not normalize their identity.
+			if len(origins) != 1 || isPreflight && (len(requestedMethods) != 1 || !validSingleHeaderValue(strings.Trim(requestedMethods[0], " \t"))) {
+				deny()
+				return
+			}
+			origin := strings.Trim(origins[0], " \t")
+			if !validSingleHeaderValue(origin) {
+				deny()
+				return
+			}
+			_, exactOK := pol.exact[origin]
+			if !exactOK && !pol.allowWildcard {
+				deny()
 				return
 			}
 
@@ -133,7 +152,8 @@ func WithCORS(cfg CORSConfig) func(http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Methods", pol.methodsHeader)
 				w.Header().Set("Access-Control-Allow-Headers", pol.headersHeader)
 				w.Header().Set("Access-Control-Max-Age", pol.maxAgeHeader)
-				if pol.allowPrivateNetwork && strings.EqualFold(strings.TrimSpace(r.Header.Get("Access-Control-Request-Private-Network")), "true") {
+				privateNetwork := r.Header.Values("Access-Control-Request-Private-Network")
+				if pol.allowPrivateNetwork && len(privateNetwork) == 1 && strings.EqualFold(strings.Trim(privateNetwork[0], " \t"), "true") {
 					w.Header().Set("Access-Control-Allow-Private-Network", "true")
 				}
 				w.WriteHeader(http.StatusNoContent)

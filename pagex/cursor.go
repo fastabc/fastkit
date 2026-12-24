@@ -34,16 +34,24 @@ func NewCursorCodec(ring *cryptox.TokenRing, domain string) *CursorCodec {
 	return &CursorCodec{ring: ring, domain: domain, now: time.Now}
 }
 
-// Encode serializes payload with optional expiry ttl (0 = no expiry) and binds
+// Encode serializes payload with optional expiry ttl (0 = no expiry; negative
+// values are invalid). Expiry has Unix-second precision and excludes the
+// expiration instant. A nil codec selects unsigned mode. Encode binds
 // the HMAC signature (if ring != nil) to binding (e.g. encoded filter/scope).
 func (c *CursorCodec) Encode(payload, binding []byte, ttl time.Duration) (string, error) {
+	if ttl < 0 {
+		return "", ErrInvalidCursor
+	}
 	var exp int64
 	if ttl > 0 {
-		now := c.now
-		if now == nil {
-			now = time.Now
+		now := time.Now
+		if c != nil && c.now != nil {
+			now = c.now
 		}
 		exp = now().Add(ttl).Unix()
+		if exp <= 0 {
+			return "", ErrInvalidCursor
+		}
 	}
 	raw := make([]byte, 8+len(payload))
 	binary.BigEndian.PutUint64(raw[:8], uint64(exp))
@@ -59,28 +67,38 @@ func (c *CursorCodec) Encode(payload, binding []byte, ttl time.Duration) (string
 	return encoded + "~" + sig, nil
 }
 
-// Decode verifies signature (when ring != nil), binding, and expiry, returning payload.
+// Decode verifies the canonical cursor format, signature (when ring != nil),
+// binding and expiry, returning the payload. Unsigned cursors are not an
+// authorization or integrity boundary. Use ParseValues or another caller-side
+// limit to bound externally supplied cursor lengths before decoding.
 func (c *CursorCodec) Decode(token string, binding []byte) ([]byte, error) {
 	if token == "" {
 		return nil, ErrInvalidCursor
 	}
 	encoded, sig, hasSig := strings.Cut(token, "~")
+	signed := c != nil && c.ring != nil
+	if signed != hasSig || strings.ContainsAny(encoded, "\r\n") {
+		return nil, ErrInvalidCursor
+	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil || len(raw) < 8 {
 		return nil, ErrInvalidCursor
 	}
-	if c != nil && c.ring != nil {
-		if !hasSig || !c.ring.VerifySignature(c.domain, framedCursorMessage(raw, binding), sig) {
+	if signed {
+		if !c.ring.VerifySignature(c.domain, framedCursorMessage(raw, binding), sig) {
 			return nil, ErrInvalidCursor
 		}
 	}
 	exp := int64(binary.BigEndian.Uint64(raw[:8]))
+	if exp < 0 {
+		return nil, ErrInvalidCursor
+	}
 	if exp > 0 {
 		now := time.Now
 		if c != nil && c.now != nil {
 			now = c.now
 		}
-		if now().Unix() > exp {
+		if now().Unix() >= exp {
 			return nil, ErrExpiredCursor
 		}
 	}
