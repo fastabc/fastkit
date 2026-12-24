@@ -314,6 +314,30 @@ func TestCanonicalEntryOptions(t *testing.T) {
 	}
 }
 
+func TestCanonicalInvalidCIDRStrictAndSkip(t *testing.T) {
+	input := `{"host_exact":["svc.example"],"ip_cidrs":["10.0.0.0/8","bad-cidr","2001:db8::/32"]}`
+	for _, format := range []Format{FormatAuto, FormatCanonicalJSON} {
+		t.Run(string(format), func(t *testing.T) {
+			if rs, rep, err := Parse(strings.NewReader(input), format, ParseOptions{Strict: true}); err == nil || rs != nil || rep != nil {
+				t.Fatalf("strict parse = %+v, %+v, %v; want rejection", rs, rep, err)
+			}
+			rs, rep, err := Parse(strings.NewReader(input), format, ParseOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Added != 3 || len(rep.Skipped) != 1 || rep.Skipped[0].Raw != "bad-cidr" ||
+				!strings.Contains(rep.Skipped[0].Reason, "ip_cidrs[1]") {
+				t.Fatalf("unexpected report: %+v", rep)
+			}
+			m := rs.Compile()
+			if !m.MatchHost("svc.example") || !m.MatchIP(netip.MustParseAddr("10.2.3.4")) ||
+				!m.MatchIP(netip.MustParseAddr("2001:db8::1")) || m.MatchIP(netip.MustParseAddr("11.2.3.4")) {
+				t.Fatal("valid rules lost or unexpected IP matched")
+			}
+		})
+	}
+}
+
 func TestAutoLateClashDirective(t *testing.T) {
 	for _, n := range []int{0, 15, 16, 100} {
 		src := strings.Repeat("a.example\n", n) + "DOMAIN-SUFFIX,b.example\n"

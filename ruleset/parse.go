@@ -83,9 +83,14 @@ func parseCanonicalJSON(data []byte, opts ParseOptions) (*RuleSet, *ParseReport,
 			rep.Skipped = append(rep.Skipped, SkippedRule{Raw: value, Reason: msg})
 		}
 	}
-	for _, c := range raw.IPCIDRs {
+	for i, c := range raw.IPCIDRs {
 		if err := rs.AddIPCIDR(c); err != nil {
-			return nil, nil, err
+			msg := fmt.Sprintf("ip_cidrs[%d]: %v", i, err)
+			if opts.Strict {
+				return nil, nil, fmt.Errorf("ruleset: %s", msg)
+			}
+			rep.Skipped = append(rep.Skipped, SkippedRule{Raw: c, Reason: msg})
+			continue
 		}
 		rep.Added++
 	}
