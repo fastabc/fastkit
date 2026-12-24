@@ -42,6 +42,7 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 | `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、NAT64 递归解包、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
 | `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`WithLegacyRawAAD`、`AuthenticateKeyID`、`Close()` 密钥清零）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`、`ConstantTimeEqual` 与 `RedactSecret`。 |
 | `httpx` | 严格 `DecodeJSON`/`DecodeOptionalJSON`（限长、`DisallowUnknownFields`、尾随 EOF 校验）、先序列化后写状态的 `WriteJSON`、`WithMaxBodyBytes`、fail-closed `WithCORS`（严禁 `*` 与 `AllowCredentials` 共存）、`WithSecurityHeaders`、`ExtractBearerToken`、被动内容 `ServeUntrusted` 与 `HealthHandler`。 |
+| `httpx/sse` | `WriteJSON` 将压紧的 JSON、可选 ID 和事件名一次写成 UTF-8 SSE 帧，上限 1 MiB。刷新、鉴权与重放由调用方负责；写失败时停止发送。 |
 | `httpx/spa` | 嵌入式 SPA 与静态资源托管器：支持 `.gz` 预压缩协商与透明流式解压、预计算 SHA-256 `ETag`/`304`、immutable 目录缓存、严格 API/静态后缀 `404` 隔离、`SharedFS` 叠加、`IndexRewriter`、`NewModuleBundleHandler` 与仅限回环目标的 `NewDevLoopbackProxy`。 |
 | `pagex` | 泛型 `Page[T]`（`NewPage` 永不输出 `null`）、互斥查询参数校验 `ParseQuery`/`ParseValues` 与可选 HMAC 签名过期游标 `CursorCodec`。 |
 | `buildinfo` | 统一的模块版本、VCS revision 与 Go pseudo-version 元数据解析器（`Resolve`）。 |
@@ -160,7 +161,7 @@ make test-all
 make bench
 
 # 检查根模块零第三方依赖
-GOWORK=off go list -m all
+make check-root-deps
 ```
 
 ## 许可证

@@ -42,6 +42,7 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 | `netx/ssrf` | Zero-trust outbound `ValidateAddr`/`ValidateURL` (`DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`, NAT64 unwrapping, 6to4/Teredo/zone blocking), dual-record fail-closed `SafeDialer` with RFC 8305 Happy Eyeballs, and proxy-free redirect-safe HTTP `Transport`/`Client`. |
 | `cryptox` | Versioned multi-`keyID` AES-256-GCM `SecretBox` (`WithPrefix`, `WithLegacyRawAAD`, `AuthenticateKeyID`, key zeroization via `Close()`), domain-separated HMAC-SHA256 `TokenRing`, `RandomID`/`RandomHex`, `ConstantTimeEqual`, and `RedactSecret`. |
 | `httpx` | Strict `DecodeJSON`/`DecodeOptionalJSON` (bounded body, `DisallowUnknownFields`, EOF check), buffered `WriteJSON`, `WithMaxBodyBytes`, fail-closed `WithCORS` (never pairs `*` with `AllowCredentials`), `WithSecurityHeaders`, `ExtractBearerToken`, passive `ServeUntrusted`, and `HealthHandler`. |
+| `httpx/sse` | `WriteJSON` emits a bounded (1 MiB), single-write UTF-8 SSE frame with compact JSON data and optional ID/event. The caller owns flushing, authorization and replay; stop on write errors. |
 | `httpx/spa` | Embedded SPA and static asset host supporting precompressed `.gz` negotiation with streaming gunzip fallback, precomputed SHA-256 `ETag`/`304`, immutable directory caching, strict API/extension `404` isolation, `SharedFS` overlay, `IndexRewriter`, `NewModuleBundleHandler`, and loopback-only `NewDevLoopbackProxy`. |
 | `pagex` | Generic `Page[T]` (`NewPage` never emits `null`), mutually exclusive `ParseQuery`/`ParseValues`, and optional HMAC-signed expiring `CursorCodec`. |
 | `buildinfo` | Module version, VCS revision, and Go pseudo-version metadata resolver (`Resolve`). |
@@ -161,7 +162,7 @@ make test-all
 make bench
 
 # Verify zero external dependencies in the root module
-GOWORK=off go list -m all
+make check-root-deps
 ```
 
 ## License
