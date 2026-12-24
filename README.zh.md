@@ -1,5 +1,9 @@
 # FastKit
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/fastabc/fastkit.svg)](https://pkg.go.dev/github.com/fastabc/fastkit)
+[![CI](https://github.com/fastabc/fastkit/actions/workflows/ci.yml/badge.svg)](https://github.com/fastabc/fastkit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/fastabc/fastkit)](https://github.com/fastabc/fastkit/releases)
+
 [English](README.md)
 
 FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分级持久化的文件原子操作、有界 I/O 与缓冲池、并发控制、生命周期编排、内存治理、SSRF 安全外呼、版本化信封加密、严格 HTTP 基础设施以及嵌入式 SPA 托管等通用原语。
@@ -53,7 +57,7 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 | 子模块 | 依赖 | 职责说明 |
 | --- | --- | --- |
-| `automem/sysprobe` | `fastkit v0.1.0-alpha.1`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `automem/sysprobe` | `fastkit v0.2.0`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
 
 ## 调用约定
 

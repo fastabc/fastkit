@@ -2,14 +2,14 @@
 
 [简体中文](releasing.zh.md)
 
-The source module, the optional platform probe and consumer projects have independent version boundaries. The planned root version is `v0.2.0` (Git tag, **not a tracked version constant**). Local preparation and passing tests do not create that version in a remote registry.
+The source module, the optional platform probe and consumer projects have independent version boundaries. The current root release is `v0.2.0` (Git tag, **not a tracked version constant**). Local preparation and passing tests do not create new tags or releases in a remote registry.
 
 | Module | Minimum Go | Dependency contract |
 | --- | --- | --- |
 | `github.com/fastabc/fastkit` | 1.25.0 | standard library and its own packages only |
 | `github.com/fastabc/fastkit/automem/sysprobe` | 1.25.0 | FastKit root and pinned `golang.org/x/sys`; independently opted into with `sysprobe.Enable()` |
 
-The existing checked-in sysprobe manifest may still pin the already published root version. Do not replace this pin with an unpublished version just to prepare the root release. If publishing a matching sysprobe version is desired, first make the root release reachable, then update and verify the optional module's actual dependency version and publish a directory-prefixed tag, `automem/sysprobe/v0.2.0`. No other project is automatically updated.
+The checked-in sysprobe manifest pins the reachable root release (`v0.2.0`). For future releases, do not replace this pin with an unpublished version before the root tag is reachable; once a new root release is reachable, update and verify the optional module's actual dependency version and publish its directory-prefixed tag (for example, `automem/sysprobe/v0.2.0`). No other project is automatically updated.
 
 ## Local gates
 

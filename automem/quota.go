@@ -1,16 +1,3 @@
-// Package automem provides cross-platform, container-aware (Linux cgroups v1/v2,
-// Windows Job Objects) and host-aware (Linux procfs/sysinfo, macOS/BSD sysctl,
-// Windows GlobalMemoryStatusEx) Go memory governance across three layers:
-//
-//  1. Runtime configuration: automatic GOMEMLIMIT & GOGC tuning from container
-//     or system quotas (inspired by KimMachineGun/automemlimit), with explicit
-//     off-heap/CGO reserve deduction and 32-bit address-space clamping.
-//  2. Application primitives: context-aware concurrency semaphores, lock-free
-//     admission gates, byte-level cache budgets, and capacity-capped buffer
-//     pools that discard oversized (>64 KiB) allocations.
-//  3. Real-RSS / container watermark self-protection: periodic
-//     polling with Normal (<70%), Warning (70%–85%), and Danger (>85% fast-fail)
-//     states, plus automatic atomic pprof heap snapshot capture above 80% usage.
 package automem
 
 import (

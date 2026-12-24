@@ -1,4 +1,3 @@
-// Package iox provides small, transport-independent I/O helpers.
 package iox
 
 import (

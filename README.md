@@ -1,5 +1,9 @@
 # FastKit
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/fastabc/fastkit.svg)](https://pkg.go.dev/github.com/fastabc/fastkit)
+[![CI](https://github.com/fastabc/fastkit/actions/workflows/ci.yml/badge.svg)](https://github.com/fastabc/fastkit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/fastabc/fastkit)](https://github.com/fastabc/fastkit/releases)
+
 [中文文档](README.zh.md)
 
 FastKit is a lightweight Go infrastructure library providing reusable primitives for domain and IP matching, durable filesystem operations, bounded I/O, concurrency control, lifecycle orchestration, memory governance, SSRF-safe networking, authenticated encryption, strict HTTP helpers, and embedded SPA serving.
@@ -53,7 +57,7 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 | Submodule | Dependencies | Summary |
 | --- | --- | --- |
-| `automem/sysprobe` | `fastkit v0.1.0-alpha.1`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `automem/sysprobe` | `fastkit v0.2.0`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
 
 ## Usage notes
 
