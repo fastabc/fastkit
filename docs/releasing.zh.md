@@ -21,10 +21,11 @@ make GOPROXY=off test-all release-check
 make GOPROXY=off check-platforms
 ```
 
-- `test-all`：分别执行根及可选模块的本机 vet/race；精确检查模块、生产包与测试包导入图，`go list` 失败不会被管道吞掉。`check-release-manifests` 检查 Go 基线、预期依赖、版本格式及不存在开发替换、占位和测试版本。
-- `check-platforms`：在临时目录交叉编译 Linux amd64/arm64、macOS arm64、Windows amd64/arm64 的生产和测试包，可用 `CROSS_TARGETS` 增加目标。可选探针使用临时 alternate modfile 指向当前候选根库交叉编译，不修改受控 pin。非当前平台仅是**编译验证**；ACL、文件锁、非阻塞 I/O、持久化须在各平台原生测试。CI 配置 Linux/macOS/Windows 原生 race 测试矩阵；正式发版须确认实际候选 commit 的 CI 全绿。
-- `release-check` / `test-release-dryrun`：按当前候选源码（含工作区受控及非忽略的未跟踪文件，不含被忽略的本地缓存）生成临时 Go Module Archive 和内容决定的测试版本 `v0.2.0-testrelease.g...`。仅临时 sysprobe manifest 指向这个模拟根版本。独立两个 Consumer、新 Module Cache、严格本地 File Proxy、没有 replace，执行 checksum verify、公开 API 测试和显式注册探针。根 Consumer 不得出现外部模块，可选 Consumer 只额外含 sysprobe 与固定的 `x/sys`。Python 3 仅用于临时打包，不是 Go 库依赖。
-- 离线彩排依赖已缓存的 `x/sys` ZIP、元信息和受控模块校验和；使用前确保缓存可用。模拟私有版本不可能存在于公网上的 SumDB，仅临时该模块命名空间豁免，绝不改全局校验设置。操作不访问外部代理、不创建真实标签、不上传、不改其他消费仓。
+- `test-all`：分别执行根及可选模块的本机 vet/race；通过 `tools/check-deps.sh` 精确检查模块、生产包与测试包导入图，`go list` 失败不会被管道吞掉。
+- `check-platforms`：通过 `tools/check-platforms.sh` 在临时目录交叉编译 Linux amd64/arm64、macOS arm64、Windows amd64/arm64 的生产和测试包，可用 `CROSS_TARGETS` 增加目标。可选探针使用临时 alternate modfile 指向当前候选根库交叉编译，不修改受控 pin。非当前平台仅是**编译验证**；ACL、文件锁、非阻塞 I/O、持久化须在各平台原生测试。CI 配置 Linux/macOS/Windows 原生 race 测试矩阵；正式发版须确认实际候选 commit 的 CI 全绿。
+- `release-check` / `fastrelease-*`：使用 `fastrelease v0.1.3` 对冻结提交 `HEAD` 执行只读发版门禁，读取 [tools/release-policy.json](../tools/release-policy.json) 与 `tools/testdata/` 下的消费端夹具。`fastrelease check` 检查 Go 基线、预期依赖契约、版本格式及不存在开发替换、占位或测试版本；`fastrelease candidate` 将冻结源码打包为只读本地 File Proxy，在全新 Module Cache 中无 `replace` 执行校验和验证、公开 API 测试与显式探针注册（无 Python 依赖）。
+- 离线彩排依赖本地缓存的外部模块（`golang.org/x/sys`）；如本地模块缓存为空，可先联网执行一次 `make fastrelease-prefetch`。候选模拟版本不可能存在于公网 SumDB，`fastrelease` 仅临时隔离候选模块命名空间，绝不修改全局 Go 配置，也不创建真实标签、不上传、不改消费仓。
+- CI 通过固定完整提交 SHA 的 FastRelease Composite Action 安装 `fastrelease v0.1.3`，使用独立固定的归档 SHA-256 对照 `SHA256SUMS` 及下载的归档进行校验，再执行 `check`、仅选根模块（`--target .`）与全量 `plan`、`prefetch` 及选择/全量 `candidate`，与三平台原生测试矩阵并行。本地快捷入口为 `make fastrelease-check`、`make fastrelease-plan`、`make fastrelease-prefetch`、`make fastrelease-candidate`（需 Go 1.25.0）。实际打标、发布和各系统原生探针测试仍保留在本仓内。
 
 ## 获明确授权后的正式版本步骤
 

@@ -215,7 +215,7 @@ make check-root-deps check-submodule-deps
 # 五目标编译库与测试制品（并非异平台运行测试）
 make check-platforms
 
-# 隔离本地源码消费发版彩排，不创建标签或发布
+# 通过 fastrelease 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
 make release-check
 ```
 

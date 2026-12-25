@@ -214,7 +214,7 @@ make check-root-deps check-submodule-deps
 # Compile production and test packages for five targets (not remote execution)
 make check-platforms
 
-# Offline independent source-module release rehearsal; no tags or publication
+# Offline read-only release gate via fastrelease (requires fastrelease; no tags or publication)
 make release-check
 ```
 

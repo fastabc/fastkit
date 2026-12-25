@@ -3,12 +3,15 @@
 package fsx
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -207,6 +210,37 @@ func TestPromotersSerializedByRootLock(t *testing.T) {
 	}
 }
 
+// openCurrentRootForTest opens the active "current/." generation directory.
+// On Darwin/APFS, os.Root.OpenRoot("current/.") resolves the symlink across
+// two syscalls: openat(O_NOFOLLOW|O_DIRECTORY) returns ENOTDIR, and then
+// os.checkSymlink calls readlinkat. When PromoteLink concurrently replaces
+// "current" via renameat, a narrow APFS vnode/namecache window can cause
+// readlinkat to fail transiently, which os.checkSymlink masks back to ENOTDIR.
+// Retry only that bounded Darwin window; persistent errors still fail, and the
+// post-flip verification below performs a direct open with no retry.
+func openCurrentRootForTest(root *os.Root) (*os.Root, error) {
+	const maxDarwinAttempts = 8
+	attempts := 1
+	if runtime.GOOS == "darwin" {
+		attempts = maxDarwinAttempts
+	}
+	var (
+		gen *os.Root
+		err error
+	)
+	for range attempts {
+		gen, err = root.OpenRoot("current/.")
+		if err == nil {
+			return gen, nil
+		}
+		if runtime.GOOS != "darwin" || (!errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, fs.ErrNotExist)) {
+			return nil, err
+		}
+		runtime.Gosched()
+	}
+	return nil, err
+}
+
 func TestAtomicCurrentKeepsPairInOneGeneration(t *testing.T) {
 	root := openTestRoot(t, t.TempDir())
 	lock, err := AcquireDirLockAt(root)
@@ -225,13 +259,18 @@ func TestAtomicCurrentKeepsPairInOneGeneration(t *testing.T) {
 	if _, err := PromoteLink(root, "current", "one", ""); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	failure := make(chan error, 1)
+	defer func() {
+		cancel()
+		<-done
+	}()
 	go func() {
 		defer close(done)
 		previous, target := "one", "two"
 		for range 30 {
-			if t.Context().Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			if _, err := PromoteLink(root, "current", target, previous); err != nil {
@@ -243,7 +282,7 @@ func TestAtomicCurrentKeepsPairInOneGeneration(t *testing.T) {
 	}()
 	var reads int
 	for {
-		gen, err := root.OpenRoot("current/.")
+		gen, err := openCurrentRootForTest(root)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -263,6 +302,17 @@ func TestAtomicCurrentKeepsPairInOneGeneration(t *testing.T) {
 			}
 			if reads < 1 {
 				t.Fatal("no read during flips")
+			}
+			// At rest, a direct open without retries must succeed cleanly.
+			finalGen, err := root.OpenRoot("current/.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, ea := ReadRegularAt(finalGen, "left", ReadPolicy{MaxBytes: 3, Permissions: OwnerOnly})
+			b, eb := ReadRegularAt(finalGen, "right", ReadPolicy{MaxBytes: 3, Permissions: OwnerOnly})
+			_ = finalGen.Close()
+			if ea != nil || eb != nil || string(a) != string(b) {
+				t.Fatalf("final mixed generation %q %q (%v,%v)", a, b, ea, eb)
 			}
 			return
 		default:

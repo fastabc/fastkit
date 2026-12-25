@@ -18,16 +18,16 @@ jobs:
         go: ['1.25.0', '1.27.5']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
       - name: Verify independent import and module graphs
         shell: bash
         run: |
-          ./scripts/check-deps.sh root
-          ./scripts/check-deps.sh sysprobe
+          ./tools/check-deps.sh root
+          ./tools/check-deps.sh sysprobe
       - name: Locate native C compiler for Windows race builds
         if: runner.os == 'Windows'
         shell: pwsh
@@ -50,9 +50,32 @@ jobs:
           go -C automem/sysprobe test -race -count=1 ./...
       - name: Cross-compile library and independent module
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
-        run: ./scripts/check-platforms.sh
-      - name: Verify separate local module archives in fresh consumers
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
+        run: ./tools/check-platforms.sh
+
+  fastrelease:
+    name: FastRelease Read-Only Gate (v0.1.3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25.0'
+          cache-dependency-path: '**/go.sum'
+      - name: Install fastrelease v0.1.3 (verified SHA-256)
+        uses: fastabc/fastrelease@bcd6d035296ed60a36f1e5d71151cefa520728c5
+        with:
+          version: v0.1.3
+          sha256: 93bcff7da96ea86989b27a24d23d0e8a5a9d37a4a9256e4e7d491bf5dc3f6e6b
+      - name: Run fastrelease check, plan, prefetch, and selective/full candidate
+        shell: bash
         run: |
-          ./scripts/check-release-manifests.sh
-          ./scripts/test-release-dryrun.sh
+          set -euo pipefail
+          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json
+          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto --target .
+          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto
+          "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json --network --go "$(command -v go)"
+          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target . --trust-fixtures --go "$(command -v go)"
+          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target all --trust-fixtures --go "$(command -v go)"
