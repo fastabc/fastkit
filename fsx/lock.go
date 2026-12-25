@@ -62,7 +62,7 @@ func AcquireDirLockAt(root *os.Root) (*Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	f, err := openRootDirLockFile(dir)
 	if err != nil {
 		return nil, err

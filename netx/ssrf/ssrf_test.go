@@ -81,7 +81,11 @@ func TestValidateURLAndRedirectBlocking(t *testing.T) {
 	defer redir.Close()
 
 	client := NewHTTPClient(Policy{AllowLoopback: true, AllowPlainHTTP: true})
-	if _, err := client.Get(redir.URL); !errors.Is(err, ErrRedirectBlocked) {
+	resp, err := client.Get(redir.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, ErrRedirectBlocked) {
 		t.Fatalf("default client must block redirect, got: %v", err)
 	}
 }
@@ -106,7 +110,11 @@ func TestInitialURLPolicy(t *testing.T) {
 		{"https://example.invalid/", false, errLookup},
 	} {
 		c := NewHTTPClient(Policy{AllowPlainHTTP: tc.allowHTTP, Resolver: rejectingResolver{}})
-		if _, err := c.Get(tc.url); !errors.Is(err, tc.want) {
+		resp, err := c.Get(tc.url)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.url, err, tc.want)
 		}
 	}
@@ -202,10 +210,14 @@ func TestClientChecksURLWithIdleConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	body := &requestBody{Reader: strings.NewReader("test")}
 	u := strings.Replace(srv.URL, "://", "://user@", 1)
-	if _, err := client.Post(u, "text/plain", body); !errors.Is(err, ErrInvalidURL) || !body.closed || requests.Load() != 1 {
+	postResp, err := client.Post(u, "text/plain", body)
+	if postResp != nil {
+		_ = postResp.Body.Close()
+	}
+	if !errors.Is(err, ErrInvalidURL) || !body.closed || requests.Load() != 1 {
 		t.Fatalf("rejected request: err=%v closed=%t requests=%d", err, body.closed, requests.Load())
 	}
 }
@@ -255,7 +267,11 @@ func TestPlainHTTPLocalhostMustResolveOnlyToLoopback(t *testing.T) {
 		},
 	}
 	c := NewHTTPClient(policy)
-	if _, err := c.Get("http://localhost:43123/"); !errors.Is(err, ErrBlockedDestination) || attempted.Load() != 0 {
+	blockedResp, err := c.Get("http://localhost:43123/")
+	if blockedResp != nil {
+		_ = blockedResp.Body.Close()
+	}
+	if !errors.Is(err, ErrBlockedDestination) || attempted.Load() != 0 {
 		t.Fatalf("explicit localhost escaped loopback: %v, dial attempts=%d", err, attempted.Load())
 	}
 	// A legitimate explicit localhost still works without globally allowing
@@ -273,7 +289,7 @@ func TestPlainHTTPLocalhostMustResolveOnlyToLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatal("local HTTP exception no longer works")
 	}
@@ -297,7 +313,11 @@ func TestClientRejectsOpaqueAuthorityMismatch(t *testing.T) {
 	req.URL.Opaque = "//localhost:43123/"
 	// The string representation previously passed the loopback HTTP
 	// exception even though http.Transport would dial URL.Host.
-	if _, err := client.Do(req); !errors.Is(err, ErrInvalidURL) || !body.closed || attempted.Load() != 0 {
+	resp, err := client.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, ErrInvalidURL) || !body.closed || attempted.Load() != 0 {
 		t.Fatalf("opaque URL: err=%v closed=%t dial attempts=%d", err, body.closed, attempted.Load())
 	}
 }

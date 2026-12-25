@@ -100,7 +100,7 @@ func (r Roots) OpenRoot(dir string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer base.Close()
+	defer func() { _ = base.Close() }()
 	info, err := base.Stat(".")
 	if err != nil {
 		return nil, err

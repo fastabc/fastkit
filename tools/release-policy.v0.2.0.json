@@ -1,0 +1,24 @@
+{
+  "module": "github.com/fastabc/fastkit",
+  "roles": {
+    ".": "sdk",
+    "automem/sysprobe": "sdk"
+  },
+  "root_requires": [],
+  "exact_dependencies": {
+    ".": [],
+    "automem/sysprobe": [
+      "."
+    ]
+  },
+  "fixtures": {
+    ".": "scripts/testdata/root_test.go",
+    "automem/sysprobe": "scripts/testdata/sysprobe_test.go"
+  },
+  "fixture_direct_requires": {
+    "automem/sysprobe": [
+      ".",
+      "automem/sysprobe"
+    ]
+  }
+}

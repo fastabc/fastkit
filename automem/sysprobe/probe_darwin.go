@@ -27,6 +27,6 @@ func detectPlatformQuota() automem.Quota {
 	}
 }
 
-func isRAMBackedDir(string) bool                                       { return false }
-func newPlatformHostAvailReader(automem.Quota) func() (uint64, bool)   { return nil }
-func newPlatformOSUsageReader(automem.Quota) func() (uint64, uint64)   { return nil }
+func isRAMBackedDir(string) bool                                     { return false }
+func newPlatformHostAvailReader(automem.Quota) func() (uint64, bool) { return nil }
+func newPlatformOSUsageReader(automem.Quota) func() (uint64, uint64) { return nil }

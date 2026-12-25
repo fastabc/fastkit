@@ -80,9 +80,9 @@ func TestByteBudgetGateSemaphoreAndMonitor(t *testing.T) {
 
 type fakeProber struct{ q Quota }
 
-func (f fakeProber) DetectPlatformQuota() Quota                                 { return f.q }
-func (f fakeProber) IsRAMBackedDir(string) bool                                 { return true }
-func (f fakeProber) NewHostAvailReader(Quota) func() (uint64, bool)             { return nil }
+func (f fakeProber) DetectPlatformQuota() Quota                                  { return f.q }
+func (f fakeProber) IsRAMBackedDir(string) bool                                  { return true }
+func (f fakeProber) NewHostAvailReader(Quota) func() (uint64, bool)              { return nil }
 func (f fakeProber) NewOSUsageReader(Quota) func() (workingSet, totalRSS uint64) { return nil }
 
 func TestRegisterPlatformProber(t *testing.T) {

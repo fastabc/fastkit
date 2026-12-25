@@ -199,7 +199,7 @@ func TestOpenRootRejectsReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r, err := roots.OpenRoot(filepath.Join(dir, "nested")); err == nil {
-		r.Close()
+		_ = r.Close()
 		t.Fatal("new directory reused trusted name")
 	}
 }
@@ -220,7 +220,7 @@ func TestOpenRootDescendant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	if _, err := r.Open(".."); err == nil {
 		t.Fatal("opened parent")
 	}

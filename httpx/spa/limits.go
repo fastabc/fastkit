@@ -96,7 +96,7 @@ func measureGzip(src io.Reader, limit int64) (int64, error) {
 	if err != nil {
 		return 0, ErrInvalidAsset
 	}
-	defer gr.Close()
+	defer func() { _ = gr.Close() }()
 	n, err := copyBounded(io.Discard, gr, limit)
 	if errors.Is(err, ErrAssetLimit) {
 		return n, err
@@ -113,7 +113,7 @@ func scanFile(fsys fs.FS, name string, rawLimit, expandedLimit int64, compressed
 	if err != nil {
 		return assetMeta{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
 		return assetMeta{}, ErrInvalidAsset
@@ -162,7 +162,7 @@ func scanTree(fsys fs.FS, prefix string, precompressed bool, b *assetBudget, out
 		}
 		reader, ok := f.(fs.ReadDirFile)
 		if !ok {
-			f.Close()
+			_ = f.Close()
 			return fmt.Errorf("%w: asset directory must support bounded fs.ReadDirFile reads", ErrInvalidAsset)
 		}
 		for {
@@ -170,17 +170,17 @@ func scanTree(fsys fs.FS, prefix string, precompressed bool, b *assetBudget, out
 			for _, entry := range entries {
 				name := entry.Name()
 				if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-					f.Close()
+					_ = f.Close()
 					return ErrInvalidAsset
 				}
 				full := path.Join(dir, name)
 				if !fs.ValidPath(full) || entry.Type()&fs.ModeSymlink != 0 {
-					f.Close()
+					_ = f.Close()
 					return ErrInvalidAsset
 				}
 				if entry.IsDir() {
 					if b.dirs >= b.limits.MaxFiles {
-						f.Close()
+						_ = f.Close()
 						return ErrAssetLimit
 					}
 					b.dirs++
@@ -188,13 +188,13 @@ func scanTree(fsys fs.FS, prefix string, precompressed bool, b *assetBudget, out
 					continue
 				}
 				if b.files >= b.limits.MaxFiles {
-					f.Close()
+					_ = f.Close()
 					return ErrAssetLimit
 				}
 				b.files++
 				m, err := scanFile(fsys, full, min(b.limits.MaxFileBytes, b.limits.MaxBytes-b.raw), b.limits.MaxDecompressedBytes-b.expanded, precompressed && strings.HasSuffix(full, ".gz"))
 				if err != nil {
-					f.Close()
+					_ = f.Close()
 					return fmt.Errorf("spa: inspect asset %q: %w", full, err)
 				}
 				b.raw += m.size
@@ -207,11 +207,11 @@ func scanTree(fsys fs.FS, prefix string, precompressed bool, b *assetBudget, out
 				break
 			}
 			if e != nil {
-				f.Close()
+				_ = f.Close()
 				return e
 			}
 			if len(entries) == 0 {
-				f.Close()
+				_ = f.Close()
 				return ErrInvalidAsset
 			}
 		}
@@ -227,7 +227,7 @@ func readAsset(fsys fs.FS, name string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -265,7 +265,7 @@ func gunzipBounded(data []byte, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, ErrInvalidAsset
 	}
-	defer gr.Close()
+	defer func() { _ = gr.Close() }()
 	plain, err := iox.ReadAllMax(gr, limit)
 	if errors.Is(err, iox.ErrLimitExceeded) {
 		return nil, ErrAssetLimit

@@ -92,7 +92,7 @@ func TestHTTPFrameArrivesBeforeDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	reader := bufio.NewReader(res.Body)
 	for _, want := range []string{"id: 91\n", "event: node.updated\n", "data: {\"phase\":\"ready\"}\n", "\n"} {
 		if got, err := reader.ReadString('\n'); err != nil || got != want {

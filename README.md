@@ -205,8 +205,16 @@ make test-root
 # Vet and race-test root module plus all submodules
 make test-all
 
-# Run benchmarks with allocation reporting
+# Run benchmarks with allocation reporting / enforce 0 allocs/op on hot paths
 make bench
+make bench-guard
+
+# Verify formatting, dependency boundaries, Markdown links, go.mod tidiness, and tooling tests
+make check
+
+# Run pinned golangci-lint and govulncheck across all modules
+make lint
+make vulnerabilities
 
 # Verify exact root and opt-in submodule dependencies
 make check-root-deps check-submodule-deps
@@ -214,11 +222,12 @@ make check-root-deps check-submodule-deps
 # Compile production and test packages for five targets (not remote execution)
 make check-platforms
 
-# Offline read-only release gate via fastrelease (requires fastrelease; no tags or publication)
+# Offline read-only release gate and API compatibility check via fastrelease v0.1.5
 make release-check
+make api-check API_PREFETCH=1
 ```
 
-See [release qualification](docs/releasing.md) for the exact Go 1.25 baseline, isolated consumers and nested-module tags.
+See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 
 ## License
 

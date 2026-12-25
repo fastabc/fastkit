@@ -182,7 +182,7 @@ func ValidateAddr(ip netip.Addr, policy Policy, explicitLoopback bool) error {
 	}
 
 	if slices.ContainsFunc(reservedPrefixes, func(p netip.Prefix) bool { return p.Contains(ip) }) {
-		if !(policy.AllowPrivateIPs && cgnatPrefix.Contains(ip)) {
+		if !policy.AllowPrivateIPs || !cgnatPrefix.Contains(ip) {
 			return fmt.Errorf("%w: blocked reserved address %s", ErrBlockedDestination, ip)
 		}
 	}

@@ -27,8 +27,8 @@ func gzipBytes(t *testing.T, data []byte) []byte {
 
 func TestSPAHandlerPrecompressedETagSharedAndIsolation(t *testing.T) {
 	dist := fstest.MapFS{
-		"index.html":            {Data: []byte("<html><head></head><body>ok</body></html>")},
-		"assets/app.js.gz":      {Data: gzipBytes(t, []byte("console.log(1)"))},
+		"index.html":       {Data: []byte("<html><head></head><body>ok</body></html>")},
+		"assets/app.js.gz": {Data: gzipBytes(t, []byte("console.log(1)"))},
 	}
 	shared := fstest.MapFS{
 		"assets/vendor.js.gz": {Data: gzipBytes(t, []byte("export const v=1"))},

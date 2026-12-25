@@ -1,0 +1,106 @@
+# Repository tooling
+
+Run Make targets from the repository root. `python3 -B tools/fk.py --help` lists
+the underlying repository execution commands (Python 3.9+ standard library, Git,
+and Go). All checks disable personal workspaces (`GOWORK=off`) and automatic
+toolchain downloads (`GOTOOLCHAIN=local`). Read-only module discovery, release
+topology planning, tag status, isolated SDK candidate qualification, and API
+compatibility checks run via `fastrelease` ([release-policy.json](release-policy.json)).
+
+For local Go commands, use direct dependency downloads with checksum verification
+enabled:
+
+```sh
+export GOPROXY=direct
+```
+
+CI respects Go's default `GOPROXY` so runner builds remain fast and deterministic.
+Pass `GOPROXY=off` explicitly (for example, `make GOPROXY=off test-all release-check`)
+when verifying offline gates against a warmed module cache.
+
+## Development
+
+| Command | Scope |
+| --- | --- |
+| `make test-root` | Dependency boundary check, `go vet`, and race tests for the root module |
+| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`) |
+| `make test-all` | Run both `test-root` and `test-submodules` |
+| `make vet-all` | Run `go vet` across the root module and every submodule |
+| `make check-root-deps` / `make check-submodule-deps` | Verify exact module and package/test import graphs via `tools/check-deps.sh` |
+| `make check-platforms` | Cross-compile production and test packages for 5 OS/arch targets via `tools/check-platforms.sh` (compile-only) |
+| `make bench` / `make bench-guard` | Run all benchmarks (`-benchmem`) / guard `0 B/op`, `0 allocs/op` on normalized hot paths |
+| `make lint` | Run Makefile-pinned `golangci-lint` across all discovered Go modules using [`.golangci.yml`](../.golangci.yml) |
+| `make fmt-check` | Verify `gofmt` and `golangci-lint fmt` across all tracked and unignored Go files |
+| `make deps-check` | Verify module paths and exact root/submodule dependency graphs |
+| `make docs-check` | Validate local file links and heading anchors in repository Markdown via `tools/doc_links.py` |
+| `make tidy` / `make tidy-check` | Run `go mod tidy` / read-only `go mod tidy -diff` across all discovered modules |
+| `make test-tools` | Run isolated tooling and Makefile flag regression tests (`tools/tests/test_tools.py`) |
+| `make tools-check` | Compile Python tools in memory, syntax-check `tools/*.sh`, and run `actionlint` |
+| `make check` | Run `fmt-check`, `deps-check`, `docs-check`, `tidy-check`, and `test-tools` |
+| `make vulnerabilities` | Scan every module independently with pinned `govulncheck` |
+| `make module-matrix` | Print module inventory and declared Go floors via `fastrelease modules` |
+| `make fastrelease-check` | Read-only manifest check (`RELEASE_CHECK=1` for strict, `PUBLISHED=1` for local tags) |
+| `make fastrelease-plan` / `make fastrelease-status` | Preview staged release batches and tag/commit status via `fastrelease` |
+| `make fastrelease-prefetch` / `make fastrelease-candidate` | Warm external caches (with optional authenticated evidence) and run offline SDK candidate checks |
+| `make fastrelease-verify` | Verify published tags via public Go proxy, SumDB, and direct Git provenance |
+| `make api-check` | Compare committed SDK public APIs against `BASE` via `fastrelease api-check` |
+| `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
+
+Use `MODULES=". automem/sysprobe"` (or a single module directory) with `lint`,
+`tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
+exercise a specific installed Go toolchain (for example Go `1.25.0`).
+
+## Dependency and platform scripts
+
+- `tools/check-deps.sh`: POSIX shell script (no Python dependency) so native CI
+  jobs on Linux, macOS, and Windows verify exact module and test-package import
+  closures directly.
+- `tools/check-platforms.sh`: Cross-compiles both production and test packages
+  for `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and
+  `windows/arm64` (`CROSS_TARGETS` overrides). Compiles `automem/sysprobe`
+  against the candidate root using an ephemeral alternate modfile without
+  mutating checked-in pins.
+- `tools/doc_links.py`: Checks local file paths and GitHub-style heading anchors
+  in tracked and unignored Markdown files, skipping fenced/inline code and
+  external URLs.
+- `tools/fk.py`: Multi-module runner (`modules`), repo hygiene checks (`repo`),
+  hot-path zero-allocation guard (`bench-guard`), and pinned `govulncheck`
+  runner (`vuln`).
+
+## Read-only release gates via `fastrelease`
+
+[release-policy.json](release-policy.json) declares the committed SDK roles
+(`.`: zero external dependencies; `automem/sysprobe`: depends on `.` and pinned
+`golang.org/x/sys`) and committed consumer fixtures under `tools/testdata/`.
+FastKit uses **staged** releases (root SDK first, optional `automem/sysprobe`
+independently after the root tag is reachable); it does **not** set `same_commit`
+or use `prepare-checksums`, and has no tag-triggered binary release workflow.
+
+GitHub Actions installs verified `fastrelease v0.1.5` via its commit-pinned
+composite action with an independently pinned Linux `amd64` archive SHA-256:
+
+- **module discovery (`modules`)**: dynamically derives distinct SDK Go floors
+  from `go.mod` via `fastrelease modules`.
+- **toolchain-free gates (`release-gates`)**: runs `check`, selective (`--target .`)
+  and full `plan`, and `status` without installing Go.
+- **isolated SDK candidates (`fastrelease`)**: runs once per discovered SDK Go
+  floor. First qualifies root (`.`) strictly offline with `GOPROXY=off` and no
+  external evidence (proving zero external dependencies), then warms external
+  dependencies via `fastrelease prefetch --version auto --match-go --network --evidence-out`,
+  verifies the `evidence_sha256` digest, and qualifies all matching SDKs offline
+  with `GOPROXY=off`.
+- **API compatibility (`api-check`)**: runs as an independent parallel job on Go
+  `1.27.5` via `make api-check API_PREFETCH=1`. Against `BASE=v0.2.0`,
+  [release-policy.v0.2.0.json](release-policy.v0.2.0.json) supplies the historical
+  `scripts/testdata/` fixture paths and `API_TARGET` defaults to `.` (because
+  `automem/sysprobe` has not yet been tagged). Once a newer root tag with
+  `tools/testdata/` becomes `BASE`, `API_BASE_POLICY` becomes empty automatically.
+
+See [release qualification](../docs/releasing.md) for the complete release procedure.
+
+## Lint configuration
+
+Enabled linters and formatters live in [`.golangci.yml`](../.golangci.yml); the
+pinned `golangci-lint` version is defined in [`Makefile`](../Makefile) and
+installed as a SHA-256-verified prebuilt binary in CI. Override `GOLANGCI_LINT`
+with a compatible local binary when desired.

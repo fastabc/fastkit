@@ -54,7 +54,7 @@ func StageDir(root *os.Root, target string, files []StagedFileSpec) error {
 	if err != nil {
 		return err
 	}
-	defer parent.Close()
+	defer func() { _ = parent.Close() }()
 	name := filepath.Base(target)
 	if _, err := parent.Lstat(name); err == nil {
 		if err := verifyStagedDir(parent, name, files); err != nil {
@@ -71,12 +71,12 @@ func StageDir(root *os.Root, target string, files []StagedFileSpec) error {
 	if err := parent.Mkdir(nonce, 0o700); err != nil {
 		return err
 	}
-	defer parent.RemoveAll(nonce)
+	defer func() { _ = parent.RemoveAll(nonce) }()
 	staged, err := openDirectoryAt(parent, nonce, false, 0)
 	if err != nil {
 		return err
 	}
-	defer staged.Close()
+	defer func() { _ = staged.Close() }()
 	for _, spec := range files {
 		file, err := staged.OpenFile(spec.Name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, spec.Perm)
 		if err != nil {
@@ -112,7 +112,7 @@ func verifyStagedDir(parent *os.Root, name string, files []StagedFileSpec) error
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	// Bound the directory listing to one extra entry, just as file reads
 	// are bounded to the expected length.
 	d, err := dir.Open(".")
@@ -197,7 +197,7 @@ func promoteLink(root *os.Root, link, target, expected string, syncDir func(*os.
 	if err != nil {
 		return PromoteResult{}, err
 	}
-	defer base.Close()
+	defer func() { _ = base.Close() }()
 	var old string
 	info, err := base.Lstat(link)
 	if err == nil {
@@ -218,7 +218,7 @@ func promoteLink(root *os.Root, link, target, expected string, syncDir func(*os.
 	if err != nil {
 		return PromoteResult{}, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	result := PromoteResult{}
 	if old != target {
 		tmp, err := randomName(".link-")
@@ -228,7 +228,7 @@ func promoteLink(root *os.Root, link, target, expected string, syncDir func(*os.
 		if err := base.Symlink(target, tmp); err != nil {
 			return result, err
 		}
-		defer base.Remove(tmp)
+		defer func() { _ = base.Remove(tmp) }()
 		if err := base.Rename(tmp, link); err != nil {
 			return result, err
 		}

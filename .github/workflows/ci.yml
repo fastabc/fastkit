@@ -1,30 +1,92 @@
-name: Verify
+name: CI
+
 on:
   push:
     branches: [main, master]
-  pull_request:
+  pull_request: {}
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
+
 env:
   GOWORK: "off"
-  GOTOOLCHAIN: local
   GOFLAGS: "-mod=readonly"
+  # setup-go installs each job's exact toolchain; never download another.
+  GOTOOLCHAIN: local
+  PYTHONDONTWRITEBYTECODE: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  modules:
+    name: module discovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sdk-floors: ${{ steps.inventory.outputs.sdk-floors }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Discover SDK Go floors
+        id: inventory
+        run: |
+          set -euo pipefail
+          modules="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json)"
+          sdk_floors="$(jq -c '[.modules[] | select(.role == "sdk") | .go] | unique' <<<"$modules")"
+          echo "sdk-floors=$sdk_floors" >> "$GITHUB_OUTPUT"
+
+  # check, plan, and status read the frozen commit and need no Go toolchain.
+  release-gates:
+    name: fastrelease check / plan / status
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Run fastrelease check, selective/full plan, and status preview
+        run: |
+          set -euo pipefail
+          make fastrelease-check
+          make fastrelease-plan FASTRELEASE_TARGET=.
+          make fastrelease-plan
+          make fastrelease-status
+
   native:
+    name: native / ${{ matrix.os }} / go ${{ matrix.go }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go: ['1.25.0', '1.27.5']
+        go: ["1.25.0", "1.27.5"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+        with:
+          persist-credentials: false
+      - name: Set up Go ${{ matrix.go }}
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
-          cache-dependency-path: '**/go.sum'
+          cache-dependency-path: "**/go.sum"
       - name: Verify independent import and module graphs
-        shell: bash
         run: |
           ./tools/check-deps.sh root
           ./tools/check-deps.sh sysprobe
@@ -42,19 +104,40 @@ jobs:
             throw 'Windows race detector requires an installed MinGW GCC'
           }
       - name: Vet and run native race tests
-        shell: bash
         run: |
           go vet ./...
           go test -race -count=1 ./...
           go -C automem/sysprobe vet ./...
           go -C automem/sysprobe test -race -count=1 ./...
+      - name: Zero-allocation hot-path benchmark guard
+        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
+        run: make bench-guard
+
+  platforms:
+    name: cross-compile / 5 targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.25.0"
+          cache-dependency-path: "**/go.sum"
       - name: Cross-compile library and independent module
-        if: matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
         run: ./tools/check-platforms.sh
 
+  # Qualify isolated SDK candidates once per declared SDK Go floor.
   fastrelease:
-    name: FastRelease Read-Only Gate (v0.1.3)
+    name: fastrelease candidate / go ${{ matrix.go }}
+    needs: modules
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ${{ fromJSON(needs.modules.outputs.sdk-floors) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,20 +145,102 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.0'
-          cache-dependency-path: '**/go.sum'
-      - name: Install fastrelease v0.1.3 (verified SHA-256)
-        uses: fastabc/fastrelease@bcd6d035296ed60a36f1e5d71151cefa520728c5
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: "**/go.sum"
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
         with:
-          version: v0.1.3
-          sha256: 93bcff7da96ea86989b27a24d23d0e8a5a9d37a4a9256e4e7d491bf5dc3f6e6b
-      - name: Run fastrelease check, plan, prefetch, and selective/full candidate
-        shell: bash
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Qualify root SDK strictly offline (zero external evidence)
+        run: GOPROXY=off make fastrelease-candidate FASTRELEASE_TARGET=. GO="$(command -v go)"
+      - name: Prefetch authenticated external evidence and qualify matching SDKs offline
         run: |
           set -euo pipefail
-          "$FASTRELEASE" check --repo . --policy-path tools/release-policy.json
-          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto --target .
-          "$FASTRELEASE" plan --repo . --policy-path tools/release-policy.json --version auto
-          "$FASTRELEASE" prefetch --repo . --policy-path tools/release-policy.json --network --go "$(command -v go)"
-          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target . --trust-fixtures --go "$(command -v go)"
-          "$FASTRELEASE" candidate --repo . --policy-path tools/release-policy.json --version auto --target all --trust-fixtures --go "$(command -v go)"
+          umask 077
+          evidence_dir="$(mktemp -d "$RUNNER_TEMP/fastrelease-sdk.XXXXXXXX")"
+          trap 'rm -rf -- "$evidence_dir"' EXIT
+          export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
+          go_bin="$(command -v go)"
+          report="$(make -s fastrelease-prefetch FASTRELEASE_TARGET=match-go GO="$go_bin")"
+          printf '%s\n' "$report"
+          digest="$(jq -er '.evidence_sha256' <<<"$report")"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$FASTRELEASE_EVIDENCE" | sha256sum --check --status
+          GOPROXY=off make fastrelease-candidate FASTRELEASE_TARGET=match-go FASTRELEASE_EVIDENCE_SHA256="$digest" GO="$go_bin"
+
+  api-check:
+    name: api-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: "**/go.sum"
+      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+        with:
+          version: v0.1.5
+          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+      - name: Check released API compatibility
+        run: make api-check API_PREFETCH=1 GO="$(command -v go)"
+
+  vulnerabilities:
+    name: vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: "**/go.sum"
+      - name: Scan root and submodule dependencies
+        run: make vulnerabilities GO="$(command -v go)"
+
+  lint:
+    name: lint & tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: "**/go.sum"
+      - name: Install golangci-lint
+        run: |
+          set -euo pipefail
+          version="2.14.0"
+          archive="golangci-lint-${version}-linux-amd64.tar.gz"
+          sha256="ab90aeb7b066f92a33415b638a50fe5344bbb75a0d32ad30cc248d88f81032ab"
+          dir="$RUNNER_TEMP/golangci-lint"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/golangci/golangci-lint/releases/download/v${version}/${archive}" \
+            -o "$dir/$archive"
+          printf '%s  %s\n' "$sha256" "$dir/$archive" | sha256sum -c -
+          tar -xzf "$dir/$archive" -C "$dir" "golangci-lint-${version}-linux-amd64/golangci-lint"
+          install -m 0755 "$dir/golangci-lint-${version}-linux-amd64/golangci-lint" "$dir/golangci-lint"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/golangci-lint" --version
+      - name: Lint all modules
+        env:
+          GOLANGCI_LINT: golangci-lint
+        run: make lint
+      - name: Repository and tooling regression checks
+        env:
+          GOLANGCI_LINT: golangci-lint
+        run: make check
+      - name: Install workflow checker
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Python, shell, and workflow checks
+        run: make tools-check

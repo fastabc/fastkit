@@ -122,8 +122,14 @@ func TestSingleflightIndependentCancelAndDedup(t *testing.T) {
 func TestTokenBucketAndCoarseClock(t *testing.T) {
 	base := time.Unix(1000, 0)
 	tb := NewTokenBucket(2, 2, base)
-	if !tb.AllowAt(base) || !tb.AllowAt(base) || tb.AllowAt(base) {
-		t.Fatal("initial burst mismatch")
+	if !tb.AllowAt(base) {
+		t.Fatal("initial burst mismatch (1st)")
+	}
+	if !tb.AllowAt(base) {
+		t.Fatal("initial burst mismatch (2nd)")
+	}
+	if tb.AllowAt(base) {
+		t.Fatal("initial burst mismatch (exceeded)")
 	}
 	if !tb.AllowAt(base.Add(500 * time.Millisecond)) {
 		t.Fatal("expected refill after 500ms at 2 rps")

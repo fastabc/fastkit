@@ -170,7 +170,7 @@ func normalizeAuthorityHost(raw string, allowTrailingDot, unmap bool) (string, n
 			continue
 		}
 		c := raw[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
 			return "", netip.Addr{}, false
 		}
 	}
@@ -189,7 +189,7 @@ func endsInNumericLabel(label string) bool {
 	}
 	for i := 2; i < len(label); i++ {
 		c := label[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}

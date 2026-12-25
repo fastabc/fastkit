@@ -23,7 +23,7 @@ func TestStageAndPromoteGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Release()
+	defer func() { _ = lock.Release() }()
 	if other, err := AcquireDirLock(dir); !errors.Is(err, ErrLocked) {
 		_ = other.Release()
 		t.Fatalf("path and root locks differ: %v", err)
@@ -247,7 +247,7 @@ func TestAtomicCurrentKeepsPairInOneGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Release()
+	defer func() { _ = lock.Release() }()
 	for _, gen := range []string{"one", "two"} {
 		if err := StageDir(root, gen, []StagedFileSpec{
 			{Name: "left", Data: []byte(gen), Perm: 0o600},
@@ -328,7 +328,7 @@ func TestDirLockAcrossProcesses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer r.Close()
+		defer func() { _ = r.Close() }()
 		lock, err := AcquireDirLockAt(r)
 		if !errors.Is(err, ErrLocked) {
 			_ = lock.Release()
@@ -342,7 +342,7 @@ func TestDirLockAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Release()
+	defer func() { _ = lock.Release() }()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDirLockAcrossProcesses$")
 	cmd.Env = append(os.Environ(), "FASTKIT_TEST_ROOT_LOCK_CHILD="+path)
 	if out, err := cmd.CombinedOutput(); err != nil {

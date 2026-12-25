@@ -101,7 +101,7 @@ func TestRootsCreateConfinedDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	if err := dir.WriteFile("fixture", []byte("inside"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -110,14 +110,14 @@ func TestRootsCreateConfinedDirectories(t *testing.T) {
 	}
 	denied := filepath.Join(outside, "absent")
 	if r, err := roots.OpenOrCreateDir(denied, 0o700); err == nil {
-		r.Close()
+		_ = r.Close()
 		t.Fatal("out-of-root mkdir accepted")
 	}
 	if _, err := os.Stat(denied); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("out-of-root directory side effect: %v", err)
 	}
 	if r, err := roots.OpenOrCreateDir(filepath.Join(base, "bad"), 0); err == nil {
-		r.Close()
+		_ = r.Close()
 		t.Fatal("zero creation mode accepted")
 	}
 	if err := os.Symlink(outside, filepath.Join(base, "escape")); err != nil {
@@ -128,7 +128,7 @@ func TestRootsCreateConfinedDirectories(t *testing.T) {
 	}
 	for _, path := range []string{filepath.Join(base, "escape", "absent"), filepath.Join(base, "alias", "absent")} {
 		if r, err := roots.OpenOrCreateDir(path, 0o700); err == nil {
-			r.Close()
+			_ = r.Close()
 			t.Fatal("created through symlink")
 		}
 	}
@@ -162,7 +162,7 @@ func TestRootPinAndReplacedDirectory(t *testing.T) {
 		t.Fatalf("pinned read redirected: %q %v", got, err)
 	}
 	if r, err := roots.OpenOrCreateDir(filepath.Join(current, "new"), 0o700); err == nil {
-		r.Close()
+		_ = r.Close()
 		t.Fatal("created in replaced root")
 	}
 	if _, err := os.Stat(filepath.Join(current, "new")); !errors.Is(err, fs.ErrNotExist) {

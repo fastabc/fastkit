@@ -61,7 +61,7 @@ func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	base := filepath.Base(name)
 	check := func(info os.FileInfo) bool {
 		return info.Mode().IsRegular() && PermissionsAllow(info.Mode(), policy.Permissions)
@@ -77,7 +77,7 @@ func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	actual, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -144,7 +144,7 @@ func ReadProtectedFile(path string, policy ReadPolicy) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	got, err := root.Stat(".")
 	if err != nil {
 		return nil, err

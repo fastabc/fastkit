@@ -206,8 +206,16 @@ make test-root
 # 对根模块及全部子模块执行 vet 与竞态测试
 make test-all
 
-# 运行基准测试（含内存分配统计）
+# 运行基准测试（含内存分配统计）/ 校验热路径零分配守卫
 make bench
+make bench-guard
+
+# 检查格式、精确依赖边界、Markdown 链接、go.mod 整洁度与工具回归测试
+make check
+
+# 对全部模块运行固定版本的 golangci-lint 与 govulncheck
+make lint
+make vulnerabilities
 
 # 检查根与可选模块的精确依赖
 make check-root-deps check-submodule-deps
@@ -215,11 +223,12 @@ make check-root-deps check-submodule-deps
 # 五目标编译库与测试制品（并非异平台运行测试）
 make check-platforms
 
-# 通过 fastrelease 执行离线只读发版门禁（需安装 fastrelease，不创建标签或发布）
+# 通过 fastrelease v0.1.5 执行离线只读发版门禁与 API 兼容性检查
 make release-check
+make api-check API_PREFETCH=1
 ```
 
-详见[模块发布验收](docs/releasing.zh.md)，包括 Go 1.25 最低基线、独立消费者和嵌套标签。
+详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 
 ## 许可证
 

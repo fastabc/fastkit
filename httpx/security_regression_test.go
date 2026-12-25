@@ -229,7 +229,7 @@ func TestAmbiguousCredentialsAndCORSOnWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != tc.want || resp.Header.Get("Access-Control-Allow-Origin") != "" {
 			t.Fatalf("wire status %d want %d", resp.StatusCode, tc.want)
 		}

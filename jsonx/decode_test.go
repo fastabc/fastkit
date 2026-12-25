@@ -176,7 +176,7 @@ func TestStructSchemaAndCustomDecoder(t *testing.T) {
 	if err := jsonx.DecodeBytes([]byte(`{"s":1,"S":2}`), 4096, &ptr, strict); err != nil {
 		t.Fatal("interface map must remain exact", err)
 	}
-	var reused []any = []any{&nested{}}
+	reused := []any{&nested{}}
 	if err := jsonx.DecodeBytes([]byte(`[{"key":"one","KEY":"two"}]`), 4096, &reused, jsonx.Options{DuplicateKeys: jsonx.StructFold}); !errors.Is(err, jsonx.ErrDuplicateKey) {
 		t.Fatal("reused slice interface bypass", err)
 	}
