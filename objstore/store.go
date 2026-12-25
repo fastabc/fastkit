@@ -1,0 +1,278 @@
+package objstore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"sort"
+	"strings"
+	"time"
+)
+
+// DefaultScope is used when an Object Key omits Scope. Do not normalize Range
+// selectors: an empty Range.Scope matches all scopes.
+const DefaultScope = "default"
+
+var (
+	// ErrNotFound indicates the requested object or lease does not exist.
+	ErrNotFound = errors.New("objstore: not found")
+
+	// ErrConflict indicates a version mismatch, duplicate create, or fence rejection.
+	ErrConflict = errors.New("objstore: conflict")
+
+	// ErrCommitUncertain indicates a write became visible or hit disk, but
+	// directory durability could not be confirmed. Reconcile before retrying.
+	ErrCommitUncertain = errors.New("objstore: commit durability uncertain")
+
+	// ErrLeaseNotFound indicates an object lease does not exist or has expired.
+	ErrLeaseNotFound = errors.New("objstore: lease not found")
+
+	// ErrInvalidLeaseTTL indicates a non-positive lease TTL.
+	ErrInvalidLeaseTTL = errors.New("objstore: invalid lease ttl")
+
+	// ErrTransactionTooLarge indicates Apply exceeded the backend's atomic limit.
+	ErrTransactionTooLarge = errors.New("objstore: transaction exceeds backend limit")
+
+	// ErrNotFenced indicates a write was rejected by lease fencing.
+	ErrNotFenced = errors.New("objstore: fence rejected")
+)
+
+// Key identifies one versioned object in a scope, kind (collection), and name.
+type Key struct {
+	Scope string
+	Kind  string
+	Name  string
+}
+
+// Normalized replaces an empty Scope with DefaultScope.
+func (k Key) Normalized() Key {
+	if k.Scope == "" {
+		k.Scope = DefaultScope
+	}
+	return k
+}
+
+// ObjectMeta holds lightweight metadata for zero-decryption change detection.
+type ObjectMeta struct {
+	Key       Key
+	Revision  int64
+	UpdatedAt time.Time
+	Labels    map[string]string
+	Lease     LeaseID `json:"lease,omitempty"`
+}
+
+// Clone returns an isolated copy of Labels.
+func (m ObjectMeta) Clone() ObjectMeta {
+	m.Labels = maps.Clone(m.Labels)
+	return m
+}
+
+// Object is an opaque stored versioned record.
+type Object struct {
+	Key       Key
+	Revision  int64
+	UpdatedAt time.Time
+	Data      []byte
+	Labels    map[string]string
+	Lease     LeaseID `json:"lease,omitempty"`
+}
+
+// Meta extracts lightweight ObjectMeta without copying Data.
+func (o Object) Meta() ObjectMeta {
+	return ObjectMeta{
+		Key:       o.Key,
+		Revision:  o.Revision,
+		UpdatedAt: o.UpdatedAt,
+		Labels:    maps.Clone(o.Labels),
+		Lease:     o.Lease,
+	}
+}
+
+// Clone gives the caller exclusive ownership of Data and Labels.
+func (o Object) Clone() Object {
+	o.Data = append([]byte(nil), o.Data...)
+	o.Labels = maps.Clone(o.Labels)
+	return o
+}
+
+// Range selects objects by scope, kind, and optional name prefix.
+// An empty field matches all values on that dimension.
+type Range struct {
+	Scope      string
+	Kind       string
+	NamePrefix string
+}
+
+// Matches reports whether k falls within r.
+func (r Range) Matches(k Key) bool {
+	return (r.Scope == "" || r.Scope == k.Scope) &&
+		(r.Kind == "" || r.Kind == k.Kind) &&
+		(r.NamePrefix == "" || strings.HasPrefix(k.Name, r.NamePrefix))
+}
+
+// View holds copies of objects read consistently at one authoritative Revision.
+type View struct {
+	Revision int64
+	Objects  map[Range][]Object
+}
+
+// Change describes one precondition or mutation inside an atomic Apply call.
+// Revision zero requires absence (create) unless Unconditional is set.
+// Deletion requires positive Revision unless Unconditional is set.
+// CheckOnly compares Revision atomically without mutating the object.
+// Object.Lease must be zero for mutations because Apply does not bind leases.
+type Change struct {
+	Object        Object
+	Delete        bool
+	CheckOnly     bool
+	Unconditional bool
+}
+
+// ValidateChanges rejects ambiguous or unsupported Apply requests.
+func ValidateChanges(changes []Change) error {
+	seen := make(map[Key]bool, len(changes))
+	for _, ch := range changes {
+		key := ch.Object.Key.Normalized()
+		if seen[key] || ch.Object.Revision < 0 || (!ch.Delete && !ch.CheckOnly && ch.Object.Lease != 0) {
+			return ErrConflict
+		}
+		if ch.CheckOnly && (ch.Delete || ch.Unconditional) {
+			return ErrConflict
+		}
+		if ch.Unconditional && ch.Object.Revision != 0 {
+			return ErrConflict
+		}
+		if !ch.Unconditional && ch.Delete && ch.Object.Revision == 0 {
+			return ErrConflict
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// Store is the unified, atomic, versioned object storage contract implemented
+// by memory, file (Snapshot+WAL), encrypted, and etcd backends.
+type Store interface {
+	Get(ctx context.Context, key Key) (Object, error)
+	List(ctx context.Context, r Range) ([]Object, error)
+	View(ctx context.Context, ranges []Range) (View, error)
+
+	Put(ctx context.Context, obj Object) (Object, error)
+	Create(ctx context.Context, obj Object) (Object, error)
+	Delete(ctx context.Context, key Key) error
+	DeleteIfRevision(ctx context.Context, key Key, rev int64) error
+	DeleteBatch(ctx context.Context, keys []Key) (int, error)
+
+	Apply(ctx context.Context, changes []Change) (int64, error)
+	Watch(ctx context.Context, ranges ...Range) (<-chan RevisionBatch, error)
+
+	GrantLease(ctx context.Context, ttl time.Duration) (LeaseID, error)
+	KeepAlive(ctx context.Context, id LeaseID) error
+	RevokeLease(ctx context.Context, id LeaseID) error
+	PutWithLease(ctx context.Context, obj Object, lease LeaseID) (Object, error)
+	CreateWithLease(ctx context.Context, obj Object, lease LeaseID) (Object, error)
+
+	Fenced(source FenceTokenSource) Store
+}
+
+// MetaLister is an optional fast path returning metadata without copying or
+// decrypting Object.Data.
+type MetaLister interface {
+	ListMeta(ctx context.Context, r Range) ([]ObjectMeta, error)
+}
+
+// ListMeta uses st's MetaLister fast path when implemented, falling back to
+// List and stripping Data.
+func ListMeta(ctx context.Context, st Store, r Range) ([]ObjectMeta, error) {
+	if ml, ok := st.(MetaLister); ok {
+		return ml.ListMeta(ctx, r)
+	}
+	objs, err := st.List(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ObjectMeta, len(objs))
+	for i, obj := range objs {
+		out[i] = obj.Meta()
+	}
+	return out, nil
+}
+
+// TransactionLimiter reports the maximum Change entries supported in one
+// atomic Apply call (excluding any implicit fence compare). Zero means unbounded.
+type TransactionLimiter interface {
+	MaxTransactionChanges() int
+}
+
+// MaxTransactionChanges returns 0 when st does not enforce a transaction limit.
+func MaxTransactionChanges(st Store) int {
+	if l, ok := st.(TransactionLimiter); ok {
+		return l.MaxTransactionChanges()
+	}
+	return 0
+}
+
+// SortObjects orders objects deterministically by Scope, Kind, and Name.
+func SortObjects(objects []Object) {
+	sort.Slice(objects, func(i, j int) bool {
+		return lessKey(objects[i].Key, objects[j].Key)
+	})
+}
+
+// SortObjectMeta orders metadata records deterministically by Scope, Kind, Name.
+func SortObjectMeta(items []ObjectMeta) {
+	sort.Slice(items, func(i, j int) bool {
+		return lessKey(items[i].Key, items[j].Key)
+	})
+}
+
+func lessKey(a, b Key) bool {
+	if a.Scope != b.Scope {
+		return a.Scope < b.Scope
+	}
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
+	return a.Name < b.Name
+}
+
+// UpdateJSON retries a JSON read-modify-write on version conflicts. Creation is
+// atomic; a FenceError returns immediately without retrying.
+func UpdateJSON[T any](ctx context.Context, st Store, key Key, attempts int, fn func(*T, bool) error) (Object, error) {
+	for range attempts {
+		if err := ctx.Err(); err != nil {
+			return Object{}, err
+		}
+		obj, err := st.Get(ctx, key)
+		exists := err == nil
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return Object{}, err
+		}
+		var value T
+		if exists {
+			if err := json.Unmarshal(obj.Data, &value); err != nil {
+				return Object{}, err
+			}
+		}
+		if err := fn(&value, exists); err != nil {
+			return Object{}, err
+		}
+		obj.Key = key
+		obj.Data, err = json.Marshal(value)
+		if err != nil {
+			return Object{}, err
+		}
+		var saved Object
+		if exists {
+			saved, err = st.Put(ctx, obj)
+		} else {
+			saved, err = st.Create(ctx, obj)
+		}
+		if errors.Is(err, ErrConflict) && !IsNotFenced(err) {
+			continue
+		}
+		return saved, err
+	}
+	return Object{}, ErrConflict
+}

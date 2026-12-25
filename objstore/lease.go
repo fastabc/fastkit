@@ -1,0 +1,95 @@
+package objstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// LeaseID identifies a TTL-scoped object lease whose bound objects are
+// atomically deleted when revoked or expired. Zero means unbound.
+type LeaseID int64
+
+// Lease is a generic active-passive leadership/coordination lease record.
+// Metadata is opaque to objstore (e.g. a domain may encode leader addresses).
+type Lease struct {
+	Name      string
+	Holder    string
+	Metadata  string
+	Token     int64
+	ExpiresAt time.Time
+	UpdatedAt time.Time
+}
+
+// LeaseRequest carries one lease acquisition, renewal, or release attempt.
+type LeaseRequest struct {
+	Name     string
+	Holder   string
+	Metadata string
+	Token    int64
+	TTL      time.Duration
+	Now      time.Time
+}
+
+// EffectiveTime returns Now in UTC, defaulting to time.Now().UTC().
+func (r LeaseRequest) EffectiveTime() time.Time {
+	if r.Now.IsZero() {
+		return time.Now().UTC()
+	}
+	return r.Now.UTC()
+}
+
+// LeaseStore coordinates named distributed leadership leases.
+// RenewLease must reject expired leases; reacquisition issues a higher token.
+type LeaseStore interface {
+	GetLease(ctx context.Context, name string) (Lease, error)
+	AcquireLease(ctx context.Context, req LeaseRequest) (Lease, bool, error)
+	RenewLease(ctx context.Context, req LeaseRequest) (Lease, bool, error)
+	ReleaseLease(ctx context.Context, req LeaseRequest) error
+}
+
+// FenceToken identifies a lease term required to authorize fenced writes.
+type FenceToken struct {
+	Name   string
+	Holder string
+	Token  int64
+}
+
+// FenceTokenSource resolves the active FenceToken for one write operation.
+type FenceTokenSource func(context.Context) FenceToken
+
+// StaticFence returns a FenceTokenSource pinned to a fixed lease term.
+func StaticFence(name, holder string, token int64) FenceTokenSource {
+	t := FenceToken{Name: name, Holder: holder, Token: token}
+	return func(context.Context) FenceToken { return t }
+}
+
+// FenceError reports a fencing rejection while carrying the current holder's
+// opaque Metadata. It unwraps to both ErrConflict and ErrNotFenced.
+type FenceError struct {
+	Metadata string
+}
+
+func (e *FenceError) Error() string {
+	if e == nil || e.Metadata == "" {
+		return ErrNotFenced.Error()
+	}
+	return fmt.Sprintf("%s: holder metadata %s", ErrNotFenced, e.Metadata)
+}
+
+func (*FenceError) Unwrap() []error { return []error{ErrConflict, ErrNotFenced} }
+
+// IsNotFenced reports whether err represents a fencing rejection.
+func IsNotFenced(err error) bool {
+	return errors.Is(err, ErrNotFenced)
+}
+
+// FenceMetadata extracts the current holder's Metadata from a FenceError.
+func FenceMetadata(err error) (string, bool) {
+	var fe *FenceError
+	if !errors.As(err, &fe) || fe.Metadata == "" {
+		return "", false
+	}
+	return fe.Metadata, true
+}
