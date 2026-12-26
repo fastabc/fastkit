@@ -18,6 +18,9 @@ var (
 	// ErrNotFound indicates the requested object or lease does not exist.
 	ErrNotFound = errors.New("objstore: not found")
 
+	// ErrInvalidKey indicates an empty Kind/Name or disallowed control characters in Key.
+	ErrInvalidKey = errors.New("objstore: invalid key")
+
 	// ErrConflict indicates a version mismatch, duplicate create, or fence rejection.
 	ErrConflict = errors.New("objstore: conflict")
 
@@ -31,12 +34,17 @@ var (
 	// ErrInvalidLeaseTTL indicates a non-positive lease TTL.
 	ErrInvalidLeaseTTL = errors.New("objstore: invalid lease ttl")
 
+	// ErrInvalidLeaseRequest indicates a missing or malformed lease Name or Holder.
+	ErrInvalidLeaseRequest = errors.New("objstore: invalid lease request")
+
 	// ErrTransactionTooLarge indicates Apply exceeded the backend's atomic limit.
 	ErrTransactionTooLarge = errors.New("objstore: transaction exceeds backend limit")
 
 	// ErrNotFenced indicates a write was rejected by lease fencing.
 	ErrNotFenced = errors.New("objstore: fence rejected")
 )
+
+const maxKeyComponentBytes = 512
 
 // Key identifies one versioned object in a scope, kind (collection), and name.
 type Key struct {
@@ -51,6 +59,26 @@ func (k Key) Normalized() Key {
 		k.Scope = DefaultScope
 	}
 	return k
+}
+
+// Validate checks that k (after Scope normalization) has non-empty Scope, Kind,
+// and Name within length bounds and free of ASCII control characters.
+func (k Key) Validate() error {
+	norm := k.Normalized()
+	if norm.Scope == "" || norm.Kind == "" || norm.Name == "" {
+		return ErrInvalidKey
+	}
+	for _, part := range [...]string{norm.Scope, norm.Kind, norm.Name} {
+		if len(part) > maxKeyComponentBytes {
+			return ErrInvalidKey
+		}
+		for i := range len(part) {
+			if part[i] < 0x20 || part[i] == 0x7f {
+				return ErrInvalidKey
+			}
+		}
+	}
+	return nil
 }
 
 // ObjectMeta holds lightweight metadata for zero-decryption change detection.
@@ -129,10 +157,13 @@ type Change struct {
 	Unconditional bool
 }
 
-// ValidateChanges rejects ambiguous or unsupported Apply requests.
+// ValidateChanges rejects ambiguous, invalid-key, or unsupported Apply requests.
 func ValidateChanges(changes []Change) error {
 	seen := make(map[Key]bool, len(changes))
 	for _, ch := range changes {
+		if err := ch.Object.Key.Validate(); err != nil {
+			return err
+		}
 		key := ch.Object.Key.Normalized()
 		if seen[key] || ch.Object.Revision < 0 || (!ch.Delete && !ch.CheckOnly && ch.Object.Lease != 0) {
 			return ErrConflict

@@ -76,17 +76,14 @@ func (s fencedStore) verifyFence(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	lease, err := s.GetLease(ctx, token.Name)
+	resp, err := s.client.Get(ctx, s.leaseFenceKey(token.Name))
 	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
-			return &objstore.FenceError{}
-		}
 		return err
 	}
-	if lease.Holder != token.Holder || lease.Token != token.Token {
-		return &objstore.FenceError{Metadata: lease.Metadata}
+	if len(resp.Kvs) > 0 && string(resp.Kvs[0].Value) == leaseFenceValue(token.Holder, token.Token) {
+		return nil
 	}
-	return nil
+	return s.conflictError(ctx, token)
 }
 
 func (s fencedStore) GrantLease(ctx context.Context, ttl time.Duration) (objstore.LeaseID, error) {
@@ -96,9 +93,9 @@ func (s fencedStore) GrantLease(ctx context.Context, ttl time.Duration) (objstor
 	return s.Store.GrantLease(ctx, ttl)
 }
 
-// KeepAlive validates the local fence token before forwarding KeepAliveOnce.
+// KeepAlive verifies active lease ownership against etcd before renewing.
 func (s fencedStore) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
-	if _, err := s.fenceToken(ctx); err != nil {
+	if err := s.verifyFence(ctx); err != nil {
 		return err
 	}
 	return s.Store.KeepAlive(ctx, id)

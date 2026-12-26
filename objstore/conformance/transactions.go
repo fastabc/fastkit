@@ -79,4 +79,28 @@ func RunTransactionConformance(t *testing.T, open func(*testing.T) Backend) {
 	if meta, ok := objstore.FenceMetadata(err); !ok || meta != `{"replica":"node-a"}` {
 		t.Fatalf("FenceMetadata = (%q, %v)", meta, ok)
 	}
+
+	// Empty Apply returns non-negative current revision without error.
+	if emptyRev, err := b.Apply(ctx, nil); err != nil || emptyRev < rev2 {
+		t.Fatalf("Apply(nil) = (%d, %v), want >= %d", emptyRev, err, rev2)
+	}
+
+	// Fenced object lease operations and empty DeleteBatch reject stale leaders.
+	leaseID, err := fencedA.GrantLease(ctx, 2*time.Second)
+	if err != nil {
+		t.Fatalf("fencedA.GrantLease: %v", err)
+	}
+	t.Cleanup(func() { _ = b.RevokeLease(ctx, leaseID) })
+	if err := fencedStale.KeepAlive(ctx, leaseID); !objstore.IsNotFenced(err) {
+		t.Fatalf("stale fenced KeepAlive = %v, want FenceError", err)
+	}
+	if _, err := fencedStale.GrantLease(ctx, time.Second); !objstore.IsNotFenced(err) {
+		t.Fatalf("stale fenced GrantLease = %v, want FenceError", err)
+	}
+	if err := fencedStale.RevokeLease(ctx, leaseID); !objstore.IsNotFenced(err) {
+		t.Fatalf("stale fenced RevokeLease = %v, want FenceError", err)
+	}
+	if _, err := fencedStale.DeleteBatch(ctx, nil); !objstore.IsNotFenced(err) {
+		t.Fatalf("stale fenced empty DeleteBatch = %v, want FenceError", err)
+	}
 }

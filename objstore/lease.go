@@ -40,6 +40,35 @@ func (r LeaseRequest) EffectiveTime() time.Time {
 	return r.Now.UTC()
 }
 
+// Validate checks Name, Holder, and positive TTL for AcquireLease / RenewLease.
+func (r LeaseRequest) Validate() error {
+	if err := r.ValidateIdentity(); err != nil {
+		return err
+	}
+	if r.TTL <= 0 {
+		return ErrInvalidLeaseTTL
+	}
+	return nil
+}
+
+// ValidateIdentity checks Name and Holder for lease operations (including ReleaseLease).
+func (r LeaseRequest) ValidateIdentity() error {
+	if r.Name == "" || r.Holder == "" {
+		return ErrInvalidLeaseRequest
+	}
+	for _, part := range [...]string{r.Name, r.Holder} {
+		if len(part) > maxKeyComponentBytes {
+			return ErrInvalidLeaseRequest
+		}
+		for i := range len(part) {
+			if part[i] < 0x20 || part[i] == 0x7f {
+				return ErrInvalidLeaseRequest
+			}
+		}
+	}
+	return nil
+}
+
 // LeaseStore coordinates named distributed leadership leases.
 // RenewLease must reject expired leases; reacquisition issues a higher token.
 type LeaseStore interface {

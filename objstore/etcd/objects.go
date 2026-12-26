@@ -2,7 +2,6 @@ package etcd
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/fastabc/fastkit/objstore"
@@ -11,6 +10,9 @@ import (
 
 // Get implements objstore.Store.
 func (s *Store) Get(ctx context.Context, key objstore.Key) (objstore.Object, error) {
+	if err := key.Validate(); err != nil {
+		return objstore.Object{}, err
+	}
 	key = key.Normalized()
 	resp, err := s.client.Get(ctx, s.objectKey(key))
 	if err != nil {
@@ -75,6 +77,9 @@ func (s *Store) putObjectCore(
 	token *objstore.FenceToken,
 	conflictErr func(context.Context, objstore.FenceToken) error,
 ) (objstore.Object, error) {
+	if err := obj.Key.Validate(); err != nil {
+		return objstore.Object{}, err
+	}
 	if lease < 0 {
 		return objstore.Object{}, objstore.ErrLeaseNotFound
 	}
@@ -83,11 +88,7 @@ func (s *Store) putObjectCore(
 	}
 	obj.Key = obj.Key.Normalized()
 	obj.UpdatedAt = time.Now().UTC()
-	value, err := json.Marshal(storedObject{
-		UpdatedAt: obj.UpdatedAt,
-		Labels:    obj.Labels,
-		Data:      obj.Data,
-	})
+	value, err := encodeStoredObject(obj.UpdatedAt, obj.Labels, obj.Data)
 	if err != nil {
 		return objstore.Object{}, err
 	}
@@ -163,6 +164,9 @@ func (s fencedStore) Create(ctx context.Context, obj objstore.Object) (objstore.
 }
 
 func (s *Store) deleteObjectCore(ctx context.Context, key objstore.Key, token *objstore.FenceToken) error {
+	if err := key.Validate(); err != nil {
+		return err
+	}
 	ek := s.objectKey(key.Normalized())
 	if token == nil {
 		resp, err := s.client.Delete(ctx, ek)
@@ -191,7 +195,21 @@ func (s *Store) deleteObjectCore(ctx context.Context, key objstore.Key, token *o
 }
 
 func (s *Store) deleteBatchCore(ctx context.Context, keys []objstore.Key, token *objstore.FenceToken) (int, error) {
+	for _, key := range keys {
+		if err := key.Validate(); err != nil {
+			return 0, err
+		}
+	}
 	if len(keys) == 0 {
+		if token != nil {
+			txn, err := s.client.Txn(ctx).If(s.fenceCompare(*token)).Commit()
+			if err != nil {
+				return 0, err
+			}
+			if !txn.Succeeded {
+				return 0, s.conflictError(ctx, *token)
+			}
+		}
 		return 0, nil
 	}
 	dedup := make([]string, 0, len(keys))
@@ -236,6 +254,9 @@ func (s *Store) deleteBatchCore(ctx context.Context, keys []objstore.Key, token 
 }
 
 func (s *Store) deleteIfRevisionCore(ctx context.Context, key objstore.Key, rev int64, token *objstore.FenceToken) error {
+	if err := key.Validate(); err != nil {
+		return err
+	}
 	if rev <= 0 {
 		return objstore.ErrConflict
 	}
@@ -294,9 +315,6 @@ func (s fencedStore) Delete(ctx context.Context, key objstore.Key) error {
 }
 
 func (s fencedStore) DeleteBatch(ctx context.Context, keys []objstore.Key) (int, error) {
-	if len(keys) == 0 {
-		return 0, nil
-	}
 	token, err := s.fenceToken(ctx)
 	if err != nil {
 		return 0, err

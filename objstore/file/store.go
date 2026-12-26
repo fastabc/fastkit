@@ -2,7 +2,6 @@ package file
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fastabc/fastkit/fsx"
@@ -25,29 +26,35 @@ const (
 	defaultCompactOps    = 256
 	defaultCompactBytes  = 1 << 20 // 1 MiB
 	defaultWatchBuffer   = 1024
-	defaultWALSegMaxSize = 16 << 20
+	defaultWALSegMaxSize = 16 << 20  // 16 MiB
+	defaultMaxSnapshot   = 128 << 20 // 128 MiB
 )
 
 var (
 	// ErrMissingDir is returned when Open is called with an empty or relative path.
 	ErrMissingDir = errors.New("objstore/file: absolute private directory required")
-	// ErrCorruptSnapshot is returned when snapshot.json is empty or unreadable.
+	// ErrCorruptSnapshot is returned when snapshot.json is empty, oversized, or unreadable.
 	ErrCorruptSnapshot = errors.New("objstore/file: corrupt snapshot")
 )
 
 // Options customizes durable Snapshot + WAL behavior for Open.
 type Options struct {
-	// CompactOps triggers a full snapshot checkpoint after this many WAL frames
-	// (default 256).
+	// CompactOps triggers a background snapshot checkpoint after this many WAL
+	// frames (default 256).
 	CompactOps int
-	// CompactBytes triggers a full snapshot checkpoint after this many WAL
-	// payload bytes (default 1 MiB).
+	// CompactBytes triggers a background snapshot checkpoint after this many
+	// WAL payload bytes (default 1 MiB).
 	CompactBytes int64
 	// WALSegmentMaxBytes bounds individual WAL segment size (default 16 MiB).
 	WALSegmentMaxBytes int64
+	// MaxSnapshotBytes bounds snapshot.json size on Open (default 128 MiB).
+	MaxSnapshotBytes int64
 	// WatchBuffer sets per-watcher channel capacity (default 1024).
 	WatchBuffer int
-	// Warn optionally logs asynchronous lease-expiry interruptions.
+	// WatchHistory sets how many recent revision batches are retained in memory
+	// for ResumeWatcher.WatchFrom replay (default 1024).
+	WatchHistory int
+	// Warn optionally logs asynchronous lease-expiry or compaction interruptions.
 	Warn func(msg string, err error)
 
 	// Optional durability hooks for fault-injection testing.
@@ -56,20 +63,30 @@ type Options struct {
 }
 
 // Store persists objects and leases in a private 0700 directory using an atomic
-// snapshot.json checkpoint paired with an incremental fastkit/wal delta log.
+// snapshot checkpoint paired with an incremental fastkit/wal delta log.
 type Store struct {
 	*memengine.Engine
-	dir          string
-	root         *os.Root
-	lock         *fsx.Lock
-	log          *wal.Log
-	compactOps   int
-	compactBytes int64
-	walOps       int
-	walBytes     int64
-	walUncertain bool
-	syncFile     func(*os.File) error
-	syncDir      func(string) error
+	dir              string
+	root             *os.Root
+	lock             *fsx.Lock
+	log              *wal.Log
+	compactOps       int64
+	compactBytes     int64
+	maxSnapshotBytes int64
+	warn             func(string, error)
+	syncFile         func(*os.File) error
+	syncDir          func(string) error
+
+	walOps       atomic.Int64
+	walBytes     atomic.Int64
+	walUncertain atomic.Bool
+
+	compactMu   sync.Mutex
+	compactCh   chan struct{}
+	stopCompact chan struct{}
+	compactDone chan struct{}
+	stopOnce    sync.Once
+	closed      bool
 }
 
 var (
@@ -80,8 +97,8 @@ var (
 )
 
 // Open exclusively owns dir until Close. dir must be an absolute non-symlink
-// directory (created with mode 0700 if absent).
-func Open(dir string, opts ...Options) (*Store, error) {
+// directory (created with mode 0700 if absent). Pass Options{} for defaults.
+func Open(dir string, opts Options) (*Store, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, ErrMissingDir
 	}
@@ -89,21 +106,7 @@ func Open(dir string, opts ...Options) (*Store, error) {
 	if cleaned == filepath.Dir(cleaned) {
 		return nil, ErrMissingDir
 	}
-	if err := os.MkdirAll(cleaned, 0o700); err != nil {
-		return nil, err
-	}
-	st, err := os.Lstat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !privateDirModeOK(st.Mode()) {
-		return nil, errors.New("objstore/file: directory must not be a symlink and must have mode 0700")
-	}
-	resolved, err := filepath.EvalSymlinks(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(resolved)
+	root, resolved, err := fsx.OpenPrivateRoot(cleaned, fsx.PrivateRootOptions{Create: true})
 	if err != nil {
 		return nil, err
 	}
@@ -113,10 +116,6 @@ func Open(dir string, opts ...Options) (*Store, error) {
 			_ = root.Close()
 		}
 	}()
-	opened, err := root.Stat(".")
-	if err != nil || !os.SameFile(st, opened) || !privateDirModeOK(opened.Mode()) {
-		return nil, errors.New("objstore/file: directory changed during open")
-	}
 	lock, err := fsx.AcquireDirLockAt(root)
 	if err != nil {
 		return nil, err
@@ -127,10 +126,79 @@ func Open(dir string, opts ...Options) (*Store, error) {
 		}
 	}()
 
-	var cfg Options
-	if len(opts) > 0 {
-		cfg = opts[0]
+	cfg := normalizeOptions(opts)
+	s := &Store{
+		dir:              resolved,
+		root:             root,
+		lock:             lock,
+		compactOps:       int64(cfg.CompactOps),
+		compactBytes:     cfg.CompactBytes,
+		maxSnapshotBytes: cfg.MaxSnapshotBytes,
+		warn:             cfg.Warn,
+		syncFile:         cfg.SyncFile,
+		syncDir:          cfg.SyncDir,
+		compactCh:        make(chan struct{}, 1),
+		stopCompact:      make(chan struct{}),
+		compactDone:      make(chan struct{}),
 	}
+	s.Engine = memengine.New(memengine.Options{
+		Persist:      s.persistLocked,
+		Warn:         cfg.Warn,
+		WatchBuffer:  cfg.WatchBuffer,
+		WatchHistory: cfg.WatchHistory,
+	})
+
+	s.cleanStaleTempFilesLocked()
+	snap, err := s.loadSnapshotLocked()
+	if err != nil {
+		return nil, err
+	}
+	wlog, err := wal.Open(filepath.Join(resolved, walSubDirName), wal.Options{
+		SegmentMaxBytes: cfg.WALSegmentMaxBytes,
+		NextSeq:         uint64(max(int64(0), snap.LogSeq)) + 1,
+		SyncFile:        cfg.SyncFile,
+		SyncDir:         cfg.SyncDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !keep {
+			_ = wlog.Close()
+		}
+	}()
+	s.log = wlog
+
+	replayer := memengine.NewReplayer(snap)
+	var replayedOps, replayedBytes int64
+	if err := wlog.Replay(1, func(r wal.Record) error {
+		if r.Flags != flagMutation {
+			return fmt.Errorf("%w: unexpected WAL record flags %d", wal.ErrCorrupt, r.Flags)
+		}
+		mut, err := decodeMutation(r.Payload)
+		if err != nil {
+			return fmt.Errorf("%w: decode mutation seq %d: %v", wal.ErrCorrupt, r.Seq, err)
+		}
+		if replayer.Apply(mut) {
+			replayedOps++
+			replayedBytes += int64(len(r.Payload))
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if replayer.Applied() > 0 {
+		snap = replayer.Build()
+	}
+	s.walOps.Store(replayedOps)
+	s.walBytes.Store(replayedBytes)
+	s.Engine.Load(snap, time.Now())
+	go s.compactLoop()
+	keep = true
+	return s, nil
+}
+
+func normalizeOptions(cfg Options) Options {
 	if cfg.CompactOps <= 0 {
 		cfg.CompactOps = defaultCompactOps
 	}
@@ -139,6 +207,9 @@ func Open(dir string, opts ...Options) (*Store, error) {
 	}
 	if cfg.WALSegmentMaxBytes <= 0 {
 		cfg.WALSegmentMaxBytes = defaultWALSegMaxSize
+	}
+	if cfg.MaxSnapshotBytes <= 0 {
+		cfg.MaxSnapshotBytes = defaultMaxSnapshot
 	}
 	if cfg.WatchBuffer <= 0 {
 		cfg.WatchBuffer = defaultWatchBuffer
@@ -154,84 +225,54 @@ func Open(dir string, opts ...Options) (*Store, error) {
 	if cfg.SyncDir == nil {
 		cfg.SyncDir = syncDirPath
 	}
+	return cfg
+}
 
-	s := &Store{
-		dir:          resolved,
-		root:         root,
-		lock:         lock,
-		compactOps:   cfg.CompactOps,
-		compactBytes: cfg.CompactBytes,
-		syncFile:     cfg.SyncFile,
-		syncDir:      cfg.SyncDir,
+func syncDirPath(dir string) error {
+	if err := fsx.SyncDir(dir); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return err
 	}
-	s.Engine = memengine.New(memengine.Options{
-		Persist:     s.persistLocked,
-		Warn:        cfg.Warn,
-		WatchBuffer: cfg.WatchBuffer,
-	})
-
-	s.cleanStaleTempFilesLocked()
-	snap, err := s.loadSnapshotLocked()
-	if err != nil {
-		return nil, err
-	}
-	wlog, err := wal.Open(filepath.Join(resolved, walSubDirName), wal.Options{
-		SegmentMaxBytes: cfg.WALSegmentMaxBytes,
-		SyncFile:        cfg.SyncFile,
-		SyncDir:         cfg.SyncDir,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if !keep {
-			_ = wlog.Close()
-		}
-	}()
-	s.log = wlog
-
-	var mutations []memengine.Mutation
-	if err := wlog.Replay(1, func(r wal.Record) error {
-		if r.Flags != flagMutation {
-			return fmt.Errorf("%w: unexpected WAL record flags %d", wal.ErrCorrupt, r.Flags)
-		}
-		var mut memengine.Mutation
-		if err := json.Unmarshal(r.Payload, &mut); err != nil {
-			return fmt.Errorf("%w: decode mutation seq %d: %v", wal.ErrCorrupt, r.Seq, err)
-		}
-		mutations = append(mutations, mut)
-		s.walOps++
-		s.walBytes += int64(len(r.Payload))
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if len(mutations) > 0 {
-		snap = memengine.ApplyMutations(snap, mutations)
-	}
-	s.Engine.Load(snap, time.Now())
-	keep = true
-	return s, nil
+	return nil
 }
 
 // Dir returns the resolved private directory owned by this Store.
 func (s *Store) Dir() string { return s.dir }
 
-// Compact rewrites snapshot.json atomically and resets the WAL.
+// Compact writes a durable atomic snapshot checkpoint and reclaims covered WAL
+// segments without holding Engine's write lock across disk I/O.
 func (s *Store) Compact() error {
-	s.Engine.Lock()
-	defer s.Engine.Unlock()
-	return s.compactLocked(s.Engine.SnapshotLocked())
+	if s == nil {
+		return os.ErrClosed
+	}
+	return s.compactBackground()
 }
 
-// Close compacts pending WAL entries when healthy, closes the WAL and root,
-// and releases the exclusive directory lock. Idempotent.
+// Close stops background compaction, checkpoints pending healthy WAL entries,
+// closes the WAL and root, and releases the exclusive directory lock. Idempotent.
 func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.stopOnce.Do(func() { close(s.stopCompact) })
+	<-s.compactDone
+
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
 	return s.Engine.Close(func(snap memengine.Snapshot) error {
+		s.closed = true
 		var errs []error
-		if s.walOps > 0 && !s.walUncertain {
-			if err := s.compactLocked(snap); err != nil {
+		if s.walOps.Load() > 0 && !s.walUncertain.Load() && s.log != nil && s.root != nil {
+			if err := s.writeSnapshotAtomic(snap); err != nil {
 				errs = append(errs, err)
+			} else {
+				nextSeq := max(uint64(max(int64(0), snap.LogSeq))+1, s.log.LastSeq()+1)
+				if err := s.log.Reset(nextSeq); err != nil {
+					errs = append(errs, err)
+				} else {
+					s.walOps.Store(0)
+					s.walBytes.Store(0)
+				}
 			}
 		}
 		if s.log != nil {
@@ -276,97 +317,41 @@ func (s *Store) cleanStaleTempFilesLocked() {
 }
 
 func (s *Store) loadSnapshotLocked() (memengine.Snapshot, error) {
-	info, err := s.root.Lstat(snapshotFileName)
+	raw, err := fsx.ReadRegularAt(s.root, snapshotFileName, fsx.ReadPolicy{
+		MaxBytes:        s.maxSnapshotBytes,
+		Permissions:     fsx.OwnerOnly,
+		RequireNonEmpty: true,
+	})
 	if errors.Is(err, fs.ErrNotExist) {
 		return memengine.Snapshot{}, nil
 	}
 	if err != nil {
-		return memengine.Snapshot{}, err
+		return memengine.Snapshot{}, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !privateFileModeOK(info.Mode()) {
-		return memengine.Snapshot{}, fmt.Errorf("%w: unsafe snapshot file", ErrCorruptSnapshot)
-	}
-	if info.Size() == 0 {
-		return memengine.Snapshot{}, fmt.Errorf("%w: empty snapshot file", ErrCorruptSnapshot)
-	}
-	raw, err := s.root.ReadFile(snapshotFileName)
+	snap, err := decodeSnapshot(raw)
 	if err != nil {
-		return memengine.Snapshot{}, err
-	}
-	var snap memengine.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
 		return memengine.Snapshot{}, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
 	return snap, nil
 }
 
-func (s *Store) persistLocked(mut memengine.Mutation, snapshot func() memengine.Snapshot) error {
-	if s.walOps >= s.compactOps || s.walBytes >= s.compactBytes {
-		return s.compactLocked(snapshot())
-	}
-	payload, err := json.Marshal(mut)
+func (s *Store) persistLocked(mut memengine.Mutation, _ func() memengine.Snapshot) error {
+	payload, err := encodeMutation(mut)
 	if err != nil {
 		return err
 	}
 	if _, err := s.log.Append(context.Background(), payload, flagMutation, 1); err != nil {
 		if errors.Is(err, wal.ErrCommitUncertain) {
-			s.walUncertain = true
+			s.walUncertain.Store(true)
 			return errors.Join(objstore.ErrCommitUncertain, err)
 		}
 		return err
 	}
-	s.walOps++
-	s.walBytes += int64(len(payload))
-	return nil
-}
-
-func (s *Store) compactLocked(next memengine.Snapshot) error {
-	tmp, err := os.CreateTemp(s.dir, "."+snapshotFileName+".tmp-*")
-	if err != nil {
-		return err
+	s.walUncertain.Store(false)
+	ops := s.walOps.Add(1)
+	bytes := s.walBytes.Add(int64(len(payload)))
+	if ops >= s.compactOps || bytes >= s.compactBytes {
+		s.triggerBackgroundCompact()
 	}
-	tmpName := tmp.Name()
-	cleanupTmp := func() { _ = os.Remove(tmpName) }
-
-	enc := json.NewEncoder(tmp)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(next); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return err
-	}
-	if err := s.syncFile(tmp); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanupTmp()
-		return err
-	}
-	if err := os.Rename(tmpName, filepath.Join(s.dir, snapshotFileName)); err != nil {
-		cleanupTmp()
-		return err
-	}
-	if err := s.syncDir(s.dir); err != nil {
-		s.walUncertain = true
-		return errors.Join(objstore.ErrCommitUncertain, err)
-	}
-	nextSeq := max(uint64(next.LogSeq)+1, s.log.LastSeq()+1)
-	if err := s.log.Reset(nextSeq); err != nil {
-		if errors.Is(err, wal.ErrCommitUncertain) {
-			s.walUncertain = true
-			return errors.Join(objstore.ErrCommitUncertain, err)
-		}
-		return err
-	}
-	s.walOps = 0
-	s.walBytes = 0
-	s.walUncertain = false
 	return nil
 }

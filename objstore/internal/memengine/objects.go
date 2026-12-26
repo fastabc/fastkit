@@ -13,6 +13,9 @@ func (e *Engine) Get(ctx context.Context, key objstore.Key) (objstore.Object, er
 	if err := ctx.Err(); err != nil {
 		return objstore.Object{}, err
 	}
+	if err := key.Validate(); err != nil {
+		return objstore.Object{}, err
+	}
 	norm := key.Normalized()
 	now := time.Now()
 	e.mu.RLock()
@@ -26,8 +29,8 @@ func (e *Engine) Get(ctx context.Context, key objstore.Key) (objstore.Object, er
 	}
 	e.mu.RUnlock()
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	if err := e.ensureReadyLocked(time.Now()); err != nil {
 		return objstore.Object{}, err
 	}
@@ -52,8 +55,8 @@ func (e *Engine) List(ctx context.Context, r objstore.Range) ([]objstore.Object,
 	}
 	e.mu.RUnlock()
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	if err := e.ensureReadyLocked(time.Now()); err != nil {
 		return nil, err
 	}
@@ -74,8 +77,8 @@ func (e *Engine) ListMeta(ctx context.Context, r objstore.Range) ([]objstore.Obj
 	}
 	e.mu.RUnlock()
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	if err := e.ensureReadyLocked(time.Now()); err != nil {
 		return nil, err
 	}
@@ -99,8 +102,11 @@ func (e *Engine) Create(ctx context.Context, obj objstore.Object) (objstore.Obje
 }
 
 func (e *Engine) putObject(obj objstore.Object, createOnly bool, leaseID objstore.LeaseID, token *objstore.FenceToken) (objstore.Object, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := obj.Key.Validate(); err != nil {
+		return objstore.Object{}, err
+	}
+	unlock := e.lockForWrite()
+	defer unlock()
 
 	now := time.Now()
 	if token != nil {
@@ -110,24 +116,13 @@ func (e *Engine) putObject(obj objstore.Object, createOnly bool, leaseID objstor
 	}
 	var lease *objectLease
 	if leaseID != 0 {
-		if e.persist != nil {
-			var err error
-			lease, err = e.activeLeaseLocked(leaseID, now)
-			if err != nil {
-				return objstore.Object{}, err
-			}
-		} else {
-			if err := e.ensureReadyLocked(now); err != nil {
-				return objstore.Object{}, err
-			}
-			var ok bool
-			if leaseID < 0 {
-				return objstore.Object{}, objstore.ErrLeaseNotFound
-			}
-			lease, ok = e.objectLeases[leaseID]
-			if !ok {
-				return objstore.Object{}, objstore.ErrLeaseNotFound
-			}
+		if leaseID < 0 {
+			return objstore.Object{}, objstore.ErrLeaseNotFound
+		}
+		var err error
+		lease, err = e.activeLeaseLocked(leaseID, now)
+		if err != nil {
+			return objstore.Object{}, err
 		}
 	} else if err := e.ensureReadyLocked(now); err != nil {
 		return objstore.Object{}, err
@@ -214,8 +209,11 @@ func (e *Engine) DeleteIfRevision(ctx context.Context, key objstore.Key, rev int
 }
 
 func (e *Engine) deleteObject(key objstore.Key, rev int64, token *objstore.FenceToken) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	unlock := e.lockForWrite()
+	defer unlock()
 
 	now := time.Now()
 	if token != nil {
@@ -263,11 +261,13 @@ func (e *Engine) DeleteBatch(ctx context.Context, keys []objstore.Key) (int, err
 }
 
 func (e *Engine) deleteBatch(keys []objstore.Key, token *objstore.FenceToken) (int, error) {
-	if len(keys) == 0 {
-		return 0, nil
+	for _, raw := range keys {
+		if err := raw.Validate(); err != nil {
+			return 0, err
+		}
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 
 	now := time.Now()
 	if token != nil {
@@ -277,6 +277,9 @@ func (e *Engine) deleteBatch(keys []objstore.Key, token *objstore.FenceToken) (i
 	}
 	if err := e.ensureReadyLocked(now); err != nil {
 		return 0, err
+	}
+	if len(keys) == 0 {
+		return 0, nil
 	}
 	var removed []objstore.Object
 	var delKeys []objstore.Key
@@ -330,8 +333,8 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 	if err := objstore.ValidateChanges(changes); err != nil {
 		return 0, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

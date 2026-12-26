@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"testing"
@@ -18,13 +19,25 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-func TestOpenValidation(t *testing.T) {
+func TestOpenValidationAndConfiguredEndpointsFrom(t *testing.T) {
 	ctx := t.Context()
 	if _, err := etcd.Open(ctx, etcd.Config{}); err == nil {
 		t.Fatal("expected error for missing endpoints")
 	}
 	if _, err := etcd.Open(ctx, etcd.Config{Endpoints: []string{"127.0.0.1:2379"}, CertFile: "cert.pem"}); err == nil {
 		t.Fatal("expected error for missing CAFile/KeyFile")
+	}
+	// Supplying both TLSConfig and PEM files is rejected fail-closed.
+	if _, err := etcd.Open(ctx, etcd.Config{
+		Endpoints: []string{"127.0.0.1:2379"},
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13},
+		CAFile:    "ca.pem",
+	}); err == nil {
+		t.Fatal("expected error when both TLSConfig and PEM files are set")
+	}
+	t.Setenv("CUSTOM_ETCD_ADDRS", " 127.0.0.1:2379 , 127.0.0.1:2380 ")
+	if got := etcdtest.ConfiguredEndpointsFrom("CUSTOM_ETCD_ADDRS"); len(got) != 2 || got[0] != "127.0.0.1:2379" || got[1] != "127.0.0.1:2380" {
+		t.Fatalf("ConfiguredEndpointsFrom = %v", got)
 	}
 }
 
@@ -187,6 +200,52 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 				t.Fatalf("rep-b failed to acquire expired lease: l2=%+v ok=%v err=%v", l2, ok, err)
 			}
 			time.Sleep(150 * time.Millisecond)
+		}
+	})
+
+	t.Run("FKO1BinaryFrameLegacyJSONv1CompatAndCanceledContext", func(t *testing.T) {
+		ctx := t.Context()
+		st, _, prefix := etcdtest.OpenIsolatedStore(t, endpoints, "/fastkit-fko1")
+
+		// Writing via etcd.Store stores FKO1 binary frame in raw etcd.
+		kBin := objstore.Key{Scope: "acme", Kind: "cfg", Name: "modern"}
+		if _, err := st.Create(ctx, objstore.Object{
+			Key:    kBin,
+			Labels: map[string]string{"env": "prod"},
+			Data:   []byte("raw-binary-\x00-\xff-payload"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rawKey := prefix + "/objects/cfg/acme/modern"
+		resp, err := st.Client().Get(ctx, rawKey)
+		if err != nil || len(resp.Kvs) != 1 || !bytes.HasPrefix(resp.Kvs[0].Value, []byte("FKO1")) {
+			t.Fatalf("raw etcd value prefix mismatch: err=%v kvs=%d", err, len(resp.Kvs))
+		}
+		gotBin, err := st.Get(ctx, kBin)
+		if err != nil || !bytes.Equal(gotBin.Data, []byte("raw-binary-\x00-\xff-payload")) || gotBin.Labels["env"] != "prod" {
+			t.Fatalf("FKO1 Get = (%+v, %v)", gotBin, err)
+		}
+
+		// Hand-seed a legacy JSON v1 object directly in etcd and verify Get + ListMeta fallback.
+		legacyRawKey := prefix + "/objects/cfg/acme/legacy"
+		legacyJSON := `{"data":"bGVnYWN5LXYx","labels":{"tier":"old"},"updatedAt":"2026-01-01T00:00:00Z"}`
+		if _, err := st.Client().Put(ctx, legacyRawKey, legacyJSON); err != nil {
+			t.Fatal(err)
+		}
+		gotLegacy, err := st.Get(ctx, objstore.Key{Scope: "acme", Kind: "cfg", Name: "legacy"})
+		if err != nil || string(gotLegacy.Data) != "legacy-v1" || gotLegacy.Labels["tier"] != "old" {
+			t.Fatalf("legacy JSON v1 Get = (%+v, %v)", gotLegacy, err)
+		}
+		metas, err := st.ListMeta(ctx, objstore.Range{Scope: "acme", Kind: "cfg"})
+		if err != nil || len(metas) != 2 {
+			t.Fatalf("ListMeta mixed FKO1+JSONv1 = (%+v, %v)", metas, err)
+		}
+
+		// Canceled context must preserve context.Canceled rather than misclassifying as ErrConflict.
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		if _, err := st.Create(canceled, objstore.Object{Key: kBin, Data: []byte("dup")}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Create = %v, want context.Canceled", err)
 		}
 	})
 }

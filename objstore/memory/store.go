@@ -5,6 +5,15 @@ import (
 	"github.com/fastabc/fastkit/objstore/internal/memengine"
 )
 
+// Options customizes an in-memory Store.
+type Options struct {
+	// WatchBuffer sets per-watcher channel capacity (default 1024).
+	WatchBuffer int
+	// WatchHistory sets how many recent revision batches are retained for
+	// WatchFrom replay (default 1024).
+	WatchHistory int
+}
+
 // Store is an in-memory objstore backend supporting transactions, views,
 // metadata listing, watches, leadership leases, object leases, and fencing.
 type Store struct {
@@ -18,9 +27,17 @@ var (
 	_ objstore.ResumeWatcher = (*Store)(nil)
 )
 
-// New creates an empty in-memory Store.
+// New creates an empty in-memory Store with default options.
 func New() *Store {
-	return &Store{Engine: memengine.New(memengine.Options{})}
+	return NewWithOptions(Options{})
+}
+
+// NewWithOptions creates an empty in-memory Store with custom WatchBuffer and WatchHistory.
+func NewWithOptions(opts Options) *Store {
+	return &Store{Engine: memengine.New(memengine.Options{
+		WatchBuffer:  opts.WatchBuffer,
+		WatchHistory: opts.WatchHistory,
+	})}
 }
 
 // Close stops internal lease timers and closes active watchers. Idempotent.

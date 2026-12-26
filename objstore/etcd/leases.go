@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/fastabc/fastkit/objstore"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -11,6 +12,9 @@ import (
 
 // GetLease implements objstore.LeaseStore.
 func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, error) {
+	if name == "" {
+		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
+	}
 	resp, err := s.client.Get(ctx, s.leaseKey(name))
 	if err != nil {
 		return objstore.Lease{}, err
@@ -24,6 +28,9 @@ func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, erro
 // AcquireLease implements objstore.LeaseStore. Ownership expiry is strictly
 // governed by etcd's server-side Raft lease TTL rather than client wall clocks.
 func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (objstore.Lease, bool, error) {
+	if err := req.Validate(); err != nil {
+		return objstore.Lease{}, false, err
+	}
 	now := req.EffectiveTime()
 	key := s.leaseKey(req.Name)
 	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
@@ -77,6 +84,9 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 
 // RenewLease implements objstore.LeaseStore using etcd's server-side KeepAliveOnce.
 func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objstore.Lease, bool, error) {
+	if err := req.Validate(); err != nil {
+		return objstore.Lease{}, false, err
+	}
 	now := req.EffectiveTime()
 	key := s.leaseKey(req.Name)
 	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
@@ -96,7 +106,7 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 	if ka == nil || ka.TTL <= 0 {
 		return current, false, nil
 	}
-	current.ExpiresAt = now.Add(req.TTL)
+	current.ExpiresAt = now.Add(time.Duration(ka.TTL) * time.Second)
 	current.UpdatedAt = now
 	current.Metadata = req.Metadata
 	value, err := json.Marshal(storedLease(current))
@@ -121,6 +131,9 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 
 // ReleaseLease implements objstore.LeaseStore.
 func (s *Store) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) error {
+	if err := req.ValidateIdentity(); err != nil {
+		return err
+	}
 	key := s.leaseKey(req.Name)
 	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
 	if err != nil {

@@ -1,6 +1,7 @@
 package memengine
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"os"
@@ -9,10 +10,42 @@ import (
 	"github.com/fastabc/fastkit/objstore"
 )
 
+type leaseExpiryHeap []*objectLease
+
+func (h leaseExpiryHeap) Len() int { return len(h) }
+func (h leaseExpiryHeap) Less(i, j int) bool {
+	if !h[i].expiresAt.Equal(h[j].expiresAt) {
+		return h[i].expiresAt.Before(h[j].expiresAt)
+	}
+	return h[i].id < h[j].id
+}
+func (h leaseExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+func (h *leaseExpiryHeap) Push(x any) {
+	l := x.(*objectLease)
+	l.heapIdx = len(*h)
+	*h = append(*h, l)
+}
+func (h *leaseExpiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	l := old[n-1]
+	old[n-1] = nil
+	l.heapIdx = -1
+	*h = old[:n-1]
+	return l
+}
+
 // GetLease implements objstore.LeaseStore.
 func (e *Engine) GetLease(ctx context.Context, name string) (objstore.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return objstore.Lease{}, err
+	}
+	if name == "" {
+		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -31,8 +64,11 @@ func (e *Engine) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (o
 	if err := ctx.Err(); err != nil {
 		return objstore.Lease{}, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := req.Validate(); err != nil {
+		return objstore.Lease{}, false, err
+	}
+	unlock := e.lockForWrite()
+	defer unlock()
 	if e.closed {
 		return objstore.Lease{}, false, os.ErrClosed
 	}
@@ -73,8 +109,11 @@ func (e *Engine) RenewLease(ctx context.Context, req objstore.LeaseRequest) (obj
 	if err := ctx.Err(); err != nil {
 		return objstore.Lease{}, false, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := req.Validate(); err != nil {
+		return objstore.Lease{}, false, err
+	}
+	unlock := e.lockForWrite()
+	defer unlock()
 	if e.closed {
 		return objstore.Lease{}, false, os.ErrClosed
 	}
@@ -107,8 +146,11 @@ func (e *Engine) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := req.ValidateIdentity(); err != nil {
+		return err
+	}
+	unlock := e.lockForWrite()
+	defer unlock()
 	if e.closed {
 		return os.ErrClosed
 	}
@@ -145,8 +187,8 @@ func (e *Engine) grantLease(ctx context.Context, ttl time.Duration, token *objst
 	if ttl <= 0 {
 		return 0, objstore.ErrInvalidLeaseTTL
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	now := time.Now()
 	if token != nil {
 		if err := e.checkFenceLocked(*token, now); err != nil {
@@ -158,12 +200,15 @@ func (e *Engine) grantLease(ctx context.Context, ttl time.Duration, token *objst
 	}
 	e.nextLeaseID++
 	id := objstore.LeaseID(e.nextLeaseID)
-	e.objectLeases[id] = &objectLease{
+	lease := &objectLease{
 		id:        id,
 		ttl:       ttl,
 		expiresAt: now.Add(ttl),
 		keys:      make(map[objstore.Key]struct{}),
+		heapIdx:   -1,
 	}
+	e.objectLeases[id] = lease
+	heap.Push(&e.leaseHeap, lease)
 	e.rescheduleLeaseTimerLocked(now)
 	return id, nil
 }
@@ -180,8 +225,8 @@ func (e *Engine) keepAlive(ctx context.Context, id objstore.LeaseID, token *objs
 	if id <= 0 {
 		return objstore.ErrLeaseNotFound
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	now := time.Now()
 	if token != nil {
 		if err := e.checkFenceLocked(*token, now); err != nil {
@@ -193,6 +238,9 @@ func (e *Engine) keepAlive(ctx context.Context, id objstore.LeaseID, token *objs
 		return err
 	}
 	lease.expiresAt = now.Add(lease.ttl)
+	if lease.heapIdx >= 0 {
+		heap.Fix(&e.leaseHeap, lease.heapIdx)
+	}
 	e.rescheduleLeaseTimerLocked(now)
 	return nil
 }
@@ -209,8 +257,8 @@ func (e *Engine) revokeLease(ctx context.Context, id objstore.LeaseID, token *ob
 	if id <= 0 {
 		return objstore.ErrLeaseNotFound
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock := e.lockForWrite()
+	defer unlock()
 	now := time.Now()
 	if token != nil {
 		if err := e.checkFenceLocked(*token, now); err != nil {
@@ -280,6 +328,13 @@ func (e *Engine) detachKeyFromLeaseLocked(key objstore.Key, leaseID objstore.Lea
 	}
 }
 
+func (e *Engine) removeObjectLeaseLocked(lease *objectLease) {
+	delete(e.objectLeases, lease.id)
+	if lease.heapIdx >= 0 && lease.heapIdx < len(e.leaseHeap) && e.leaseHeap[lease.heapIdx] == lease {
+		heap.Remove(&e.leaseHeap, lease.heapIdx)
+	}
+}
+
 func (e *Engine) deleteLeaseLocked(lease *objectLease, now time.Time) error {
 	var removed []objstore.Object
 	for key := range lease.keys {
@@ -289,7 +344,7 @@ func (e *Engine) deleteLeaseLocked(lease *objectLease, now time.Time) error {
 	}
 	prevPersistedTTL, hadPersisted := e.persistedLeases[lease.id]
 	if len(removed) == 0 && !hadPersisted {
-		delete(e.objectLeases, lease.id)
+		e.removeObjectLeaseLocked(lease)
 		return nil
 	}
 	prevVersion := e.version
@@ -310,7 +365,7 @@ func (e *Engine) deleteLeaseLocked(lease *objectLease, now time.Time) error {
 	mut.Version = e.version
 	if err := e.persistLocked(mut); err != nil {
 		if errors.Is(err, objstore.ErrCommitUncertain) {
-			delete(e.objectLeases, lease.id)
+			e.removeObjectLeaseLocked(lease)
 		} else {
 			e.version = prevVersion
 			for _, prev := range removed {
@@ -322,7 +377,7 @@ func (e *Engine) deleteLeaseLocked(lease *objectLease, now time.Time) error {
 		}
 		return err
 	}
-	delete(e.objectLeases, lease.id)
+	e.removeObjectLeaseLocked(lease)
 	if len(removed) == 0 {
 		return nil
 	}
@@ -339,18 +394,28 @@ func (e *Engine) deleteLeaseLocked(lease *objectLease, now time.Time) error {
 }
 
 func (e *Engine) onLeaseTimer() {
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
+	now := time.Now()
+	e.mu.RLock()
+	if e.closed ||
+		(e.expiryErr != nil && now.Before(e.expiryRetryAt)) ||
+		(e.expiryErr == nil && (len(e.objectLeases) == 0 || (!e.earliestLeaseExpiry.IsZero() && now.Before(e.earliestLeaseExpiry)))) {
+		e.mu.RUnlock()
 		return
 	}
-	now := time.Now()
+	e.mu.RUnlock()
+
+	unlock := e.lockForWrite()
+	if e.closed {
+		unlock()
+		return
+	}
+	now = time.Now()
 	if e.expiryErr != nil && now.Before(e.expiryRetryAt) {
-		e.mu.Unlock()
+		unlock()
 		return
 	}
 	if e.expiryErr == nil && (len(e.objectLeases) == 0 || (!e.earliestLeaseExpiry.IsZero() && now.Before(e.earliestLeaseExpiry))) {
-		e.mu.Unlock()
+		unlock()
 		return
 	}
 	e.earliestLeaseExpiry = time.Time{}
@@ -360,14 +425,14 @@ func (e *Engine) onLeaseTimer() {
 		e.rescheduleLeaseTimerLocked(time.Now())
 	}
 	warn := e.warn
-	e.mu.Unlock()
+	unlock()
 	if err != nil && warn != nil && (!retrying || errors.Is(err, objstore.ErrCommitUncertain)) {
 		warn("lease expiry interrupted watch continuity", err)
 	}
 }
 
 func (e *Engine) rescheduleLeaseTimerLocked(now time.Time) {
-	if e.closed || len(e.objectLeases) == 0 {
+	if e.closed || len(e.leaseHeap) == 0 {
 		if e.leaseTimer != nil {
 			e.leaseTimer.Stop()
 			e.leaseTimer = nil
@@ -375,12 +440,7 @@ func (e *Engine) rescheduleLeaseTimerLocked(now time.Time) {
 		e.earliestLeaseExpiry = time.Time{}
 		return
 	}
-	var earliest time.Time
-	for _, lease := range e.objectLeases {
-		if earliest.IsZero() || lease.expiresAt.Before(earliest) {
-			earliest = lease.expiresAt
-		}
-	}
+	earliest := e.leaseHeap[0].expiresAt
 	if e.leaseTimer != nil && earliest.Equal(e.earliestLeaseExpiry) && e.expiryErr == nil {
 		return
 	}

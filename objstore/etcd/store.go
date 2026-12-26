@@ -10,40 +10,49 @@ import (
 	"maps"
 	"math"
 	"net/url"
-	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/objstore"
 	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 const (
-	defaultPrefix = "/fastkit/objstore"
+	defaultPrefix      = "/fastkit/objstore"
+	defaultWatchBuffer = 1024
+	maxTLSFileBytes    = 1 << 20 // 1 MiB
 	// txnOpLimit matches etcd's default --max-txn-ops (128).
 	txnOpLimit = 128
 )
 
 // Config controls etcd Store construction.
 type Config struct {
-	Endpoints   []string
-	Prefix      string
-	DialTimeout time.Duration
-	CAFile      string
-	CertFile    string
-	KeyFile     string
-	Username    string
-	Password    string
-	MaxTxnOps   int // zero selects etcd's default of 128
+	Endpoints            []string
+	Prefix               string
+	DialTimeout          time.Duration
+	DialKeepAliveTime    time.Duration
+	DialKeepAliveTimeout time.Duration
+	AutoSyncInterval     time.Duration
+	TLSConfig            *tls.Config // mutually exclusive with CAFile/CertFile/KeyFile
+	CAFile               string
+	CertFile             string
+	KeyFile              string
+	Username             string
+	Password             string
+	MaxTxnOps            int // zero selects etcd's default of 128
+	WatchBuffer          int // zero selects defaultWatchBuffer (1024)
 }
 
 // Store persists versioned objects and leases in etcd v3.
 type Store struct {
-	client    *clientv3.Client
-	prefix    string
-	maxTxnOps int
+	client      *clientv3.Client
+	prefix      string
+	maxTxnOps   int
+	watchBuffer int
 }
 
 type fencedStore struct {
@@ -91,16 +100,22 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 5 * time.Second
 	}
-	tlsConfig, err := loadTLSConfig(cfg.CAFile, cfg.CertFile, cfg.KeyFile)
+	tlsConfig, err := resolveTLSConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	if cfg.MaxTxnOps > 0 && cfg.MaxTxnOps < 2 {
+		return nil, errors.New("objstore/etcd: MaxTxnOps must be at least 2")
+	}
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints:   cfg.Endpoints,
-		DialTimeout: cfg.DialTimeout,
-		TLS:         tlsConfig,
-		Username:    cfg.Username,
-		Password:    cfg.Password,
+		Endpoints:            cfg.Endpoints,
+		DialTimeout:          cfg.DialTimeout,
+		DialKeepAliveTime:    cfg.DialKeepAliveTime,
+		DialKeepAliveTimeout: cfg.DialKeepAliveTimeout,
+		AutoSyncInterval:     cfg.AutoSyncInterval,
+		TLS:                  tlsConfig,
+		Username:             cfg.Username,
+		Password:             cfg.Password,
 	})
 	if err != nil {
 		return nil, err
@@ -113,13 +128,39 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	st := New(client, cfg.Prefix)
 	if cfg.MaxTxnOps > 0 {
-		if cfg.MaxTxnOps < 2 {
-			_ = client.Close()
-			return nil, errors.New("objstore/etcd: MaxTxnOps must be at least 2")
-		}
 		st.maxTxnOps = cfg.MaxTxnOps
 	}
+	if cfg.WatchBuffer > 0 {
+		st.watchBuffer = cfg.WatchBuffer
+	}
 	return st, nil
+}
+
+func resolveTLSConfig(cfg Config) (*tls.Config, error) {
+	hasFiles := cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != ""
+	if cfg.TLSConfig != nil {
+		if hasFiles {
+			return nil, errors.New("objstore/etcd: TLSConfig is mutually exclusive with CAFile/CertFile/KeyFile")
+		}
+		cloned := cfg.TLSConfig.Clone()
+		if cloned.MinVersion < tls.VersionTLS12 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		return cloned, nil
+	}
+	return loadTLSConfig(cfg.CAFile, cfg.CertFile, cfg.KeyFile)
+}
+
+func readProtectedTLSFile(path string, policy fsx.PermissionPolicy) ([]byte, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	return fsx.ReadProtectedFile(filepath.Clean(abs), fsx.ReadPolicy{
+		MaxBytes:        maxTLSFileBytes,
+		Permissions:     policy,
+		RequireNonEmpty: true,
+	})
 }
 
 func loadTLSConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
@@ -132,7 +173,7 @@ func loadTLSConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, errors.New("objstore/etcd: client certificate and key must be set together")
 	}
-	caPEM, err := os.ReadFile(caFile)
+	caPEM, err := readProtectedTLSFile(caFile, fsx.OperatorManaged)
 	if err != nil {
 		return nil, fmt.Errorf("objstore/etcd: read CA: %w", err)
 	}
@@ -142,7 +183,16 @@ func loadTLSConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	if certFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		certPEM, err := readProtectedTLSFile(certFile, fsx.OperatorManaged)
+		if err != nil {
+			return nil, fmt.Errorf("objstore/etcd: read client certificate: %w", err)
+		}
+		keyPEM, err := readProtectedTLSFile(keyFile, fsx.GroupReadable)
+		if err != nil {
+			return nil, fmt.Errorf("objstore/etcd: read client key: %w", err)
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
+		clear(keyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("objstore/etcd: load client key pair: %w", err)
 		}
@@ -157,7 +207,12 @@ func New(client *clientv3.Client, prefix string) *Store {
 	if trimmed == "" {
 		trimmed = defaultPrefix
 	}
-	return &Store{client: client, prefix: trimmed, maxTxnOps: txnOpLimit}
+	return &Store{
+		client:      client,
+		prefix:      trimmed,
+		maxTxnOps:   txnOpLimit,
+		watchBuffer: defaultWatchBuffer,
+	}
 }
 
 // MaxTransactionChanges returns the maximum Change entries in one atomic etcd
@@ -237,11 +292,14 @@ func (s fencedStore) fenceToken(ctx context.Context) (objstore.FenceToken, error
 
 func (s *Store) conflictError(ctx context.Context, token objstore.FenceToken) error {
 	lease, err := s.GetLease(ctx, token.Name)
-	if err == nil && (lease.Holder != token.Holder || lease.Token != token.Token) {
-		return &objstore.FenceError{Metadata: lease.Metadata}
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return &objstore.FenceError{}
+		}
+		return err
 	}
-	if errors.Is(err, objstore.ErrNotFound) {
-		return &objstore.FenceError{}
+	if lease.Holder != token.Holder || lease.Token != token.Token {
+		return &objstore.FenceError{Metadata: lease.Metadata}
 	}
 	return objstore.ErrConflict
 }
@@ -259,8 +317,8 @@ func (s *Store) decodeObjectKV(kv *mvccpb.KeyValue) (objstore.Object, error) {
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	var stored storedObject
-	if err := json.Unmarshal(kv.Value, &stored); err != nil {
+	stored, err := decodeStoredObject(kv.Value)
+	if err != nil {
 		return objstore.Object{}, err
 	}
 	var labels map[string]string
@@ -282,8 +340,8 @@ func (s *Store) decodeObjectMetaKV(kv *mvccpb.KeyValue) (objstore.ObjectMeta, er
 	if err != nil {
 		return objstore.ObjectMeta{}, err
 	}
-	var stored storedObjectMeta
-	if err := json.Unmarshal(kv.Value, &stored); err != nil {
+	stored, err := decodeStoredObjectMeta(kv.Value)
+	if err != nil {
 		return objstore.ObjectMeta{}, err
 	}
 	var labels map[string]string

@@ -121,3 +121,57 @@ func TestLeaseStoreOfAndWatchFromUnsupported(t *testing.T) {
 		t.Fatalf("WatchFrom(unsupported) = %v, want ErrUnsupported", err)
 	}
 }
+
+type resumeStubStore struct {
+	stubStore
+}
+
+func (resumeStubStore) WatchFrom(context.Context, int64, ...Range) (<-chan RevisionBatch, error) {
+	return nil, nil
+}
+
+func TestKeyLeaseValidationAndSupportsResumeWatch(t *testing.T) {
+	tooLong := string(make([]byte, maxKeyComponentBytes+1))
+	for _, bad := range []Key{
+		{Kind: "", Name: "a"},
+		{Kind: "k", Name: ""},
+		{Scope: "bad\nscope", Kind: "k", Name: "a"},
+		{Kind: "bad\x7fkind", Name: "a"},
+		{Kind: "k", Name: "a\x00b"},
+		{Kind: "k", Name: tooLong},
+	} {
+		if err := bad.Validate(); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Key(%+v).Validate() = %v, want ErrInvalidKey", bad, err)
+		}
+	}
+	if err := (Key{Scope: "s", Kind: "k", Name: "dir/item"}).Validate(); err != nil {
+		t.Fatalf("valid Key rejected: %v", err)
+	}
+
+	for _, bad := range []LeaseRequest{
+		{Name: "", Holder: "h", TTL: 1},
+		{Name: "n", Holder: "", TTL: 1},
+		{Name: "n\x00x", Holder: "h", TTL: 1},
+		{Name: "n", Holder: "h\n", TTL: 1},
+	} {
+		if err := bad.Validate(); !errors.Is(err, ErrInvalidLeaseRequest) {
+			t.Fatalf("LeaseRequest(%+v).Validate() = %v, want ErrInvalidLeaseRequest", bad, err)
+		}
+	}
+	if err := (LeaseRequest{Name: "n", Holder: "h", TTL: 0}).Validate(); !errors.Is(err, ErrInvalidLeaseTTL) {
+		t.Fatalf("zero TTL Validate() = %v, want ErrInvalidLeaseTTL", err)
+	}
+	if err := (LeaseRequest{Name: "n", Holder: "h"}).ValidateIdentity(); err != nil {
+		t.Fatalf("ValidateIdentity failed: %v", err)
+	}
+	if err := (LeaseRequest{Name: "", Holder: "h"}).ValidateIdentity(); !errors.Is(err, ErrInvalidLeaseRequest) {
+		t.Fatalf("ValidateIdentity empty name = %v", err)
+	}
+
+	if SupportsResumeWatch(nil) || SupportsResumeWatch(stubStore{}) {
+		t.Fatal("SupportsResumeWatch unexpectedly true")
+	}
+	if !SupportsResumeWatch(resumeStubStore{}) || !SupportsResumeWatch(&wrapStore{inner: resumeStubStore{}}) {
+		t.Fatal("SupportsResumeWatch failed to detect ResumeWatcher through Unwrapper")
+	}
+}

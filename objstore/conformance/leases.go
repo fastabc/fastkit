@@ -112,6 +112,17 @@ func RunLeaseConformance(t *testing.T, open func(*testing.T) Backend, opts Optio
 	ctx := t.Context()
 	b := open(t)
 
+	// Invalid lease requests fail closed across backends.
+	if _, _, err := b.AcquireLease(ctx, objstore.LeaseRequest{Holder: "h1", TTL: time.Second}); !errors.Is(err, objstore.ErrInvalidLeaseRequest) {
+		t.Fatalf("AcquireLease(empty name) = %v, want ErrInvalidLeaseRequest", err)
+	}
+	if _, _, err := b.AcquireLease(ctx, objstore.LeaseRequest{Name: "duty", TTL: time.Second}); !errors.Is(err, objstore.ErrInvalidLeaseRequest) {
+		t.Fatalf("AcquireLease(empty holder) = %v, want ErrInvalidLeaseRequest", err)
+	}
+	if _, _, err := b.AcquireLease(ctx, objstore.LeaseRequest{Name: "duty", Holder: "h1", TTL: 0}); !errors.Is(err, objstore.ErrInvalidLeaseTTL) {
+		t.Fatalf("AcquireLease(zero TTL) = %v, want ErrInvalidLeaseTTL", err)
+	}
+
 	t0 := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
 	l1, ok, err := b.AcquireLease(ctx, objstore.LeaseRequest{
 		Name: "duty", Holder: "h1", Metadata: "m1", TTL: 10 * time.Second, Now: t0,

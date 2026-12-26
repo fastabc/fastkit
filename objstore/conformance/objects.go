@@ -15,6 +15,21 @@ func RunObjectsConformance(t *testing.T, open func(*testing.T) objstore.Store) {
 	ctx := t.Context()
 	st := open(t)
 
+	// Invalid keys (empty Kind/Name or control characters) fail closed.
+	for _, badKey := range []objstore.Key{
+		{Scope: "default", Kind: "", Name: "x"},
+		{Scope: "default", Kind: "cfg", Name: ""},
+		{Scope: "default", Kind: "cfg\x00", Name: "x"},
+		{Scope: "default", Kind: "cfg", Name: "bad\nname"},
+	} {
+		if _, err := st.Create(ctx, objstore.Object{Key: badKey, Data: []byte("x")}); !errors.Is(err, objstore.ErrInvalidKey) {
+			t.Fatalf("Create(%+v) = %v, want ErrInvalidKey", badKey, err)
+		}
+		if _, err := st.Get(ctx, badKey); !errors.Is(err, objstore.ErrInvalidKey) {
+			t.Fatalf("Get(%+v) = %v, want ErrInvalidKey", badKey, err)
+		}
+	}
+
 	k1 := objstore.Key{Kind: "cfg", Name: "app/alpha"}
 	created, err := st.Create(ctx, objstore.Object{
 		Key:    k1,

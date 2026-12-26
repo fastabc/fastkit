@@ -1,12 +1,14 @@
 package file_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/fastabc/fastkit/objstore"
 	"github.com/fastabc/fastkit/objstore/conformance"
 	"github.com/fastabc/fastkit/objstore/file"
+	"github.com/fastabc/fastkit/wal"
 )
 
 func TestFileConformance(t *testing.T) {
@@ -53,7 +56,7 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 	}
 
 	// Second open on same dir is rejected by exclusive lock.
-	if _, err := file.Open(dir); !errors.Is(err, fsx.ErrLocked) {
+	if _, err := file.Open(dir, file.Options{}); !errors.Is(err, fsx.ErrLocked) {
 		t.Fatalf("second Open = %v, want fsx.ErrLocked", err)
 	}
 
@@ -86,7 +89,7 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	s2, err := file.Open(dir)
+	s2, err := file.Open(dir, file.Options{})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -100,7 +103,7 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := file.Open(dir); !errors.Is(err, file.ErrCorruptSnapshot) {
+	if _, err := file.Open(dir, file.Options{}); !errors.Is(err, file.ErrCorruptSnapshot) {
 		t.Fatalf("empty snapshot Open = %v, want ErrCorruptSnapshot", err)
 	}
 }
@@ -131,7 +134,7 @@ func TestFileRecoversUncompactedWALAfterAbruptExit(t *testing.T) {
 		t.Fatalf("child exit unexpected: %v %s", err, out)
 	}
 
-	s, err := file.Open(dir)
+	s, err := file.Open(dir, file.Options{})
 	if err != nil {
 		t.Fatalf("reopen after crash: %v", err)
 	}
@@ -182,7 +185,7 @@ func BenchmarkFilePutAtScale(b *testing.B) {
 func TestFileWatchFromAcrossRestartClosesStaleRevision(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "watchfrom-restart")
-	s1, err := file.Open(dir)
+	s1, err := file.Open(dir, file.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +200,7 @@ func TestFileWatchFromAcrossRestartClosesStaleRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s2, err := file.Open(dir)
+	s2, err := file.Open(dir, file.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,4 +232,210 @@ func TestFileWatchFromAcrossRestartClosesStaleRevision(t *testing.T) {
 	if !ok || batch.Revision != o3.Revision || len(batch.Events) != 1 || batch.Events[0].Object.Key.Name != "c" {
 		t.Fatalf("unexpected WatchFrom batch after restart: ok=%v batch=%+v", ok, batch)
 	}
+}
+
+func TestFileCompactAfterCloseAndOversizedSnapshot(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "close-compact")
+	s, err := file.Open(dir, file.Options{CompactOps: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "k", Name: "a"}, Data: []byte("hello")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Compact after Close = %v, want os.ErrClosed", err)
+	}
+
+	// Reopening with a tiny MaxSnapshotBytes must fail closed on oversized snapshot.
+	if _, err := file.Open(dir, file.Options{MaxSnapshotBytes: 8}); !errors.Is(err, file.ErrCorruptSnapshot) {
+		t.Fatalf("oversized snapshot Open = %v, want ErrCorruptSnapshot", err)
+	}
+	// Reopening normally recovers the preserved snapshot cleanly.
+	s2, err := file.Open(dir, file.Options{})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	got, err := s2.Get(ctx, objstore.Key{Kind: "k", Name: "a"})
+	if err != nil || string(got.Data) != "hello" {
+		t.Fatalf("Get after reopen = (%+v, %v)", got, err)
+	}
+}
+
+func TestFileLegacyJSONv1ReadCompatibility(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "legacy-v1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a legacy JSON v1 snapshot.json and a legacy JSON v1 WAL frame.
+	legacySnap := `{"version":2,"logSeq":2,"objects":[{"Key":{"Scope":"default","Kind":"cfg","Name":"from-snap"},"Data":"c25hcA==","Revision":2}]}`
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), []byte(legacySnap), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wlog, err := wal.Open(filepath.Join(dir, "wal"), wal.Options{NextSeq: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyMut := `{"v":3,"seq":3,"put":[{"Key":{"Scope":"default","Kind":"cfg","Name":"from-wal"},"Data":"d2Fs","Revision":3}]}`
+	if _, err := wlog.Append(ctx, []byte(legacyMut), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := wlog.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := file.Open(dir, file.Options{})
+	if err != nil {
+		t.Fatalf("Open legacy v1: %v", err)
+	}
+	o1, err := s.Get(ctx, objstore.Key{Kind: "cfg", Name: "from-snap"})
+	if err != nil || string(o1.Data) != "snap" {
+		t.Fatalf("from-snap = (%+v, %v)", o1, err)
+	}
+	o2, err := s.Get(ctx, objstore.Key{Kind: "cfg", Name: "from-wal"})
+	if err != nil || string(o2.Data) != "wal" {
+		t.Fatalf("from-wal = (%+v, %v)", o2, err)
+	}
+	if err := s.Compact(); err != nil {
+		t.Fatalf("Compact after legacy load: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte("FKS1")) {
+		t.Fatalf("compacted snapshot header = %q, want FKS1 binary format", raw[:min(4, len(raw))])
+	}
+}
+
+func TestFileConcurrentPipelineLinearizabilityAndReads(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "pipeline")
+	s, err := file.Open(dir, file.Options{CompactOps: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent CAS race on the exact same key: strictly one winner.
+	casKey := objstore.Key{Scope: "s", Kind: "cas", Name: "singleton"}
+	initial, err := s.Create(ctx, objstore.Object{Key: casKey, Data: []byte("v0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const contenders = 16
+	var winners, conflicts atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range contenders {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			_, err := s.Put(ctx, objstore.Object{
+				Key:      casKey,
+				Revision: initial.Revision,
+				Data:     []byte(fmt.Sprintf("winner-%d", id)),
+			})
+			switch {
+			case err == nil:
+				winners.Add(1)
+			case errors.Is(err, objstore.ErrConflict):
+				conflicts.Add(1)
+			default:
+				t.Errorf("unexpected CAS err: %v", err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if winners.Load() != 1 || conflicts.Load() != contenders-1 {
+		t.Fatalf("CAS winners=%d conflicts=%d, want 1/%d", winners.Load(), conflicts.Load(), contenders-1)
+	}
+
+	// 2. Concurrent distinct writes + concurrent reads + background compaction.
+	const workers = 12
+	const perWorker = 8
+	readStop := make(chan struct{})
+	var readWG sync.WaitGroup
+	for range 4 {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			for {
+				select {
+				case <-readStop:
+					return
+				default:
+					if _, err := s.List(ctx, objstore.Range{Scope: "s", Kind: "item"}); err != nil {
+						t.Errorf("concurrent List: %v", err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range perWorker {
+				k := objstore.Key{Scope: "s", Kind: "item", Name: fmt.Sprintf("w%02d-k%02d", worker, j)}
+				if _, err := s.Create(ctx, objstore.Object{Key: k, Data: []byte("ok")}); err != nil {
+					t.Errorf("Create %v: %v", k, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(readStop)
+	readWG.Wait()
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := file.Open(dir, file.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	items, err := s2.List(ctx, objstore.Range{Scope: "s", Kind: "item"})
+	if err != nil || len(items) != workers*perWorker {
+		t.Fatalf("reopened items = (%d, %v), want %d", len(items), err, workers*perWorker)
+	}
+}
+
+func BenchmarkFilePutParallel(b *testing.B) {
+	s, err := file.Open(filepath.Join(b.TempDir(), "parallel"), file.Options{CompactOps: 100000})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	var seq atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		id := seq.Add(1)
+		obj := objstore.Object{
+			Key:  objstore.Key{Scope: "default", Kind: "Route", Name: fmt.Sprintf("worker-%04d", id)},
+			Data: []byte(`{"host":"a.example","path":"/"}`),
+		}
+		for pb.Next() {
+			if _, err := s.Put(ctx, obj); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }

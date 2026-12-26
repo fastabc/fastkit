@@ -9,8 +9,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-const watchBuffer = 256
-
 // Watch implements objstore.Store, pushing single-range Kind/Scope/NamePrefix
 // filters into etcd's watch prefix while filtering multi-range watches cleanly.
 func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
@@ -31,7 +29,11 @@ func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...ob
 	if afterRevision < 0 {
 		return nil, objstore.ErrInvalidRevision
 	}
-	out := make(chan objstore.RevisionBatch, watchBuffer)
+	buf := s.watchBuffer
+	if buf <= 0 {
+		buf = defaultWatchBuffer
+	}
+	out := make(chan objstore.RevisionBatch, buf)
 	if ctx.Err() != nil {
 		close(out)
 		return out, nil

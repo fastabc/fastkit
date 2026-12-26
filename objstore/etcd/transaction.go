@@ -2,7 +2,6 @@ package etcd
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -35,18 +34,14 @@ func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, tok
 	}
 	var cmps []clientv3.Cmp
 	if token != nil {
-		if token.Name == "" || token.Holder == "" || token.Token <= 0 {
-			if token.Name != "" {
-				if lease, err := s.GetLease(ctx, token.Name); err == nil {
-					return 0, &objstore.FenceError{Metadata: lease.Metadata}
-				}
-			}
-			return 0, &objstore.FenceError{}
-		}
 		cmps = append(cmps, s.fenceCompare(*token))
 	}
 	if len(changes) == 0 && token == nil {
-		return 0, nil
+		resp, err := s.client.Get(ctx, s.objectsRoot(), clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
+		if err != nil {
+			return 0, err
+		}
+		return resp.Header.Revision, nil
 	}
 	ops := make([]clientv3.Op, 0, len(changes))
 	now := time.Now().UTC()
@@ -63,7 +58,7 @@ func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, tok
 			ops = append(ops, clientv3.OpDelete(key))
 			continue
 		}
-		data, err := json.Marshal(storedObject{UpdatedAt: now, Labels: obj.Labels, Data: obj.Data})
+		data, err := encodeStoredObject(now, obj.Labels, obj.Data)
 		if err != nil {
 			return 0, err
 		}

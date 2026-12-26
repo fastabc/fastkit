@@ -3,8 +3,14 @@ package encrypted_test
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -282,7 +288,7 @@ func TestEncryptedScopePolicyProtectAllLeaseStoreOfAndWatchFrom(t *testing.T) {
 
 	// Host-realistic scopes with ':' and '/' (e.g. TrustDomain:ControllerID, SPIFFE URI) are accepted.
 	enc, err := encrypted.Wrap(mem, encrypted.Policy{
-		Scope:      "spiffe://fastmesh.local/prod:ctrl-1",
+		Scope:      "spiffe://example.local/prod:ctrl-1",
 		ProtectAll: true,
 		Keys:       keys,
 	})
@@ -307,7 +313,7 @@ func TestEncryptedScopePolicyProtectAllLeaseStoreOfAndWatchFrom(t *testing.T) {
 	}
 
 	// ProtectAll encrypts arbitrary kinds (including fenced writes).
-	k1 := objstore.Key{Scope: "default", Kind: "fastcert.account", Name: "acme"}
+	k1 := objstore.Key{Scope: "default", Kind: "cert.account", Name: "acme"}
 	k2 := objstore.Key{Scope: "default", Kind: "iam.KVEntry", Name: "session/1"}
 	snap, err := enc.View(ctx, []objstore.Range{{}})
 	if err != nil {
@@ -359,4 +365,202 @@ func TestEncryptedScopePolicyProtectAllLeaseStoreOfAndWatchFrom(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("ProtectAll Rekey = (%d, %v), want 2", n, err)
 	}
+}
+
+type watchCancelSpyStore struct {
+	objstore.Store
+	upstreamCanceled chan struct{}
+}
+
+func (s *watchCancelSpyStore) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	ch, err := s.Store.Watch(ctx, ranges...)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		select {
+		case <-s.upstreamCanceled:
+		default:
+			close(s.upstreamCanceled)
+		}
+	}()
+	return ch, nil
+}
+
+func TestEncryptedFKE2LegacyJSONv1WatchCancelAndRekeyReport(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.New()
+	defer mem.Close()
+	keys := newTestKeyRing(t)
+
+	spy := &watchCancelSpyStore{Store: mem, upstreamCanceled: make(chan struct{})}
+	enc, err := encrypted.Wrap(spy, encrypted.Policy{
+		Scope:      "cluster-bin",
+		ProtectAll: true,
+		Keys:       keys,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ProtectAll writes FKE2 binary envelope and rejects invalid keys fail-closed.
+	if _, err := enc.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "", Name: "x"}, Data: []byte("no")}); !errors.Is(err, objstore.ErrInvalidKey) {
+		t.Fatalf("empty kind Create = %v, want ErrInvalidKey", err)
+	}
+	kBin := objstore.Key{Scope: "default", Kind: "cfg", Name: "fke2"}
+	if _, err := enc.Create(ctx, objstore.Object{Key: kBin, Data: []byte("binary-secret")}); err != nil {
+		t.Fatal(err)
+	}
+	rawBin, err := mem.Get(ctx, kBin)
+	if err != nil || !bytes.HasPrefix(rawBin.Data, []byte("FKE2")) {
+		t.Fatalf("raw envelope = %q (%v), want FKE2 prefix", rawBin.Data[:min(4, len(rawBin.Data))], err)
+	}
+
+	// Hand-craft a legacy JSON v1 envelope sealed with k1 and confirm backward-compatible read + RekeyWithReport upgrade.
+	kLegacy := objstore.Key{Scope: "default", Kind: "cfg", Name: "legacy-json-v1"}
+	k1 := keys.keys["k1"]
+	block, err := aes.NewCipher(k1[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	_, _ = rand.Read(nonce)
+	var aad []byte
+	for _, p := range [...]string{"fastkit.objstore.enc.v1", "cluster-bin", "default", "cfg", "legacy-json-v1", "k1"} {
+		aad = binary.BigEndian.AppendUint32(aad, uint32(len(p)))
+		aad = append(aad, p...)
+	}
+	ct := gcm.Seal(nonce, nonce, []byte("legacy-v1-secret"), aad)
+	legacyRaw, err := json.Marshal(struct {
+		Enc string `json:"enc"`
+		V   int    `json:"v"`
+		KID string `json:"kid"`
+		CT  string `json:"ct"`
+	}{
+		Enc: "fastkit.objstore.v1",
+		V:   1,
+		KID: "k1",
+		CT:  base64.RawURLEncoding.EncodeToString(ct),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Create(ctx, objstore.Object{Key: kLegacy, Data: legacyRaw}); err != nil {
+		t.Fatal(err)
+	}
+	gotLegacy, err := enc.Get(ctx, kLegacy)
+	if err != nil || string(gotLegacy.Data) != "legacy-v1-secret" {
+		t.Fatalf("legacy JSON v1 Get = (%q, %v)", gotLegacy.Data, err)
+	}
+
+	// Rotate to k2 and verify RekeyWithReport upgrades both objects to FKE2 under k2.
+	keys.mu.Lock()
+	keys.active = "k2"
+	keys.mu.Unlock()
+	rep, err := enc.RekeyWithReport(ctx, objstore.Range{Kind: "cfg"}, encrypted.RekeyOptions{MaxObjects: 10})
+	if err != nil || rep.Scanned != 2 || rep.Rekeyed != 2 || rep.Skipped != 0 {
+		t.Fatalf("RekeyWithReport = (%+v, %v)", rep, err)
+	}
+	rawUpgraded, err := mem.Get(ctx, kLegacy)
+	if err != nil || !bytes.HasPrefix(rawUpgraded.Data, []byte("FKE2")) {
+		t.Fatalf("upgraded legacy object prefix = %q, want FKE2", rawUpgraded.Data[:min(4, len(rawUpgraded.Data))])
+	}
+
+	// Undecryptable watch event must cancel upstream Watch context immediately (BUG-06).
+	wCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := enc.Watch(wCtx, objstore.Range{Kind: "cfg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Put(ctx, objstore.Object{
+		Key:  objstore.Key{Scope: "default", Kind: "cfg", Name: "corrupt-upstream"},
+		Data: []byte("not-encrypted"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("watch delivered corrupt event")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not close")
+	}
+	select {
+	case <-spy.upstreamCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream watch context was not canceled after decrypt failure")
+	}
+
+	if err := enc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func BenchmarkEncryptedPutGetListRekey(b *testing.B) {
+	ctx := context.Background()
+	var k1, k2 [32]byte
+	_, _ = rand.Read(k1[:])
+	_, _ = rand.Read(k2[:])
+	ring, err := cryptox.NewStaticKeyRing("k1", map[string][32]byte{"k1": k1, "k2": k2})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = ring.Close() })
+
+	payload := bytes.Repeat([]byte("s"), 512)
+	b.Run("Put", func(b *testing.B) {
+		mem := memory.New()
+		b.Cleanup(func() { _ = mem.Close() })
+		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
+		obj := objstore.Object{Key: objstore.Key{Scope: "default", Kind: "cfg", Name: "hot"}, Data: payload}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := enc.Put(ctx, obj); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Get", func(b *testing.B) {
+		mem := memory.New()
+		b.Cleanup(func() { _ = mem.Close() })
+		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
+		k := objstore.Key{Scope: "default", Kind: "cfg", Name: "hot"}
+		if _, err := enc.Create(ctx, objstore.Object{Key: k, Data: payload}); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := enc.Get(ctx, k); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("List100", func(b *testing.B) {
+		mem := memory.New()
+		b.Cleanup(func() { _ = mem.Close() })
+		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
+		for i := range 100 {
+			k := objstore.Key{Scope: "default", Kind: "cfg", Name: fmt.Sprintf("k-%03d", i)}
+			if _, err := enc.Create(ctx, objstore.Object{Key: k, Data: payload}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		r := objstore.Range{Scope: "default", Kind: "cfg"}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if items, err := enc.List(ctx, r); err != nil || len(items) != 100 {
+				b.Fatalf("List = (%d, %v)", len(items), err)
+			}
+		}
+	})
 }

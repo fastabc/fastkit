@@ -2,11 +2,7 @@ package encrypted
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"maps"
 	"strings"
@@ -42,14 +38,14 @@ type Policy struct {
 	// Scope uniquely identifies this cluster or deployment and is bound into
 	// AEAD AAD to prevent cross-deployment ciphertext replay. Must be 1..256
 	// bytes of valid UTF-8 with no control characters or leading/trailing
-	// whitespace (identifiers like "fastmesh.local:ctrl-1" or SPIFFE URIs are valid).
+	// whitespace (identifiers like "example.local:ctrl-1" or SPIFFE URIs are valid).
 	Scope string
 	// Kinds is the explicit allowlist of Object.Key.Kind values encrypted at
 	// rest. Either Kinds must contain at least one enabled kind, or ProtectAll
 	// must be true (not both; zero-value Policy fails closed).
 	Kinds map[string]bool
-	// ProtectAll encrypts every non-empty Object.Key.Kind at rest. Mutually
-	// exclusive with a non-empty Kinds allowlist.
+	// ProtectAll encrypts every object at rest (fail-closed, never bypassing
+	// empty or unknown kinds). Mutually exclusive with a non-empty Kinds allowlist.
 	ProtectAll bool
 	// Keys supplies active and historical 32-byte KEKs (e.g. FileKeyRing or
 	// DomainKeyRing).
@@ -81,6 +77,7 @@ type Store struct {
 	keys       cryptox.KeyRing
 	maxPlain   int
 	allowPlain bool
+	aeads      *aeadCache
 }
 
 var (
@@ -133,11 +130,22 @@ func Wrap(inner objstore.Store, policy Policy) (*Store, error) {
 		keys:       policy.Keys,
 		maxPlain:   maxPlain,
 		allowPlain: policy.AllowPlaintextRead,
+		aeads:      newAEADCache(),
 	}, nil
 }
 
 // Unwrap returns the underlying unencrypted store (for tests, LeaseStoreOf, or raw inspection).
 func (s *Store) Unwrap() objstore.Store { return s.inner }
+
+// Close clears cached AEAD cipher instances held by this wrapper. It does not
+// close the wrapped inner Store (callers retain ownership of inner). Idempotent.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.aeads.clear()
+	return nil
+}
 
 // MaxTransactionChanges implements objstore.TransactionLimiter.
 func (s *Store) MaxTransactionChanges() int {
@@ -146,7 +154,7 @@ func (s *Store) MaxTransactionChanges() int {
 
 func (s *Store) protects(kind string) bool {
 	if s.protectAll {
-		return kind != ""
+		return true
 	}
 	return s.kinds[kind]
 }
@@ -166,19 +174,10 @@ func (s *Store) aad(key objstore.Key, keyID string) []byte {
 	return buf
 }
 
-func newAEAD(k [32]byte) (cipher.AEAD, error) {
-	defer clear(k[:])
-	if k == ([32]byte{}) {
-		return nil, cryptox.ErrInvalidKeyMaterial
-	}
-	block, err := aes.NewCipher(k[:])
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCMWithRandomNonce(block)
-}
-
 func (s *Store) sealObject(ctx context.Context, obj objstore.Object) (objstore.Object, error) {
+	if err := obj.Key.Validate(); err != nil {
+		return objstore.Object{}, err
+	}
 	if !s.protects(obj.Key.Kind) {
 		return obj, nil
 	}
@@ -193,17 +192,12 @@ func (s *Store) sealObject(ctx context.Context, obj objstore.Object) (objstore.O
 	if !cryptox.ValidKeyID(keyID) {
 		return objstore.Object{}, cryptox.ErrInvalidKeyID
 	}
-	aead, err := newAEAD(key)
+	aead, err := s.aeads.getOrBuild(keyID, key)
 	if err != nil {
 		return objstore.Object{}, err
 	}
 	ct := aead.Seal(nil, nil, obj.Data, s.aad(obj.Key, keyID))
-	raw, err := json.Marshal(envelope{
-		Marker:     envelopeMarker,
-		Version:    envelopeVersion,
-		KeyID:      keyID,
-		Ciphertext: base64.RawURLEncoding.EncodeToString(ct),
-	})
+	raw, err := encodeBinaryEnvelope(keyID, ct)
 	if err != nil {
 		return objstore.Object{}, err
 	}
@@ -213,40 +207,38 @@ func (s *Store) sealObject(ctx context.Context, obj objstore.Object) (objstore.O
 }
 
 func (s *Store) openObject(ctx context.Context, obj objstore.Object) (objstore.Object, string, error) {
+	if err := obj.Key.Validate(); err != nil {
+		return objstore.Object{}, "", err
+	}
 	if !s.protects(obj.Key.Kind) {
 		return obj, "", nil
 	}
-	var env envelope
-	parsed := json.Unmarshal(obj.Data, &env) == nil && env.Marker == envelopeMarker
-	if !parsed {
+	keyID, ct, isEnv, err := decodeEnvelope(obj.Data)
+	if !isEnv {
 		if s.allowPlain {
 			return obj, "", nil
 		}
 		return objstore.Object{}, "", ErrInvalidCiphertext
 	}
-	if env.Version != envelopeVersion || !cryptox.ValidKeyID(env.KeyID) || env.Ciphertext == "" {
-		return objstore.Object{}, "", ErrInvalidCiphertext
-	}
-	ct, err := base64.RawURLEncoding.Strict().DecodeString(env.Ciphertext)
 	if err != nil {
-		return objstore.Object{}, "", ErrInvalidCiphertext
+		return objstore.Object{}, "", err
 	}
-	key, err := s.keys.Lookup(ctx, env.KeyID)
+	key, err := s.keys.Lookup(ctx, keyID)
 	defer clear(key[:])
 	if err != nil {
 		return objstore.Object{}, "", err
 	}
-	aead, err := newAEAD(key)
+	aead, err := s.aeads.getOrBuild(keyID, key)
 	if err != nil {
 		return objstore.Object{}, "", err
 	}
-	plain, err := aead.Open(nil, nil, ct, s.aad(obj.Key, env.KeyID))
+	plain, err := aead.Open(nil, nil, ct, s.aad(obj.Key, keyID))
 	if err != nil {
 		return objstore.Object{}, "", ErrInvalidCiphertext
 	}
 	out := obj
 	out.Data = plain
-	return out, env.KeyID, nil
+	return out, keyID, nil
 }
 
 // Get implements objstore.Store.
@@ -370,49 +362,62 @@ func (s *Store) Apply(ctx context.Context, changes []objstore.Change) (int64, er
 }
 
 // Watch implements objstore.Store, decrypting protected EventPut payloads.
-// If decryption fails on a received event, the returned watch channel is closed
-// immediately (fail-closed).
+// If decryption fails on a received event, the upstream watch context is
+// canceled and the returned channel is closed immediately (fail-closed).
 func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
-	rawCh, err := s.inner.Watch(ctx, ranges...)
+	watchCtx, cancel := context.WithCancel(ctx)
+	rawCh, err := s.inner.Watch(watchCtx, ranges...)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	return s.wrapWatchStream(ctx, rawCh), nil
+	return s.wrapWatchStream(watchCtx, cancel, rawCh), nil
 }
 
 // WatchFrom implements objstore.ResumeWatcher when the underlying store
 // supports resumption, decrypting protected EventPut payloads fail-closed.
 func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
-	rawCh, err := objstore.WatchFrom(ctx, s.inner, afterRevision, ranges...)
+	watchCtx, cancel := context.WithCancel(ctx)
+	rawCh, err := objstore.WatchFrom(watchCtx, s.inner, afterRevision, ranges...)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	return s.wrapWatchStream(ctx, rawCh), nil
+	return s.wrapWatchStream(watchCtx, cancel, rawCh), nil
 }
 
-func (s *Store) wrapWatchStream(ctx context.Context, rawCh <-chan objstore.RevisionBatch) <-chan objstore.RevisionBatch {
+func (s *Store) wrapWatchStream(ctx context.Context, cancel context.CancelFunc, rawCh <-chan objstore.RevisionBatch) <-chan objstore.RevisionBatch {
 	out := make(chan objstore.RevisionBatch, max(cap(rawCh), 16))
 	go func() {
+		defer cancel()
 		defer close(out)
-		for batch := range rawCh {
-			decoded := objstore.RevisionBatch{
-				Revision: batch.Revision,
-				Events:   make([]objstore.Event, len(batch.Events)),
-			}
-			for i, ev := range batch.Events {
-				if ev.Type == objstore.EventPut && s.protects(ev.Object.Key.Kind) {
-					opened, _, openErr := s.openObject(ctx, ev.Object)
-					if openErr != nil {
-						return
-					}
-					ev.Object = opened
-				}
-				decoded.Events[i] = ev
-			}
+		for {
 			select {
-			case out <- decoded:
 			case <-ctx.Done():
 				return
+			case batch, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				decoded := objstore.RevisionBatch{
+					Revision: batch.Revision,
+					Events:   make([]objstore.Event, len(batch.Events)),
+				}
+				for i, ev := range batch.Events {
+					if ev.Type == objstore.EventPut && s.protects(ev.Object.Key.Kind) {
+						opened, _, openErr := s.openObject(ctx, ev.Object)
+						if openErr != nil {
+							return
+						}
+						ev.Object = opened
+					}
+					decoded.Events[i] = ev
+				}
+				select {
+				case out <- decoded:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -478,5 +483,6 @@ func (s *Store) Fenced(source objstore.FenceTokenSource) objstore.Store {
 		keys:       s.keys,
 		maxPlain:   s.maxPlain,
 		allowPlain: s.allowPlain,
+		aeads:      s.aeads,
 	}
 }

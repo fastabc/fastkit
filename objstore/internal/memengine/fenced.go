@@ -99,9 +99,6 @@ func (f fencedEngine) DeleteBatch(ctx context.Context, keys []objstore.Key) (int
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if len(keys) == 0 {
-		return 0, nil
-	}
 	token, err := f.resolveToken(ctx)
 	if err != nil {
 		return 0, err

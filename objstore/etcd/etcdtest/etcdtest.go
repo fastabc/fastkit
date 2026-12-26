@@ -125,24 +125,31 @@ func RandomHexToken(t testing.TB, nBytes int) string {
 	return hex.EncodeToString(buf)
 }
 
-// ConfiguredEndpoints parses FASTKIT_ETCD_ENDPOINTS (or FASTMESH_ETCD_ENDPOINTS
-// as fallback) into trimmed endpoint URLs.
+// ConfiguredEndpoints parses FASTKIT_ETCD_ENDPOINTS into trimmed endpoint URLs.
 func ConfiguredEndpoints() []string {
-	raw := strings.TrimSpace(os.Getenv("FASTKIT_ETCD_ENDPOINTS"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("FASTMESH_ETCD_ENDPOINTS"))
-	}
-	if raw == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part = strings.TrimSpace(part); part != "" {
-			out = append(out, part)
+	return ConfiguredEndpointsFrom("FASTKIT_ETCD_ENDPOINTS")
+}
+
+// ConfiguredEndpointsFrom returns the first non-empty comma-separated endpoint
+// list found among envKeys.
+func ConfiguredEndpointsFrom(envKeys ...string) []string {
+	for _, key := range envKeys {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+		if len(out) > 0 {
+			return out
 		}
 	}
-	return out
+	return nil
 }
 
 // Endpoints returns configured endpoints if set, or starts a disposable
