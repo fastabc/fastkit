@@ -21,36 +21,41 @@ func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, erro
 		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
 	}
 	key := s.leaseKey(name)
+	current, err := s.readLease(ctx, key)
+	if err != nil {
+		return objstore.Lease{}, err
+	}
+	return s.observeLease(ctx, key, current)
+}
+
+// observeLease shares the same native TTL observation for inspection and
+// denied acquire/renew attempts. A durable metadata timestamp is insufficient
+// after lease-only renewal. Retry a changed term, not an uncertain TTL RPC.
+func (s *Store) observeLease(ctx context.Context, key string, current observedLease) (objstore.Lease, error) {
 	for range 3 {
-		current, err := s.readLease(ctx, key)
-		if err != nil {
-			return objstore.Lease{}, err
-		}
 		observedAt := time.Now().UTC()
 		ttl, err := s.client.TimeToLive(ctx, current.nativeID)
-		if isEtcdLeaseNotFound(err) || err == nil && (ttl == nil || ttl.TTL < 0) {
-			// A successor may already be present: re-read rather than
-			// reporting an expired term as current.
-			if same, checkErr := s.sameLeaseRevision(ctx, key, current); checkErr != nil {
-				return objstore.Lease{}, checkErr
-			} else if same {
-				return objstore.Lease{}, objstore.ErrNotFound
-			}
-			continue
-		}
-		if err != nil {
+		missing := isEtcdLeaseNotFound(err) || err == nil && (ttl == nil || ttl.TTL < 0)
+		if err != nil && !missing {
 			return objstore.Lease{}, err
-		}
-		maxSecs := int64(math.MaxInt64 / int64(time.Second))
-		if ttl.TTL > maxSecs || ttl.GrantedTTL <= 0 || ttl.GrantedTTL > maxSecs {
-			return objstore.Lease{}, objstore.ErrInvalidLeaseTTL
 		}
 		same, err := s.sameLeaseRevision(ctx, key, current)
 		if err != nil {
 			return objstore.Lease{}, err
 		}
 		if !same {
+			current, err = s.readLease(ctx, key)
+			if err != nil {
+				return objstore.Lease{}, err
+			}
 			continue
+		}
+		if missing {
+			return objstore.Lease{}, objstore.ErrNotFound
+		}
+		maxSecs := int64(math.MaxInt64 / int64(time.Second))
+		if ttl.TTL > maxSecs || ttl.GrantedTTL <= 0 || ttl.GrantedTTL > maxSecs {
+			return objstore.Lease{}, objstore.ErrInvalidLeaseTTL
 		}
 		current.ExpiresAt = observedAt.Add(time.Duration(ttl.TTL) * time.Second)
 		current.UpdatedAt = current.ExpiresAt.Add(-time.Duration(ttl.GrantedTTL) * time.Second)
@@ -62,6 +67,17 @@ func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, erro
 		return current.Lease, nil
 	}
 	return objstore.Lease{}, objstore.ErrConflict
+}
+
+// unacquiredLease returns only an observed current term. A disappearing
+// lease means no leader hint for this attempt; callers may try again. Any
+// unknown observation error is propagated rather than returning stale timing.
+func (s *Store) unacquiredLease(ctx context.Context, key string, current observedLease) (objstore.Lease, bool, error) {
+	lease, err := s.observeLease(ctx, key, current)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return objstore.Lease{}, false, nil
+	}
+	return lease, false, err
 }
 
 // sameLeaseRevision confirms the pre-operation snapshot through a read-only
@@ -87,7 +103,7 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 		return objstore.Lease{}, false, err
 	}
 	if err == nil && current.Holder != req.Holder {
-		return current.Lease, false, nil
+		return s.unacquiredLease(ctx, key, current)
 	}
 
 	grant, err := s.client.Grant(ctx, ttlSeconds(req.TTL))
@@ -154,23 +170,24 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 		return objstore.Lease{}, false, err
 	}
 	if current.Holder != req.Holder || current.Token != req.Token {
-		return current.Lease, false, nil
+		return s.unacquiredLease(ctx, key, current)
 	}
 	ka, err := s.client.KeepAliveOnce(ctx, current.nativeID)
 	if isEtcdLeaseNotFound(err) {
-		return current.Lease, false, nil
+		return s.unacquiredLease(ctx, key, current)
 	}
 	if err != nil {
 		return objstore.Lease{}, false, err
 	}
 	if ka == nil || ka.TTL <= 0 {
-		return current.Lease, false, nil
+		return s.unacquiredLease(ctx, key, current)
 	}
 	if ka.TTL > int64(math.MaxInt64/int64(time.Second)) {
 		return objstore.Lease{}, false, objstore.ErrInvalidLeaseTTL
 	}
-	current.ExpiresAt = now.Add(time.Duration(ka.TTL) * time.Second)
-	current.UpdatedAt = now
+	next := current.Lease
+	next.ExpiresAt = now.Add(time.Duration(ka.TTL) * time.Second)
+	next.UpdatedAt = now
 	if current.Metadata == req.Metadata {
 		// The native lessor already refreshed expiry. A KV write just to
 		// persist timestamps is redundant. Confirm the term after the
@@ -183,10 +200,10 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 		if !same {
 			return objstore.Lease{}, false, objstore.ErrConflict
 		}
-		return current.Lease, true, nil
+		return next, true, nil
 	}
-	current.Metadata = req.Metadata
-	value, err := json.Marshal(storedLease(current.Lease))
+	next.Metadata = req.Metadata
+	value, err := json.Marshal(storedLease(next))
 	if err != nil {
 		return objstore.Lease{}, false, err
 	}
@@ -195,7 +212,7 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 		Then(clientv3.OpPut(key, string(value), clientv3.WithLease(current.nativeID))).
 		Commit()
 	if isEtcdLeaseNotFound(err) {
-		return current.Lease, false, nil
+		return s.unacquiredLease(ctx, key, current)
 	}
 	if err != nil {
 		return objstore.Lease{}, false, err
@@ -203,7 +220,7 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 	if !txn.Succeeded {
 		return objstore.Lease{}, false, objstore.ErrConflict
 	}
-	return current.Lease, true, nil
+	return next, true, nil
 }
 
 // ReleaseLease implements objstore.LeaseStore.

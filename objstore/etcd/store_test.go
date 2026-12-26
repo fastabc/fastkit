@@ -288,6 +288,81 @@ func TestNamedLeaseTermsAcrossMembers(t *testing.T) {
 	}
 }
 
+// A standby must keep observing a healthy leader after its original persisted
+// expiry, without either renewal or observation generating an MVCC write.
+func TestContendedNamedLeaseObservesNativeRenewal(t *testing.T) {
+	ctx := t.Context()
+	cluster := etcdtest.StartCluster(t, 1)
+	leader, _, prefix := etcdtest.OpenIsolatedStore(t, cluster.Endpoints(), "/named-lease-observation")
+	standby, err := etcd.Open(ctx, etcd.Config{Endpoints: cluster.Endpoints(), Prefix: prefix, DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = standby.Close() })
+	req := objstore.LeaseRequest{Name: "coordinator", Holder: "leader", Metadata: "active-endpoint", TTL: 5 * time.Second}
+	first, acquired, err := leader.AcquireLease(ctx, req)
+	if err != nil || !acquired {
+		t.Fatalf("acquire leader: %t, %v", acquired, err)
+	}
+	req.Token = first.Token
+	revision := func() (int64, int64) {
+		t.Helper()
+		res, err := leader.Client().Get(ctx, prefix+"/leases/coordinator")
+		if err != nil || len(res.Kvs) != 1 {
+			t.Fatalf("read lease revision: %v", err)
+		}
+		return res.Header.Revision, res.Kvs[0].ModRevision
+	}
+	clusterRev, keyRev := revision()
+	renew := func() {
+		t.Helper()
+		got, ok, err := leader.RenewLease(ctx, req)
+		if err != nil || !ok || got.Token != first.Token {
+			t.Fatalf("renew leader: %+v, %t, %v", got, ok, err)
+		}
+	}
+	// Remain the same live leader through the original persisted deadline.
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(first.ExpiresAt) {
+		select {
+		case <-ticker.C:
+			renew()
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	renew()
+	checkObserved := func(got objstore.Lease, ok bool, err error) {
+		t.Helper()
+		if err != nil || ok {
+			t.Fatalf("standby unexpectedly acquired term: %t, %v", ok, err)
+		}
+		if got.Holder != first.Holder || got.Token != first.Token || got.Metadata != first.Metadata || !got.ExpiresAt.After(time.Now()) || !got.ExpiresAt.After(first.ExpiresAt) {
+			t.Fatalf("standby did not observe still-current renewed leader: %+v", got)
+		}
+		if got.ExpiresAt.After(time.Now().Add(req.TTL)) || got.UpdatedAt.After(time.Now()) {
+			t.Fatalf("standby overestimated lease timing: %+v", got)
+		}
+	}
+	waitReq := objstore.LeaseRequest{Name: req.Name, Holder: "standby", TTL: req.TTL}
+	checkObserved(standby.AcquireLease(ctx, waitReq))
+	waitReq.Token = first.Token
+	checkObserved(standby.RenewLease(ctx, waitReq))
+	stale := req
+	stale.Token--
+	checkObserved(standby.RenewLease(ctx, stale))
+	if afterClusterRev, afterKeyRev := revision(); afterClusterRev != clusterRev || afterKeyRev != keyRev {
+		t.Fatalf("renewal or observation emitted an MVCC write: cluster %d -> %d; key %d -> %d", clusterRev, afterClusterRev, keyRev, afterKeyRev)
+	}
+	if err := leader.ReleaseLease(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := standby.RenewLease(ctx, waitReq); ok || !errors.Is(err, objstore.ErrNotFound) || got.Token != 0 {
+		t.Fatalf("released term reported as current: %+v %t %v", got, ok, err)
+	}
+}
+
 func TestNamedLeaseRenewalAvoidsUnchangedMetadataWrites(t *testing.T) {
 	ctx := t.Context()
 	cluster := etcdtest.StartCluster(t, 1)
