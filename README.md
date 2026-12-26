@@ -65,7 +65,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.2.0`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.0`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
 | `objstore/etcd` | 1.26.0 | `fastkit v0.3.0`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 
 ## Usage notes
