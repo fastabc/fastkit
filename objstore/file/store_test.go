@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/objstore"
@@ -499,5 +500,231 @@ func TestOversizeCheckpointPreservesWAL(t *testing.T) {
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close after reducing checkpoint: %v", err)
+	}
+}
+
+func TestKeepAliveDoesNotWaitBehindUnrelatedSync(t *testing.T) {
+	ctx := t.Context()
+	var block atomic.Bool
+	syncEntered, allowSync := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(allowSync) }) }
+	s, err := file.Open(filepath.Join(t.TempDir(), "keepalive"), file.Options{
+		CompactOps: 10000,
+		SyncFile: func(f *os.File) error {
+			if block.CompareAndSwap(true, false) {
+				close(syncEntered)
+				<-allowSync
+			}
+			return f.Sync()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer release()
+	l, ok, err := s.AcquireLease(ctx, objstore.LeaseRequest{Name: "coordinator", Holder: "holder", TTL: time.Minute})
+	if err != nil || !ok {
+		t.Fatalf("acquire: %v %v", ok, err)
+	}
+	live := s.Fenced(objstore.StaticFence(l.Name, l.Holder, l.Token))
+	stale := s.Fenced(objstore.StaticFence(l.Name, l.Holder, l.Token+1))
+	id, err := live.GrantLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Store(true)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := s.Put(ctx, objstore.Object{Key: objstore.Key{Scope: "local", Kind: "sample", Name: "write"}})
+		writeDone <- err
+	}()
+	select {
+	case <-syncEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not suspend WAL sync")
+	}
+	for _, step := range []struct {
+		backend objstore.Store
+		want    error
+	}{
+		{s, nil}, {live, nil}, {stale, objstore.ErrNotFenced},
+	} {
+		done := make(chan error, 1)
+		go func() { done <- step.backend.KeepAlive(ctx, id) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, step.want) {
+				t.Errorf("keepalive: %v, want %v", err, step.want)
+			}
+		case <-time.After(350 * time.Millisecond):
+			// Release the suspended writer before failing so cleanup cannot deadlock.
+			release()
+			<-done
+			<-writeDone
+			t.Fatal("ephemeral keepalive blocked on unrelated durable write")
+		}
+	}
+	release()
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLease(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepAlive(ctx, id); !errors.Is(err, objstore.ErrLeaseNotFound) {
+		t.Fatalf("revoked lease renewed: %v", err)
+	}
+}
+
+func TestFileRecoversAtomicMultiLeaseApplyAfterAbruptExit(t *testing.T) {
+	const envKey = "FASTKIT_OBJSTORE_MULTI_LEASE_CRASH_DIR"
+	key := func(name string) objstore.Key { return objstore.Key{Scope: "atomic-lease", Kind: "bundle", Name: name} }
+	if dir := os.Getenv(envKey); dir != "" {
+		ctx := t.Context()
+		s, err := file.Open(dir, file.Options{CompactOps: 10000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []objstore.LeaseID
+		for _, ttl := range []time.Duration{11 * time.Second, 17 * time.Second, 23 * time.Second} {
+			id, err := s.GrantLease(ctx, ttl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		// Keep a legacy single-bind WAL mutation adjacent to the new
+		// atomic multi-bind record; both must replay their exact TTLs.
+		single, err := s.CreateWithLease(ctx, objstore.Object{Key: key("single")}, ids[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply(ctx, []objstore.Change{
+			{Object: objstore.Object{Key: key("single"), Revision: single.Revision}, CheckOnly: true},
+			{Object: objstore.Object{Key: key("a"), Lease: ids[1]}},
+			{Object: objstore.Object{Key: key("b"), Lease: ids[2]}},
+			{Object: objstore.Object{Key: key("same-a"), Lease: ids[1]}},
+			{Object: objstore.Object{Key: key("unbound")}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(44)
+	}
+	dir := filepath.Join(t.TempDir(), "atomic")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileRecoversAtomicMultiLeaseApplyAfterAbruptExit$")
+	cmd.Env = append(os.Environ(), envKey+"="+dir)
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 44 {
+		t.Fatalf("child exit: %v %s", err, out)
+	}
+	s, err := file.Open(dir, file.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	ctx := t.Context()
+	objects := make(map[string]objstore.Object)
+	for _, name := range []string{"single", "a", "b", "same-a", "unbound"} {
+		o, err := s.Get(ctx, key(name))
+		if err != nil {
+			t.Fatalf("replay %s: %v", name, err)
+		}
+		objects[name] = o
+	}
+	if a, b, c := objects["a"], objects["b"], objects["same-a"]; a.Revision != b.Revision || a.Revision != c.Revision || a.Lease != c.Lease || a.Lease == b.Lease {
+		t.Fatal("atomic multi-lease WAL record not replayed consistently")
+	}
+	s.Lock()
+	snap := s.SnapshotLocked()
+	s.Unlock()
+	ttls := make(map[objstore.LeaseID]time.Duration)
+	for _, lease := range snap.ObjectLeases {
+		ttls[lease.ID] = lease.TTL
+	}
+	for name, ttl := range map[string]time.Duration{"single": 11 * time.Second, "a": 17 * time.Second, "b": 23 * time.Second} {
+		if got := ttls[objects[name].Lease]; got != ttl {
+			t.Errorf("recovered %s TTL = %s want %s", name, got, ttl)
+		}
+	}
+	if err := s.RevokeLease(ctx, objects["a"].Lease); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "same-a"} {
+		if _, err := s.Get(ctx, key(name)); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("revoked %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"single", "b", "unbound"} {
+		if _, err := s.Get(ctx, key(name)); err != nil {
+			t.Fatalf("unrelated %s: %v", name, err)
+		}
+	}
+}
+
+func TestFileAtomicLeaseApplyRollsBackOnSyncFailure(t *testing.T) {
+	ctx := t.Context()
+	var fail atomic.Bool
+	s, err := file.Open(filepath.Join(t.TempDir(), "rollback"), file.Options{SyncFile: func(f *os.File) error {
+		if fail.CompareAndSwap(true, false) {
+			return errors.New("injected write sync failure")
+		}
+		return f.Sync()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	one, err := s.GrantLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := s.GrantLease(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := objstore.Object{Key: objstore.Key{Scope: "rollback", Kind: "leased", Name: "a"}, Lease: one}
+	b := objstore.Object{Key: objstore.Key{Scope: "rollback", Kind: "leased", Name: "b"}, Lease: two}
+	changes := []objstore.Change{{Object: a}, {Object: b}}
+	fail.Store(true)
+	if _, err := s.Apply(ctx, changes); err == nil || errors.Is(err, objstore.ErrCommitUncertain) {
+		t.Fatalf("expected confirmed rollback: %v", err)
+	}
+	for _, o := range []objstore.Object{a, b} {
+		if _, err := s.Get(ctx, o.Key); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("uncommitted object %s: %v", o.Key.Name, err)
+		}
+	}
+	s.Lock()
+	snap := s.SnapshotLocked()
+	s.Unlock()
+	if len(snap.ObjectLeases) != 0 {
+		t.Fatalf("uncommitted persisted leases: %+v", snap.ObjectLeases)
+	}
+	if _, err := s.Apply(ctx, changes); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLease(ctx, one); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, a.Key); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("binding after retry: %v", err)
+	}
+	if _, err := s.Get(ctx, b.Key); err != nil {
+		t.Fatal(err)
 	}
 }

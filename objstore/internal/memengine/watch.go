@@ -84,6 +84,11 @@ func (r *revisionRing) replayAfter(afterRevision int64, ranges []objstore.Range)
 
 // View implements objstore.Store.
 func (e *Engine) View(ctx context.Context, ranges []objstore.Range) (objstore.View, error) {
+	for _, r := range ranges {
+		if err := r.Validate(); err != nil {
+			return objstore.View{}, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return objstore.View{}, err
 	}
@@ -113,6 +118,9 @@ func (e *Engine) View(ctx context.Context, ranges []objstore.Range) (objstore.Vi
 
 // Watch implements objstore.Store.
 func (e *Engine) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if err := objstore.ValidateWatchRanges(ranges); err != nil {
+		return nil, err
+	}
 	ch := make(chan objstore.RevisionBatch, e.watchBuffer)
 	select {
 	case <-ctx.Done():
@@ -177,6 +185,9 @@ func (e *Engine) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan ob
 // If afterRevision precedes retained history, WatchFrom returns a closed
 // channel with a nil error so callers resync via View.
 func (e *Engine) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if err := objstore.ValidateWatchRanges(ranges); err != nil {
+		return nil, err
+	}
 	if afterRevision < 0 {
 		return nil, objstore.ErrInvalidRevision
 	}

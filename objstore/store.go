@@ -18,6 +18,9 @@ var (
 	// ErrNotFound indicates the requested object or lease does not exist.
 	ErrNotFound = errors.New("objstore: not found")
 
+	// ErrInvalidRange indicates a negative limit or a read projection used for a watch.
+	ErrInvalidRange = errors.New("objstore: invalid range options")
+
 	// ErrInvalidKey indicates an empty Kind/Name or disallowed control characters in Key.
 	ErrInvalidKey = errors.New("objstore: invalid key")
 
@@ -125,11 +128,36 @@ func (o Object) Clone() Object {
 }
 
 // Range selects objects by scope, kind, and optional name prefix.
-// An empty field matches all values on that dimension.
+// An empty selector matches all values on that dimension. Limit and KeysOnly
+// apply to List, ListMeta and each range in View, never to Watch or Follow.
+// Results are ordered by Scope, Kind, Name before Limit is applied.
 type Range struct {
 	Scope      string
 	Kind       string
 	NamePrefix string
+	// Limit caps returned matches; zero is unlimited, negative is invalid.
+	Limit int
+	// KeysOnly returns Key and Revision; Data, Labels, Lease and UpdatedAt
+	// are omitted. It avoids reading/decrypting stored payloads when supported.
+	KeysOnly bool
+}
+
+// Validate checks read options. Selectors keep their existing wildcard semantics.
+func (r Range) Validate() error {
+	if r.Limit < 0 {
+		return ErrInvalidRange
+	}
+	return nil
+}
+
+// ValidateWatchRanges rejects partial read projections for a continuous watch.
+func ValidateWatchRanges(ranges []Range) error {
+	for _, r := range ranges {
+		if r.Limit != 0 || r.KeysOnly {
+			return ErrInvalidRange
+		}
+	}
+	return nil
 }
 
 // Matches reports whether k falls within r.
@@ -149,7 +177,9 @@ type View struct {
 // Revision zero requires absence (create) unless Unconditional is set.
 // Deletion requires positive Revision unless Unconditional is set.
 // CheckOnly compares Revision atomically without mutating the object.
-// Object.Lease must be zero for mutations because Apply does not bind leases.
+// A put mutation binds Object.Lease to a live object lease, or detaches it
+// when zero. Binding, optimistic preconditions, and the put share one atomic
+// transaction. Delete and CheckOnly require Object.Lease to be zero.
 type Change struct {
 	Object        Object
 	Delete        bool
@@ -165,7 +195,7 @@ func ValidateChanges(changes []Change) error {
 			return err
 		}
 		key := ch.Object.Key.Normalized()
-		if seen[key] || ch.Object.Revision < 0 || (!ch.Delete && !ch.CheckOnly && ch.Object.Lease != 0) {
+		if seen[key] || ch.Object.Revision < 0 || ch.Object.Lease < 0 || ((ch.Delete || ch.CheckOnly) && ch.Object.Lease != 0) {
 			return ErrConflict
 		}
 		if ch.CheckOnly && (ch.Delete || ch.Unconditional) {
@@ -216,6 +246,9 @@ type MetaLister interface {
 // ListMeta uses st's MetaLister fast path when implemented, falling back to
 // List and stripping Data.
 func ListMeta(ctx context.Context, st Store, r Range) ([]ObjectMeta, error) {
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
 	if ml, ok := st.(MetaLister); ok {
 		return ml.ListMeta(ctx, r)
 	}
@@ -225,7 +258,11 @@ func ListMeta(ctx context.Context, st Store, r Range) ([]ObjectMeta, error) {
 	}
 	out := make([]ObjectMeta, len(objs))
 	for i, obj := range objs {
-		out[i] = obj.Meta()
+		if r.KeysOnly {
+			out[i] = ObjectMeta{Key: obj.Key, Revision: obj.Revision}
+		} else {
+			out[i] = obj.Meta()
+		}
 	}
 	return out, nil
 }

@@ -100,7 +100,7 @@ The default `make api-check` (`BASE=none`) reports **skipped**, not compatible, 
 does not invoke FastRelease or download anything. To inspect committed APIs manually:
 
 ```sh
-make api-check BASE=v0.3.1 API_VERSION=v0.3.2 API_TARGET=. API_PREFETCH=1
+make api-check BASE=v0.3.2 API_VERSION=v0.3.3 API_TARGET=. API_PREFETCH=1
 ```
 
 This opt-in comparison uses FastRelease's unchanged semver policy: adding a

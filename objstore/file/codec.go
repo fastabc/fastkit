@@ -27,14 +27,15 @@ type objectHeader struct {
 }
 
 type binaryMutationMeta struct {
-	Version           int64                        `json:"v"`
-	LogSeq            int64                        `json:"seq,omitempty"`
-	PutObjects        []objectHeader               `json:"put,omitempty"`
-	DeleteObjects     []objstore.Key               `json:"del,omitempty"`
-	PutLease          *objstore.Lease              `json:"pl,omitempty"`
-	DeleteLease       string                       `json:"dl,omitempty"`
-	PutObjectLease    *memengine.StoredObjectLease `json:"pol,omitempty"`
-	DeleteObjectLease objstore.LeaseID             `json:"dol,omitempty"`
+	Version           int64                         `json:"v"`
+	LogSeq            int64                         `json:"seq,omitempty"`
+	PutObjects        []objectHeader                `json:"put,omitempty"`
+	DeleteObjects     []objstore.Key                `json:"del,omitempty"`
+	PutLease          *objstore.Lease               `json:"pl,omitempty"`
+	DeleteLease       string                        `json:"dl,omitempty"`
+	PutObjectLease    *memengine.StoredObjectLease  `json:"pol,omitempty"`
+	PutObjectLeases   []memengine.StoredObjectLease `json:"pols,omitempty"`
+	DeleteObjectLease objstore.LeaseID              `json:"dol,omitempty"`
 }
 
 type binarySnapshotMeta struct {
@@ -53,6 +54,7 @@ func encodeMutation(mut memengine.Mutation) ([]byte, error) {
 		PutLease:          mut.PutLease,
 		DeleteLease:       mut.DeleteLease,
 		PutObjectLease:    mut.PutObjectLease,
+		PutObjectLeases:   mut.PutObjectLeases,
 		DeleteObjectLease: mut.DeleteObjectLease,
 	}
 	var payloadBytes int64
@@ -109,7 +111,20 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 		PutLease:          meta.PutLease,
 		DeleteLease:       meta.DeleteLease,
 		PutObjectLease:    meta.PutObjectLease,
+		PutObjectLeases:   meta.PutObjectLeases,
 		DeleteObjectLease: meta.DeleteObjectLease,
+	}
+	// Single-bind records retain their established WAL field; Apply uses
+	// the plural form for multiple bindings in the same atomic frame.
+	if meta.PutObjectLease != nil && len(meta.PutObjectLeases) > 0 {
+		return memengine.Mutation{}, errors.New("ambiguous object lease mutation metadata")
+	}
+	leaseIDs := make(map[objstore.LeaseID]struct{}, len(meta.PutObjectLeases))
+	for _, lease := range meta.PutObjectLeases {
+		if _, duplicate := leaseIDs[lease.ID]; duplicate || lease.ID <= 0 || lease.TTL <= 0 {
+			return memengine.Mutation{}, errors.New("invalid object lease mutation metadata")
+		}
+		leaseIDs[lease.ID] = struct{}{}
 	}
 	off := 8 + metaLen
 	if len(meta.PutObjects) > 0 {

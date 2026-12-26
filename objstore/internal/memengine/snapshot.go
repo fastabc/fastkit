@@ -25,14 +25,15 @@ type Snapshot struct {
 
 // Mutation captures one atomic state delta for O(mutation) WAL persistence.
 type Mutation struct {
-	Version           int64              `json:"v"`
-	LogSeq            int64              `json:"seq,omitempty"`
-	PutObjects        []objstore.Object  `json:"put,omitempty"`
-	DeleteObjects     []objstore.Key     `json:"del,omitempty"`
-	PutLease          *objstore.Lease    `json:"pl,omitempty"`
-	DeleteLease       string             `json:"dl,omitempty"`
-	PutObjectLease    *StoredObjectLease `json:"pol,omitempty"`
-	DeleteObjectLease objstore.LeaseID   `json:"dol,omitempty"`
+	Version           int64               `json:"v"`
+	LogSeq            int64               `json:"seq,omitempty"`
+	PutObjects        []objstore.Object   `json:"put,omitempty"`
+	DeleteObjects     []objstore.Key      `json:"del,omitempty"`
+	PutLease          *objstore.Lease     `json:"pl,omitempty"`
+	DeleteLease       string              `json:"dl,omitempty"`
+	PutObjectLease    *StoredObjectLease  `json:"pol,omitempty"`
+	PutObjectLeases   []StoredObjectLease `json:"pols,omitempty"`
+	DeleteObjectLease objstore.LeaseID    `json:"dol,omitempty"`
 }
 
 // Replayer incrementally folds WAL mutations onto a base Snapshot in O(live keys)
@@ -102,6 +103,9 @@ func (r *Replayer) Apply(m Mutation) bool {
 	}
 	if m.PutObjectLease != nil {
 		r.objLeases[m.PutObjectLease.ID] = m.PutObjectLease.TTL
+	}
+	for _, lease := range m.PutObjectLeases {
+		r.objLeases[lease.ID] = lease.TTL
 	}
 	if m.DeleteObjectLease != 0 {
 		delete(r.objLeases, m.DeleteObjectLease)

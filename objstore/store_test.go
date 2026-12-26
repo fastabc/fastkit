@@ -25,7 +25,9 @@ func TestKeyRangeAndValidateChanges(t *testing.T) {
 	for _, bad := range [][]Change{
 		{{Object: Object{Key: k}}, {Object: Object{Key: k}}},
 		{{Object: Object{Key: k, Revision: -1}}},
-		{{Object: Object{Key: k, Lease: 1}}},
+		{{Object: Object{Key: k, Lease: -1}}},
+		{{Object: Object{Key: k, Lease: 1, Revision: 1}, CheckOnly: true}},
+		{{Object: Object{Key: k, Lease: 1, Revision: 1}, Delete: true}},
 		{{Object: Object{Key: k, Revision: 1}, CheckOnly: true, Delete: true}},
 		{{Object: Object{Key: k, Revision: 1}, CheckOnly: true, Unconditional: true}},
 		{{Object: Object{Key: k, Revision: 1}, Unconditional: true}},
@@ -37,6 +39,7 @@ func TestKeyRangeAndValidateChanges(t *testing.T) {
 	}
 	good := []Change{
 		{Object: Object{Key: k, Revision: 2}, CheckOnly: true},
+		{Object: Object{Key: Key{Scope: "acme", Kind: "cfg", Name: "leased"}, Lease: 1}},
 		{Object: Object{Key: Key{Scope: "acme", Kind: "cfg", Name: "b"}}, Unconditional: true, Delete: true},
 	}
 	if err := ValidateChanges(good); err != nil {

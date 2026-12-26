@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/fastabc/fastkit/objstore"
 )
@@ -84,6 +85,92 @@ func RunObjectsConformance(t *testing.T, open func(*testing.T) objstore.Store) {
 	metas, err := objstore.ListMeta(ctx, st, objstore.Range{Scope: "default", Kind: "cfg", NamePrefix: "app/"})
 	if err != nil || len(metas) != 2 || metas[0].Key != updated.Key || metas[0].Revision != updated.Revision {
 		t.Fatalf("ListMeta = (%+v, %v)", metas, err)
+	}
+
+	// Projection and limit must be backend independent even when escaped
+	// storage key ordering differs from the decoded public key ordering.
+	for _, name := range []string{"x!", "x/", "x%", "xA", "x中文"} {
+		if _, err := st.Create(ctx, objstore.Object{Key: objstore.Key{Scope: "project", Kind: "projection", Name: name}, Data: []byte("payload"), Labels: map[string]string{"env": "test"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full := objstore.Range{Scope: "project", Kind: "projection", NamePrefix: "x"}
+	projected := full
+	projected.Limit = 2
+	projected.KeysOnly = true
+	limited := full
+	limited.Limit = 2
+	all, err := st.List(ctx, full)
+	if err != nil || len(all) != 5 {
+		t.Fatalf("full select: %v %v", len(all), err)
+	}
+	keys, err := st.List(ctx, projected)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("projected: %v %v", len(keys), err)
+	}
+	limitData, err := st.List(ctx, limited)
+	if err != nil || len(limitData) != 2 {
+		t.Fatalf("limited: %v %v", len(limitData), err)
+	}
+	meta, err := objstore.ListMeta(ctx, st, projected)
+	if err != nil || len(meta) != 2 {
+		t.Fatalf("meta projected: %v %v", len(meta), err)
+	}
+	for i, k := range keys {
+		if k.Key != all[i].Key || k.Revision != all[i].Revision || k.Lease != 0 || k.Data != nil || k.Labels != nil || !k.UpdatedAt.IsZero() {
+			t.Fatalf("projection mismatch: %+v", k)
+		}
+		if meta[i].Key != k.Key || meta[i].Revision != k.Revision || meta[i].Lease != 0 || meta[i].Labels != nil || !meta[i].UpdatedAt.IsZero() {
+			t.Fatalf("meta mismatch: %+v", meta[i])
+		}
+		if limitData[i].Key != all[i].Key || !bytes.Equal(limitData[i].Data, all[i].Data) {
+			t.Fatalf("limit order mismatch")
+		}
+	}
+	view, err := st.View(ctx, []objstore.Range{projected, full, limited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Objects[projected]) != 2 || len(view.Objects[full]) != 5 || len(view.Objects[limited]) != 2 || view.Objects[projected][0].Data != nil || !bytes.Equal(view.Objects[full][0].Data, all[0].Data) || view.Objects[limited][0].Key != all[0].Key {
+		t.Fatalf("view projections: %+v", view)
+	}
+	view.Objects[limited][0].Data[0] = 'X'
+	if !bytes.Equal(view.Objects[full][0].Data, all[0].Data) {
+		t.Fatal("view data alias")
+	}
+	bad := full
+	bad.Limit = -1
+	if _, err := st.List(ctx, bad); !errors.Is(err, objstore.ErrInvalidRange) {
+		t.Fatalf("negative limit: %v", err)
+	}
+	if _, err := objstore.ListMeta(ctx, st, bad); !errors.Is(err, objstore.ErrInvalidRange) {
+		t.Fatalf("negative meta limit: %v", err)
+	}
+	if _, err := st.View(ctx, []objstore.Range{bad}); !errors.Is(err, objstore.ErrInvalidRange) {
+		t.Fatalf("negative view limit: %v", err)
+	}
+	if _, err := st.Watch(ctx, projected); !errors.Is(err, objstore.ErrInvalidRange) {
+		t.Fatalf("watch projection: %v", err)
+	}
+	if _, err := objstore.WatchFrom(ctx, st, view.Revision, projected); !errors.Is(err, objstore.ErrInvalidRange) {
+		t.Fatalf("resume watch projection: %v", err)
+	}
+
+	lease, err := st.GrantLease(ctx, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leased, err := st.CreateWithLease(ctx, objstore.Object{Key: objstore.Key{Scope: "project", Kind: "leased-projection", Name: "key"}, Data: []byte("payload")}, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leasedRange := objstore.Range{Scope: "project", Kind: "leased-projection", KeysOnly: true}
+	leasedKeys, err := st.List(ctx, leasedRange)
+	if err != nil || len(leasedKeys) != 1 || leasedKeys[0].Key != leased.Key || leasedKeys[0].Revision != leased.Revision || leasedKeys[0].Lease != 0 {
+		t.Fatalf("leased keys-only projection = %+v %v", leasedKeys, err)
+	}
+	if err := st.RevokeLease(ctx, lease); err != nil {
+		t.Fatal(err)
 	}
 
 	// Conditional delete checks version strictly.

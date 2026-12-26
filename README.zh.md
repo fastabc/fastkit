@@ -66,8 +66,8 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | 子模块 | 最低 Go | 依赖 | 职责说明 |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.1`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
-| `objstore/etcd` | 1.26.0 | `fastkit v0.3.1`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.3`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `objstore/etcd` | 1.26.0 | `fastkit v0.3.3`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
 
 ## 调用约定
 
@@ -86,9 +86,13 @@ go get github.com/fastabc/fastkit/objstore/etcd
 - `Quota.CgroupRoot` 限定祖先检查范围，构造 `Quota` 时请使用具名字段。`UsageBytes` 保留叶子用量，`AvailBytes` 取各层最小余量。默认监控的 `UsagePct` 取各层最高压力，自定义 `ReadOSUsed` 会替代层级采样。`Read*ZeroAlloc` 使用固定缓冲区解析，打开文件仍可能分配内存。
 - ByteBudget 至 MaxInt64 饱和（TryAdd 溢出则拒绝）；Monitor 保证 warning/danger 阈值顺序并限制 hysteresis，使零使用量可恢复，cgroup 计数器使用严格十进制解析。TokenBucket 拒绝非有限或负 rate；合法零 rate 仅保留初始 burst。
 
+### 有界对象查询与带围栏的写入
+
+`objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` 按解码后的 scope/kind/name 顺序返回匹配的键及 revision，不返回 payload、label、逻辑时间戳或 Lease ID。常规 `ListMeta` 保留完整元数据，`View` 固定同一 revision，`Watch`/`Follow` 拒绝投影或截断范围。`Apply` 在同一原子事务里支持带 Lease 创建/更新与 `CheckOnly` 前置条件；围栏拒绝或租约过期绝不部分修改对象。旧有 WAL 记录仍可读取。私有文件替换使用 `OpenPrivateRoot` 返回的根目录句柄及 `fsx.WriteFileAtomicAt`，检查 `Renamed` 与 `Durable`。
+
 ## 快速示例
 
-### 热加载已签发的证书（`tlsstore`，v0.3.2 候选版本）
+### 热加载已签发的证书（`tlsstore`，v0.3.3 候选版本）
 
 适用于已有其他进程签发证书的宿主。传入运维方控制的绝对目录，内含 `current/fullchain.pem` 和 `current/privkey.pem`；`current` 可链接到**同一目录内**的不可变版本目录。私有 CA 请传入 `roots`，使用系统信任库则传 `nil`。示例需导入 `context`、`crypto/tls`、`crypto/x509`、`path/filepath` 和 `github.com/fastabc/fastkit/tlsstore`。
 
@@ -252,10 +256,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.2 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.3 RELEASE_CHECK=1
 ```
 
-开发阶段的 v0.3.2 通过消费端测试验收当前公开契约；与旧版的 API 兼容性不作为发布门禁。
+开发阶段的 v0.3.3 通过消费端测试验收当前公开契约；与旧版的 API 兼容性不作为发布门禁。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

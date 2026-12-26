@@ -187,7 +187,11 @@ func stageApply(ov *batchOverlay, op *BatchOp, now time.Time) (BatchResult, Muta
 		}
 		return BatchResult{Revision: ov.version}, Mutation{}, stagedCommit{}, false
 	}
-	mutations := make([]objstore.Change, 0, len(op.Changes))
+	type leasedChange struct {
+		change objstore.Change
+		lease  *objectLease
+	}
+	mutations := make([]leasedChange, 0, len(op.Changes))
 	for _, ch := range op.Changes {
 		key := ch.Object.Key.Normalized()
 		current, exists := ov.getObject(key)
@@ -197,7 +201,18 @@ func stageApply(ov *batchOverlay, op *BatchOp, now time.Time) (BatchResult, Muta
 		if ch.CheckOnly || (ch.Delete && !exists) {
 			continue
 		}
-		mutations = append(mutations, ch)
+		mutations = append(mutations, leasedChange{change: ch})
+	}
+	// Validate every binding after the full read set passes, before staging
+	// any object or persisted lease mutation.
+	for i := range mutations {
+		if id := mutations[i].change.Object.Lease; id != 0 {
+			lease, err := ov.activeObjectLease(id, now)
+			if err != nil {
+				return BatchResult{Err: err}, Mutation{}, stagedCommit{}, false
+			}
+			mutations[i].lease = lease
+		}
 	}
 	if len(mutations) == 0 {
 		if ov.version != ov.e.version {
@@ -217,13 +232,18 @@ func stageApply(ov *batchOverlay, op *BatchOp, now time.Time) (BatchResult, Muta
 			Events:   make([]objstore.Event, 0, len(mutations)),
 		},
 	}
-	for _, ch := range mutations {
+	for _, pending := range mutations {
+		ch, lease := pending.change, pending.lease
 		obj := ch.Object.Clone()
 		obj.Key = obj.Key.Normalized()
-		obj.Revision, obj.UpdatedAt, obj.Lease = ov.version, utcNow, 0
-		prev, existed := ov.getObject(obj.Key)
-		if existed && prev.Lease != 0 {
-			commit.rebinds = append(commit.rebinds, leaseRebind{key: obj.Key, oldLease: prev.Lease, detachAll: true})
+		obj.Revision, obj.UpdatedAt = ov.version, utcNow
+		prev, _ := ov.getObject(obj.Key)
+		commit.rebinds = append(commit.rebinds, leaseRebind{key: obj.Key, oldLease: prev.Lease, newLease: lease, detachAll: ch.Delete})
+		if lease != nil && !ov.hasPersistedLease(lease.id) {
+			ov.setPersistedLease(lease.id, lease.ttl)
+			record := StoredObjectLease{ID: lease.id, TTL: lease.ttl}
+			mut.PutObjectLeases = append(mut.PutObjectLeases, record)
+			commit.putObjectLeases = append(commit.putObjectLeases, record)
 		}
 		eventType := objstore.EventDelete
 		if ch.Delete {

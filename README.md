@@ -43,7 +43,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | --- | --- |
 | `domainmatch` | GC `noscan` `FlatSuffixIndex`, build-time `SuffixMap[V]`, compact ASCII Aho-Corasick `ACMatcher`, checked `TryFreeze*` constructors, and RFC 6125 single-label wildcard matching / authority stripping (`StripAuthority`, `MatchWildcard*`, `ValidatePattern`). |
 | `ruleset` | Immutable `HostSet`, merged-interval `IPSet` (preserving `<96`-bit IPv4-mapped IPv6 prefixes), and `Matcher` compilation with strict importers for canonical JSON, Clash line-oriented sets, and a sing-box JSON subset (binary `.mrs`/`.srs` decoding is excluded). |
-| `fsx` | Filesystem writes with explicit rename/durability semantics (`WriteResult.Durable`, `SyncDir`/`SyncRootDir`); private non-symlink root helper (`OpenPrivateRoot`), Unix UID ownership checks (`OwnerPolicy`, `CheckOwner`, `ReadPolicy.Owner`, `PrivateRootOptions.Owner`), pinned-root protected regular-file reads, permissions and byte limits (`ReadRegularAt`, `ReadProtectedFile`), safe directory creation (`Roots.OpenOrCreateDir`), same-root exclusive lock (`AcquireDirLockAt`), immutable generations and guarded active-link publication (`StageDir`, `PromoteLink`). Existing `StageFileAtomic`, `AcquireLock`, `AcquireDirLock`, `AcquireLockContext`, `Roots.OpenRoot` and `ReadFileWithin` remain available. |
+| `fsx` | Filesystem writes with explicit rename/durability semantics (`WriteResult.Durable`, `SyncDir`/`SyncRootDir`, `WriteFileAtomicAt`); private non-symlink root helper (`OpenPrivateRoot`), Unix UID ownership checks (`OwnerPolicy`, `CheckOwner`, `ReadPolicy.Owner`, `PrivateRootOptions.Owner`), pinned-root protected regular-file reads, permissions and byte limits (`ReadRegularAt`, `ReadProtectedFile`), safe directory creation (`Roots.OpenOrCreateDir`), same-root exclusive lock (`AcquireDirLockAt`), immutable generations and guarded active-link publication (`StageDir`, `PromoteLink`). Existing `StageFileAtomic`, `AcquireLock`, `AcquireDirLock`, `AcquireLockContext`, `Roots.OpenRoot` and `ReadFileWithin` remain available. |
 | `iox` | Bounded `ReadAllMax` reader and capacity-capped pools (`BufferPool`, `BytesPool`, 4-tier `TieredBytesPool`). |
 | `jsonx` | Transport-independent single-value JSON decoding (`DecodeOne`, `DecodeBytes`), full byte/depth/EOF bounds, Unicode validity, top-level object/null policy, exact duplicate rejection or Unicode simple-fold collision rejection for typed structs, optional unknown-field rejection and safe error sentinels. |
 | `syncx` | Jittered `Backoff` (`JitterHalf` / `JitterPlusHalf`, `ResetIfHealthy`), per-key `Coalescer` with `MaxLag`/`SwapHint`, context-aware `Gate`, panic-safe generic `Singleflight[K, V]` with independent waiter cancellation, dynamic `TokenBucket`, and 250 ms `CoarseNowNano`. |
@@ -66,8 +66,8 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.1`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
-| `objstore/etcd` | 1.26.0 | `fastkit v0.3.1`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.3`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `objstore/etcd` | 1.26.0 | `fastkit v0.3.3`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 
 ## Usage notes
 
@@ -84,9 +84,13 @@ go get github.com/fastabc/fastkit/objstore/etcd
 - `RunPeriodic` checks context before each callback and keeps its timer after `Wake` closes. Republishing the current pointer through `TwoPhase` leaves it active. `Semaphore.Acquire` stops waiting on cancellation or a transition into memory danger.
 - `Quota.CgroupRoot` bounds ancestor checks. Use keyed `Quota` literals. `UsageBytes` tracks the leaf and `AvailBytes` takes the minimum headroom across levels. By default, `UsagePct` tracks the highest pressure across levels. Supplying `ReadOSUsed` replaces hierarchical sampling. The `Read*ZeroAlloc` functions parse strict decimal counters in fixed buffers. Opening files can still allocate. ByteBudget saturates at MaxInt64 (TryAdd rejects overflow); Monitor orders warning/danger thresholds and clamps hysteresis so zero usage recovers. TokenBucket rejects invalid nonfinite or negative rates; valid zero rate retains only the initial burst.
 
+### Bounded object queries and fenced writes
+
+`objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` returns the first matching keys and revisions in decoded scope/kind/name order; it does not expose payload, labels, logical timestamps or lease IDs. `ListMeta` without `KeysOnly` retains full metadata. `View` uses one revision; `Watch`/`Follow` reject truncated or projected ranges. `Apply` supports leased create/update and ordinary `CheckOnly` preconditions in the same atomic transaction. A rejected fence or expired lease changes no objects. Existing WAL records remain readable. For private file replacement, use `fsx.WriteFileAtomicAt` on the root returned by `OpenPrivateRoot` and inspect both `Renamed` and `Durable`.
+
 ## Quick Examples
 
-### Serve a rotating certificate (`tlsstore`, v0.3.2 candidate)
+### Serve a rotating certificate (`tlsstore`, v0.3.3 candidate)
 
 Use this when another process already issues the certificate. Pass an absolute, operator-controlled directory containing `current/fullchain.pem` and `current/privkey.pem`; `current` may point to an immutable generation **inside** that directory. Set `roots` to your CA pool, or use `nil` for system trust. Imports: `context`, `crypto/tls`, `crypto/x509`, `path/filepath`, and `github.com/fastabc/fastkit/tlsstore`.
 
@@ -251,10 +255,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.2 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.3 RELEASE_CHECK=1
 ```
 
-During development, v0.3.2 qualifies the current public contracts through consumer tests; compatibility with earlier releases is not a release gate.
+During development, v0.3.3 qualifies the current public contracts through consumer tests; compatibility with earlier releases is not a release gate.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

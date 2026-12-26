@@ -63,6 +63,7 @@ type stagedCommit struct {
 	putLease          *objstore.Lease
 	deleteLease       string
 	putObjectLease    *StoredObjectLease
+	putObjectLeases   []StoredObjectLease
 	deleteObjectLease objstore.LeaseID
 	removeLease       *objectLease
 	watchBatch        objstore.RevisionBatch
@@ -308,6 +309,9 @@ func (e *Engine) CommitBatch(sb *StagedBatch, uncertain bool) {
 		}
 		if c.putObjectLease != nil {
 			e.persistedLeases[c.putObjectLease.ID] = c.putObjectLease.TTL
+		}
+		for _, lease := range c.putObjectLeases {
+			e.persistedLeases[lease.ID] = lease.TTL
 		}
 		if c.deleteObjectLease != 0 {
 			delete(e.persistedLeases, c.deleteObjectLease)

@@ -133,6 +133,16 @@ func TestEncryptedZeroPlaintextListMetaAADTampingAndRekey(t *testing.T) {
 		t.Fatalf("ListMeta unexpectedly triggered %d key lookups", keys.lookups.Load()-beforeLookups)
 	}
 
+	project := objstore.Range{Scope: "acme", Kind: "secret.cfg", KeysOnly: true, Limit: 1}
+	projected, err := enc.List(ctx, project)
+	if err != nil || len(projected) != 1 || projected[0].Key != k1 || projected[0].Data != nil || keys.lookups.Load() != beforeLookups {
+		t.Fatalf("keys-only List: %v (%v)", len(projected), err)
+	}
+	view, err := enc.View(ctx, []objstore.Range{project})
+	if err != nil || len(view.Objects[project]) != 1 || view.Objects[project][0].Data != nil || keys.lookups.Load() != beforeLookups {
+		t.Fatalf("keys-only View: %v", err)
+	}
+
 	// Cross-key ciphertext substitution fails AAD authentication.
 	if _, err := mem.Create(ctx, objstore.Object{Key: k2, Data: rawObj.Data}); err != nil {
 		t.Fatal(err)

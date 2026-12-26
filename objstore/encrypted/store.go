@@ -248,6 +248,12 @@ func (s *Store) List(ctx context.Context, r objstore.Range) ([]objstore.Object, 
 	if err != nil {
 		return nil, err
 	}
+	if r.KeysOnly {
+		for i, obj := range objs {
+			objs[i] = objstore.Object{Key: obj.Key, Revision: obj.Revision}
+		}
+		return objs, nil
+	}
 	for i := range objs {
 		opened, _, err := s.openObject(ctx, objs[i])
 		if err != nil {
@@ -270,6 +276,12 @@ func (s *Store) View(ctx context.Context, ranges []objstore.Range) (objstore.Vie
 		return objstore.View{}, err
 	}
 	for r, objs := range v.Objects {
+		if r.KeysOnly {
+			for i, obj := range objs {
+				objs[i] = objstore.Object{Key: obj.Key, Revision: obj.Revision}
+			}
+			continue
+		}
 		for i := range objs {
 			opened, _, err := s.openObject(ctx, objs[i])
 			if err != nil {

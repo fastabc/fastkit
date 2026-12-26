@@ -139,3 +139,37 @@ func BenchmarkMemoryLeaseKeepAlive1k(b *testing.B) {
 		i++
 	}
 }
+
+// BenchmarkMemoryRangeProjection compares the same ordered 1K records with
+// full values, bounded full values and a key-only bounded projection.
+func BenchmarkMemoryRangeProjection(b *testing.B) {
+	s := memory.New()
+	b.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	payload := make([]byte, 4096)
+	for i := range 1000 {
+		key := objstore.Key{Scope: "bench", Kind: "projection", Name: fmt.Sprintf("item/%04d", i)}
+		if _, err := s.Create(ctx, objstore.Object{Key: key, Data: payload, Labels: map[string]string{"scope": "bench"}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		limit int
+		keys  bool
+		want  int
+	}{
+		{"Full", 0, false, 1000}, {"Limit10", 10, false, 10}, {"KeysOnly1000", 0, true, 1000}, {"KeysOnlyLimit10", 10, true, 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			r := objstore.Range{Scope: "bench", Kind: "projection", Limit: tc.limit, KeysOnly: tc.keys}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := s.List(ctx, r)
+				if err != nil || len(got) != tc.want {
+					b.Fatalf("List = %d, %v", len(got), err)
+				}
+			}
+		})
+	}
+}

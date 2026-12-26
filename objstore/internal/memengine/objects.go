@@ -43,6 +43,9 @@ func (e *Engine) Get(ctx context.Context, key objstore.Key) (objstore.Object, er
 
 // List implements objstore.Store.
 func (e *Engine) List(ctx context.Context, r objstore.Range) ([]objstore.Object, error) {
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -65,6 +68,9 @@ func (e *Engine) List(ctx context.Context, r objstore.Range) ([]objstore.Object,
 
 // ListMeta implements objstore.MetaLister without copying Object.Data.
 func (e *Engine) ListMeta(ctx context.Context, r objstore.Range) ([]objstore.ObjectMeta, error) {
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -350,7 +356,11 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 	if len(changes) == 0 {
 		return e.version, nil
 	}
-	mutations := make([]objstore.Change, 0, len(changes))
+	type leasedChange struct {
+		change objstore.Change
+		lease  *objectLease
+	}
+	mutations := make([]leasedChange, 0, len(changes))
 	for _, ch := range changes {
 		key := ch.Object.Key.Normalized()
 		current, exists := e.objects[key]
@@ -363,10 +373,19 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 		if ch.Delete && !exists {
 			continue
 		}
-		mutations = append(mutations, ch)
+		mutations = append(mutations, leasedChange{change: ch})
 	}
 	if len(mutations) == 0 {
 		return e.version, nil
+	}
+	for i := range mutations {
+		if id := mutations[i].change.Object.Lease; id != 0 {
+			lease, err := e.activeLeaseLocked(id, now)
+			if err != nil {
+				return 0, err
+			}
+			mutations[i].lease = lease
+		}
 	}
 
 	utcNow := now.UTC()
@@ -377,14 +396,22 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 		key     objstore.Key
 		prev    objstore.Object
 		existed bool
+		lease   *objectLease
 	}
 	rollback := make([]rollbackEntry, 0, len(mutations))
-	for _, ch := range mutations {
+	for _, pending := range mutations {
+		ch, lease := pending.change, pending.lease
 		obj := ch.Object.Clone()
 		obj.Key = obj.Key.Normalized()
-		obj.Revision, obj.UpdatedAt, obj.Lease = batch.Revision, utcNow, 0
+		obj.Revision, obj.UpdatedAt = batch.Revision, utcNow
 		prev, existed := e.objects[obj.Key]
-		rollback = append(rollback, rollbackEntry{key: obj.Key, prev: prev, existed: existed})
+		rollback = append(rollback, rollbackEntry{key: obj.Key, prev: prev, existed: existed, lease: lease})
+		if lease != nil {
+			if _, exists := e.persistedLeases[lease.id]; !exists {
+				e.persistedLeases[lease.id] = lease.ttl
+				mut.PutObjectLeases = append(mut.PutObjectLeases, StoredObjectLease{ID: lease.id, TTL: lease.ttl})
+			}
+		}
 		eventType := objstore.EventDelete
 		if ch.Delete {
 			e.deleteIndexLocked(obj.Key)
@@ -401,12 +428,13 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 	if err := e.persistLocked(mut); err != nil {
 		if errors.Is(err, objstore.ErrCommitUncertain) {
 			for _, entry := range rollback {
-				if entry.existed && entry.prev.Lease != 0 {
-					e.detachKeyFromLeaseLocked(entry.key, entry.prev.Lease)
-				}
+				e.rebindObjectLeaseLocked(entry.key, entry.prev.Lease, entry.lease)
 			}
 		} else {
 			e.version = prevVersion
+			for _, lease := range mut.PutObjectLeases {
+				delete(e.persistedLeases, lease.ID)
+			}
 			for i := len(rollback) - 1; i >= 0; i-- {
 				entry := rollback[i]
 				if entry.existed {
@@ -419,9 +447,7 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 		return 0, err
 	}
 	for _, entry := range rollback {
-		if entry.existed && entry.prev.Lease != 0 {
-			e.detachKeyFromLeaseLocked(entry.key, entry.prev.Lease)
-		}
+		e.rebindObjectLeaseLocked(entry.key, entry.prev.Lease, entry.lease)
 	}
 	e.broadcastRevisionLocked(batch)
 	return batch.Revision, nil

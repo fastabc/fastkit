@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -102,5 +103,122 @@ func RunTransactionConformance(t *testing.T, open func(*testing.T) Backend) {
 	}
 	if _, err := fencedStale.DeleteBatch(ctx, nil); !objstore.IsNotFenced(err) {
 		t.Fatalf("stale fenced empty DeleteBatch = %v, want FenceError", err)
+	}
+
+	runLeasedApplyConformance(t, b, fencedA, fencedStale)
+}
+
+func runLeasedApplyConformance(t *testing.T, b Backend, live, stale objstore.Store) {
+	t.Helper()
+	ctx := t.Context()
+	anchor, err := b.Create(ctx, objstore.Object{Key: objstore.Key{Scope: "lease-apply", Kind: "bundle", Name: "anchor"}, Data: []byte("anchor")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := live.GrantLease(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := live.GrantLease(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := live.GrantLease(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = live.RevokeLease(ctx, expired); err != nil {
+		t.Fatal(err)
+	}
+	makeObj := func(name string, id objstore.LeaseID) objstore.Object {
+		return objstore.Object{Key: objstore.Key{Scope: "lease-apply", Kind: "bundle", Name: name}, Lease: id, Data: []byte(name)}
+	}
+	x, y, z, permanent := makeObj("x", one), makeObj("y", two), makeObj("z", one), makeObj("permanent", 0)
+	check := objstore.Change{Object: objstore.Object{Key: anchor.Key, Revision: anchor.Revision}, CheckOnly: true}
+	batch := []objstore.Change{check, {Object: x}, {Object: y}, {Object: z}, {Object: permanent}}
+	if _, err := stale.Apply(ctx, batch); !objstore.IsNotFenced(err) {
+		t.Fatalf("stale lease transaction: %v", err)
+	}
+	badCheck := check
+	badCheck.Object.Revision++
+	if _, err := live.Apply(ctx, []objstore.Change{{Object: x}, badCheck}); !errors.Is(err, objstore.ErrConflict) {
+		t.Fatalf("stale check: %v", err)
+	}
+	missing := makeObj("missing", expired)
+	if _, err := live.Apply(ctx, []objstore.Change{{Object: x}, {Object: missing}}); !errors.Is(err, objstore.ErrLeaseNotFound) {
+		t.Fatalf("missing lease: %v", err)
+	}
+	for _, o := range []objstore.Object{x, missing} {
+		if _, err := b.Get(ctx, o.Key); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("failed leased batch changed %s: %v", o.Key.Name, err)
+		}
+	}
+	rev, err := live.Apply(ctx, batch)
+	if err != nil || rev <= anchor.Revision {
+		t.Fatalf("atomic leased apply: %d %v", rev, err)
+	}
+	for _, o := range []objstore.Object{x, y, z, permanent} {
+		got, err := b.Get(ctx, o.Key)
+		if err != nil || got.Lease != o.Lease || got.Revision != rev || string(got.Data) != string(o.Data) {
+			t.Fatalf("bound object %s: %+v %v", o.Key.Name, got, err)
+		}
+	}
+	// A mutation may rebind or explicitly detach a previously leased object.
+	x.Lease, x.Revision = two, rev
+	z.Lease, z.Revision = 0, rev
+	if _, err := live.Apply(ctx, []objstore.Change{{Object: x}, {Object: z}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.RevokeLease(ctx, one); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []objstore.Object{x, y, z, permanent} {
+		got, err := b.Get(ctx, o.Key)
+		if err != nil || got.Lease != o.Lease {
+			t.Fatalf("wrong lease revoked %s: %+v %v", o.Key.Name, got, err)
+		}
+	}
+	if err := live.RevokeLease(ctx, two); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []objstore.Object{x, y} {
+		if _, err := b.Get(ctx, o.Key); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("revoked object %s: %v", o.Key.Name, err)
+		}
+	}
+	for _, o := range []objstore.Object{z, permanent, anchor} {
+		if _, err := b.Get(ctx, o.Key); err != nil {
+			t.Fatalf("unbound object %s lost: %v", o.Key.Name, err)
+		}
+	}
+
+	expiring, err := live.GrantLease(ctx, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiringObject := makeObj("expires", expiring)
+	if _, err := live.Apply(ctx, []objstore.Change{{Object: expiringObject}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := b.Get(deadline, expiringObject.Key)
+		if errors.Is(err, objstore.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.Done():
+			t.Fatal("leased Apply object never expired")
+		}
+	}
+	if _, err := live.Apply(ctx, []objstore.Change{{Object: expiringObject}}); !errors.Is(err, objstore.ErrLeaseNotFound) {
+		t.Fatalf("expired lease reused: %v", err)
 	}
 }

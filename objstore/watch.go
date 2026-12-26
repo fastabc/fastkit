@@ -96,6 +96,9 @@ func SupportsResumeWatch(st Store) bool {
 // WatchFrom invokes st's ResumeWatcher fast path when every layer in st's
 // wrapper chain supports resumption, returning errors.ErrUnsupported otherwise.
 func WatchFrom(ctx context.Context, st Store, afterRevision int64, ranges ...Range) (<-chan RevisionBatch, error) {
+	if err := ValidateWatchRanges(ranges); err != nil {
+		return nil, err
+	}
 	if !SupportsResumeWatch(st) {
 		return nil, errors.ErrUnsupported
 	}

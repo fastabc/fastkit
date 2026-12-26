@@ -1,6 +1,7 @@
 package memengine
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -65,116 +66,119 @@ func (e *Engine) deleteIndexLocked(key objstore.Key) {
 	}
 }
 
-func (e *Engine) scanRangeLocked(r objstore.Range) []objstore.Object {
+// scanProjectedLocked keeps the sorted scope/kind index fast path allocation
+// efficient, while limiting before copying payloads for broader queries.
+func scanProjectedLocked[T any](e *Engine, r objstore.Range, project func(objstore.Object) T, order func([]T)) []T {
 	if r.Scope != "" && r.Kind != "" {
 		names := e.byScopeKind[scopeKindKey{scope: r.Scope, kind: r.Kind}]
-		if len(names) == 0 {
-			return []objstore.Object{}
-		}
 		start := 0
 		if r.NamePrefix != "" {
 			start, _ = slices.BinarySearch(names, r.NamePrefix)
 		}
-		out := make([]objstore.Object, 0)
-		for i := start; i < len(names); i++ {
-			name := names[i]
+		capacity := len(names) - start
+		if r.Limit > 0 {
+			capacity = min(capacity, r.Limit)
+		}
+		// Prefix selection may match only a fraction of the suffix.
+		if r.NamePrefix != "" {
+			capacity = min(capacity, 64)
+		}
+		out := make([]T, 0, capacity)
+		for _, name := range names[start:] {
 			if r.NamePrefix != "" && !strings.HasPrefix(name, r.NamePrefix) {
 				break
 			}
-			if obj, ok := e.objects[objstore.Key{Scope: r.Scope, Kind: r.Kind, Name: name}]; ok {
-				out = append(out, obj.Clone())
+			obj, ok := e.objects[objstore.Key{Scope: r.Scope, Kind: r.Kind, Name: name}]
+			if !ok {
+				continue
+			}
+			out = append(out, project(obj))
+			if r.Limit > 0 && len(out) == r.Limit {
+				break
 			}
 		}
 		return out
 	}
-
 	var keys map[objstore.Key]struct{}
 	switch {
 	case r.Kind != "":
 		keys = e.byKind[r.Kind]
 	case r.Scope != "":
 		keys = e.byScope[r.Scope]
-	default:
-		if len(e.objects) == 0 {
-			return []objstore.Object{}
-		}
-		out := make([]objstore.Object, 0, len(e.objects))
-		for _, obj := range e.objects {
-			if r.Matches(obj.Key) {
-				out = append(out, obj.Clone())
+	}
+	all := r.Scope == "" && r.Kind == ""
+	capacity := len(keys)
+	if all {
+		capacity = len(e.objects)
+	}
+	if r.Limit == 0 {
+		out := make([]T, 0, capacity)
+		if all {
+			for k, obj := range e.objects {
+				if r.Matches(k) {
+					out = append(out, project(obj))
+				}
+			}
+		} else {
+			for k := range keys {
+				if r.Matches(k) {
+					if obj, ok := e.objects[k]; ok {
+						out = append(out, project(obj))
+					}
+				}
 			}
 		}
-		objstore.SortObjects(out)
+		order(out)
 		return out
 	}
-	if len(keys) == 0 {
-		return []objstore.Object{}
-	}
-	out := make([]objstore.Object, 0, len(keys))
-	for k := range keys {
-		if r.Matches(k) {
-			if obj, ok := e.objects[k]; ok {
-				out = append(out, obj.Clone())
+	// Filtering and sorting decoded keys first ensures a small Limit never
+	// causes full-data or label copies for matches outside the returned set.
+	matched := make([]objstore.Key, 0, capacity)
+	if all {
+		for k := range e.objects {
+			if r.Matches(k) {
+				matched = append(matched, k)
+			}
+		}
+	} else {
+		for k := range keys {
+			if r.Matches(k) {
+				matched = append(matched, k)
 			}
 		}
 	}
-	objstore.SortObjects(out)
+	slices.SortFunc(matched, func(a, b objstore.Key) int {
+		if c := cmp.Compare(a.Scope, b.Scope); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	out := make([]T, 0, min(len(matched), r.Limit))
+	for _, k := range matched[:min(len(matched), r.Limit)] {
+		if obj, ok := e.objects[k]; ok {
+			out = append(out, project(obj))
+		}
+	}
 	return out
 }
 
-func (e *Engine) scanMetaLocked(r objstore.Range) []objstore.ObjectMeta {
-	if r.Scope != "" && r.Kind != "" {
-		names := e.byScopeKind[scopeKindKey{scope: r.Scope, kind: r.Kind}]
-		if len(names) == 0 {
-			return []objstore.ObjectMeta{}
+func (e *Engine) scanRangeLocked(r objstore.Range) []objstore.Object {
+	return scanProjectedLocked(e, r, func(obj objstore.Object) objstore.Object {
+		if r.KeysOnly {
+			return objstore.Object{Key: obj.Key, Revision: obj.Revision}
 		}
-		start := 0
-		if r.NamePrefix != "" {
-			start, _ = slices.BinarySearch(names, r.NamePrefix)
-		}
-		out := make([]objstore.ObjectMeta, 0)
-		for i := start; i < len(names); i++ {
-			name := names[i]
-			if r.NamePrefix != "" && !strings.HasPrefix(name, r.NamePrefix) {
-				break
-			}
-			if obj, ok := e.objects[objstore.Key{Scope: r.Scope, Kind: r.Kind, Name: name}]; ok {
-				out = append(out, obj.Meta())
-			}
-		}
-		return out
-	}
+		return obj.Clone()
+	}, objstore.SortObjects)
+}
 
-	var keys map[objstore.Key]struct{}
-	switch {
-	case r.Kind != "":
-		keys = e.byKind[r.Kind]
-	case r.Scope != "":
-		keys = e.byScope[r.Scope]
-	default:
-		if len(e.objects) == 0 {
-			return []objstore.ObjectMeta{}
+func (e *Engine) scanMetaLocked(r objstore.Range) []objstore.ObjectMeta {
+	return scanProjectedLocked(e, r, func(obj objstore.Object) objstore.ObjectMeta {
+		if r.KeysOnly {
+			return objstore.ObjectMeta{Key: obj.Key, Revision: obj.Revision}
 		}
-		out := make([]objstore.ObjectMeta, 0, len(e.objects))
-		for _, obj := range e.objects {
-			if r.Matches(obj.Key) {
-				out = append(out, obj.Meta())
-			}
-		}
-		objstore.SortObjectMeta(out)
-		return out
-	}
-	if len(keys) == 0 {
-		return []objstore.ObjectMeta{}
-	}
-	out := make([]objstore.ObjectMeta, 0, len(keys))
-	for k := range keys {
-		if r.Matches(k) {
-			if obj, ok := e.objects[k]; ok {
-				out = append(out, obj.Meta())
-			}
-		}
-	}
-	objstore.SortObjectMeta(out)
-	return out
+		return obj.Meta()
+	}, objstore.SortObjectMeta)
 }

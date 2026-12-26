@@ -225,9 +225,28 @@ func (e *Engine) keepAlive(ctx context.Context, id objstore.LeaseID, token *objs
 	if id <= 0 {
 		return objstore.ErrLeaseNotFound
 	}
+	// A KeepAlive on a live object lease changes only its in-memory expiry.
+	// It need not wait for the file backend's WAL commit lock across disk I/O.
+	// Staged durable changes publish under this same mutex; a pending revoke
+	// or ownership change may linearize after the renewal. If expiration
+	// cleanup is due (or failed), take the normal serialized path because
+	// that cleanup can modify durable objects and their revision history.
+	e.mu.Lock()
+	now := time.Now()
+	if e.canReadFastLocked(now) {
+		defer e.mu.Unlock()
+		return e.renewObjectLeaseLocked(ctx, id, token, now)
+	}
+	e.mu.Unlock()
 	unlock := e.lockForWrite()
 	defer unlock()
-	now := time.Now()
+	return e.renewObjectLeaseLocked(ctx, id, token, time.Now())
+}
+
+func (e *Engine) renewObjectLeaseLocked(ctx context.Context, id objstore.LeaseID, token *objstore.FenceToken, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if token != nil {
 		if err := e.checkFenceLocked(*token, now); err != nil {
 			return err

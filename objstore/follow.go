@@ -48,6 +48,9 @@ type FollowOptions struct {
 // first and opens WatchFrom(view.Revision); otherwise it opens Watch before
 // View so mutations between baseline and subscription are never lost.
 func Follow(ctx context.Context, st Store, opts FollowOptions) error {
+	if err := ValidateWatchRanges(opts.Ranges); err != nil {
+		return err
+	}
 	if st == nil {
 		return errors.New("objstore: follow requires non-nil store")
 	}
