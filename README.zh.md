@@ -65,8 +65,8 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | 子模块 | 最低 Go | 依赖 | 职责说明 |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.0`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
-| `objstore/etcd` | 1.26.0 | `fastkit v0.3.0`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.1`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `objstore/etcd` | 1.26.0 | `fastkit v0.3.1`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
 
 ## 调用约定
 
