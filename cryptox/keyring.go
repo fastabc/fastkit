@@ -44,12 +44,18 @@ func ValidKeyID(id string) bool {
 		return false
 	}
 	for i := range len(id) {
-		ch := id[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '.' || ch == '-' || ch == '_') {
+		if !isKeyIDChar(id[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isKeyIDChar(ch byte) bool {
+	return (ch >= '0' && ch <= '9') ||
+		(ch >= 'A' && ch <= 'Z') ||
+		(ch >= 'a' && ch <= 'z') ||
+		ch == '.' || ch == '-' || ch == '_'
 }
 
 // StaticKeyRing holds an immutable in-memory copy of versioned 32-byte keys.

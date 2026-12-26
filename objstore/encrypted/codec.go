@@ -117,7 +117,7 @@ func decodeEnvelope(raw []byte) (keyID string, ct []byte, isEnvelope bool, err e
 		return "", nil, false, nil
 	}
 	var env envelope
-	if json.Unmarshal(trimmed, &env) != nil || env.Marker != envelopeMarker {
+	if !parseLegacyEnvelope(trimmed, &env) {
 		return "", nil, false, nil
 	}
 	if env.Version != envelopeVersion || !cryptox.ValidKeyID(env.KeyID) || env.Ciphertext == "" {
@@ -128,4 +128,8 @@ func decodeEnvelope(raw []byte) (keyID string, ct []byte, isEnvelope bool, err e
 		return "", nil, true, ErrInvalidCiphertext
 	}
 	return env.KeyID, decoded, true, nil
+}
+
+func parseLegacyEnvelope(trimmed []byte, env *envelope) bool {
+	return json.Unmarshal(trimmed, env) == nil && env.Marker == envelopeMarker
 }

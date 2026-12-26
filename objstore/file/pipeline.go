@@ -235,7 +235,7 @@ func (p *writePipeline) executeBatch(batch []*writeReq) []*writeReq {
 		return nil
 	}
 
-	sb, err := s.Engine.StageBatch(ops, time.Now())
+	sb, err := s.StageBatch(ops, time.Now())
 	if err != nil {
 		for _, r := range batch {
 			r.done <- memengine.BatchResult{Err: err}
@@ -245,7 +245,7 @@ func (p *writePipeline) executeBatch(batch []*writeReq) []*writeReq {
 
 	if len(sb.Mutations) == 0 {
 		if sb.HasCommits() {
-			s.Engine.CommitBatch(sb, false)
+			s.CommitBatch(sb, false)
 		}
 		for i, r := range batch {
 			r.done <- sb.Results[i]
@@ -271,7 +271,7 @@ func (p *writePipeline) executeBatch(batch []*writeReq) []*writeReq {
 	if _, _, err := s.log.AppendBatch(context.Background(), records); err != nil {
 		if errors.Is(err, wal.ErrCommitUncertain) {
 			s.walUncertain.Store(true)
-			s.Engine.CommitBatch(sb, true)
+			s.CommitBatch(sb, true)
 			wrapped := errors.Join(objstore.ErrCommitUncertain, err)
 			for i, r := range batch {
 				if sb.Results[i].HasMutation {
@@ -285,7 +285,7 @@ func (p *writePipeline) executeBatch(batch []*writeReq) []*writeReq {
 		return p.handleRollback(batch, sb, err)
 	}
 
-	s.Engine.CommitBatch(sb, false)
+	s.CommitBatch(sb, false)
 	s.walUncertain.Store(false)
 	walOps := s.walOps.Add(int64(len(records)))
 	walBytes := s.walBytes.Add(totalBytes)

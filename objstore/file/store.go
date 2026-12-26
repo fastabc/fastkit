@@ -195,7 +195,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s.walOps.Store(replayedOps)
 	s.walBytes.Store(replayedBytes)
-	s.Engine.Load(snap, time.Now())
+	s.Load(snap, time.Now())
 	go s.compactLoop()
 	keep = true
 	return s, nil

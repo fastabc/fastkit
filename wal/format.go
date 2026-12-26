@@ -110,7 +110,7 @@ func parseSegmentFileName(name string) (uint64, bool) {
 	hexPart := name[:16]
 	for i := range len(hexPart) {
 		ch := hexPart[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return 0, false
 		}
 	}

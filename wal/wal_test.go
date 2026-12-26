@@ -87,7 +87,7 @@ func TestWALAppendReplayRotationTruncateAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l2.Close()
+	defer func() { _ = l2.Close() }()
 	if l2.LastSeq() != 10 {
 		t.Fatalf("reopened LastSeq = %d, want 10", l2.LastSeq())
 	}
@@ -147,7 +147,7 @@ func TestWALRecoveryTruncatesTornTailAndFailsClosedOnCorruption(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reopen torn tail: %v", err)
 		}
-		defer l2.Close()
+		defer func() { _ = l2.Close() }()
 		if l2.LastSeq() != 2 {
 			t.Fatalf("LastSeq = %d, want 2", l2.LastSeq())
 		}
@@ -228,7 +228,7 @@ func TestWALRecoveryTruncatesTornTailAndFailsClosedOnCorruption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer l.Close()
+		defer func() { _ = l.Close() }()
 
 		failFile.Store(true)
 		if _, err := l.Append(ctx, []byte("rolled-back"), 1, 1); err == nil {
@@ -279,7 +279,7 @@ func TestWALAbruptProcessExitCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	if l.LastSeq() != 5 {
 		t.Fatalf("recovered LastSeq = %d, want 5", l.LastSeq())
 	}
@@ -310,7 +310,7 @@ func TestWALConcurrentGroupCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	const (
 		workers = 24
@@ -418,7 +418,7 @@ func TestWALRotateAndTruncateBefore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l2.Close()
+	defer func() { _ = l2.Close() }()
 	if l2.LastSeq() != 4 {
 		t.Fatalf("reopened LastSeq = %d, want 4", l2.LastSeq())
 	}

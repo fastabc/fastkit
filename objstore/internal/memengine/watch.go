@@ -114,9 +114,11 @@ func (e *Engine) View(ctx context.Context, ranges []objstore.Range) (objstore.Vi
 // Watch implements objstore.Store.
 func (e *Engine) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
 	ch := make(chan objstore.RevisionBatch, e.watchBuffer)
-	if ctx.Err() != nil {
+	select {
+	case <-ctx.Done():
 		close(ch)
 		return ch, nil
+	default:
 	}
 	now := time.Now()
 	e.mu.Lock()
@@ -178,10 +180,12 @@ func (e *Engine) WatchFrom(ctx context.Context, afterRevision int64, ranges ...o
 	if afterRevision < 0 {
 		return nil, objstore.ErrInvalidRevision
 	}
-	if ctx.Err() != nil {
+	select {
+	case <-ctx.Done():
 		ch := make(chan objstore.RevisionBatch)
 		close(ch)
 		return ch, nil
+	default:
 	}
 	now := time.Now()
 	var unlock func()

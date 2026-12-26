@@ -19,7 +19,7 @@ func (s fencedStore) Apply(ctx context.Context, changes []objstore.Change) (int6
 	if err != nil {
 		return 0, err
 	}
-	return s.Store.applyChanges(ctx, changes, &token)
+	return s.applyChanges(ctx, changes, &token)
 }
 
 func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, token *objstore.FenceToken) (int64, error) {

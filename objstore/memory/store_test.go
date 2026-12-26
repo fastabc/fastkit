@@ -22,7 +22,7 @@ func TestMemoryConformance(t *testing.T) {
 func TestMemoryWatchFromEvictionClosesChannel(t *testing.T) {
 	ctx := t.Context()
 	s := memory.New()
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	first, err := s.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "k0"}, Data: []byte("0")})
 	if err != nil {
@@ -49,7 +49,7 @@ func TestMemoryWatchFromEvictionClosesChannel(t *testing.T) {
 func TestMemoryNewWithOptions(t *testing.T) {
 	ctx := t.Context()
 	s := memory.NewWithOptions(memory.Options{WatchBuffer: 16, WatchHistory: 4})
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	first, err := s.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "k0"}, Data: []byte("0")})
 	if err != nil {

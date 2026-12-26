@@ -91,7 +91,7 @@ func TestEncryptedConformance(t *testing.T) {
 func TestEncryptedZeroPlaintextListMetaAADTampingAndRekey(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()
-	defer mem.Close()
+	defer func() { _ = mem.Close() }()
 	keys := newTestKeyRing(t)
 
 	enc, err := encrypted.Wrap(mem, encrypted.Policy{
@@ -188,7 +188,7 @@ func TestEncryptedZeroPlaintextListMetaAADTampingAndRekey(t *testing.T) {
 func TestEncryptedAllowPlaintextMigrationAndWatchFailClosed(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()
-	defer mem.Close()
+	defer func() { _ = mem.Close() }()
 	keys := newTestKeyRing(t)
 
 	legacyKey := objstore.Key{Scope: "default", Kind: "appcfg", Name: "legacy"}
@@ -269,7 +269,7 @@ func TestEncryptedAllowPlaintextMigrationAndWatchFailClosed(t *testing.T) {
 func TestEncryptedScopePolicyProtectAllLeaseStoreOfAndWatchFrom(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()
-	defer mem.Close()
+	defer func() { _ = mem.Close() }()
 	keys := newTestKeyRing(t)
 
 	// Invalid scopes and conflicting/empty Policies fail closed.
@@ -391,7 +391,7 @@ func (s *watchCancelSpyStore) Watch(ctx context.Context, ranges ...objstore.Rang
 func TestEncryptedFKE2LegacyJSONv1WatchCancelAndRekeyReport(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()
-	defer mem.Close()
+	defer func() { _ = mem.Close() }()
 	keys := newTestKeyRing(t)
 
 	spy := &watchCancelSpyStore{Store: mem, upstreamCanceled: make(chan struct{})}

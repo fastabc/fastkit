@@ -56,7 +56,7 @@ func (f fencedEngine) Put(ctx context.Context, obj objstore.Object) (objstore.Ob
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Engine.putObject(obj, false, 0, &token)
+	return f.putObject(obj, false, 0, &token)
 }
 
 func (f fencedEngine) Create(ctx context.Context, obj objstore.Object) (objstore.Object, error) {
@@ -67,7 +67,7 @@ func (f fencedEngine) Create(ctx context.Context, obj objstore.Object) (objstore
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Engine.putObject(obj, true, 0, &token)
+	return f.putObject(obj, true, 0, &token)
 }
 
 func (f fencedEngine) Delete(ctx context.Context, key objstore.Key) error {
@@ -78,7 +78,7 @@ func (f fencedEngine) Delete(ctx context.Context, key objstore.Key) error {
 	if err != nil {
 		return err
 	}
-	return f.Engine.deleteObject(key, 0, &token)
+	return f.deleteObject(key, 0, &token)
 }
 
 func (f fencedEngine) DeleteIfRevision(ctx context.Context, key objstore.Key, rev int64) error {
@@ -92,7 +92,7 @@ func (f fencedEngine) DeleteIfRevision(ctx context.Context, key objstore.Key, re
 	if err != nil {
 		return err
 	}
-	return f.Engine.deleteObject(key, rev, &token)
+	return f.deleteObject(key, rev, &token)
 }
 
 func (f fencedEngine) DeleteBatch(ctx context.Context, keys []objstore.Key) (int, error) {
@@ -103,7 +103,7 @@ func (f fencedEngine) DeleteBatch(ctx context.Context, keys []objstore.Key) (int
 	if err != nil {
 		return 0, err
 	}
-	return f.Engine.deleteBatch(keys, &token)
+	return f.deleteBatch(keys, &token)
 }
 
 func (f fencedEngine) Apply(ctx context.Context, changes []objstore.Change) (int64, error) {
@@ -111,7 +111,7 @@ func (f fencedEngine) Apply(ctx context.Context, changes []objstore.Change) (int
 	if err != nil {
 		return 0, err
 	}
-	return f.Engine.applyChanges(ctx, changes, &token)
+	return f.applyChanges(ctx, changes, &token)
 }
 
 func (f fencedEngine) GrantLease(ctx context.Context, ttl time.Duration) (objstore.LeaseID, error) {
@@ -119,7 +119,7 @@ func (f fencedEngine) GrantLease(ctx context.Context, ttl time.Duration) (objsto
 	if err != nil {
 		return 0, err
 	}
-	return f.Engine.grantLease(ctx, ttl, &token)
+	return f.grantLease(ctx, ttl, &token)
 }
 
 func (f fencedEngine) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
@@ -127,7 +127,7 @@ func (f fencedEngine) KeepAlive(ctx context.Context, id objstore.LeaseID) error 
 	if err != nil {
 		return err
 	}
-	return f.Engine.keepAlive(ctx, id, &token)
+	return f.keepAlive(ctx, id, &token)
 }
 
 func (f fencedEngine) RevokeLease(ctx context.Context, id objstore.LeaseID) error {
@@ -135,7 +135,7 @@ func (f fencedEngine) RevokeLease(ctx context.Context, id objstore.LeaseID) erro
 	if err != nil {
 		return err
 	}
-	return f.Engine.revokeLease(ctx, id, &token)
+	return f.revokeLease(ctx, id, &token)
 }
 
 func (f fencedEngine) PutWithLease(ctx context.Context, obj objstore.Object, lease objstore.LeaseID) (objstore.Object, error) {
@@ -149,7 +149,7 @@ func (f fencedEngine) PutWithLease(ctx context.Context, obj objstore.Object, lea
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Engine.putObject(obj, false, lease, &token)
+	return f.putObject(obj, false, lease, &token)
 }
 
 func (f fencedEngine) CreateWithLease(ctx context.Context, obj objstore.Object, lease objstore.LeaseID) (objstore.Object, error) {
@@ -163,5 +163,5 @@ func (f fencedEngine) CreateWithLease(ctx context.Context, obj objstore.Object, 
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Engine.putObject(obj, true, lease, &token)
+	return f.putObject(obj, true, lease, &token)
 }

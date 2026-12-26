@@ -34,9 +34,11 @@ func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...ob
 		buf = defaultWatchBuffer
 	}
 	out := make(chan objstore.RevisionBatch, buf)
-	if ctx.Err() != nil {
+	select {
+	case <-ctx.Done():
 		close(out)
 		return out, nil
+	default:
 	}
 	prefix := s.watchPrefix(ranges)
 	watchCtx, cancel := context.WithCancel(ctx)

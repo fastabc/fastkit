@@ -44,14 +44,14 @@ func (s *Store) compactBackground() error {
 	defer s.compactMu.Unlock()
 
 	s.pipeline.commitMu.Lock()
-	s.Engine.Lock()
+	s.Lock()
 	if s.closed || s.log == nil || s.root == nil {
-		s.Engine.Unlock()
+		s.Unlock()
 		s.pipeline.commitMu.Unlock()
 		return os.ErrClosed
 	}
-	snap := s.Engine.SnapshotLocked()
-	s.Engine.Unlock()
+	snap := s.SnapshotLocked()
+	s.Unlock()
 
 	if err := s.log.Rotate(); err != nil {
 		s.pipeline.commitMu.Unlock()

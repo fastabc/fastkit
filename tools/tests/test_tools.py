@@ -442,6 +442,18 @@ class CommandsTest(RepoFixture):
         err = self.cli("modules", "tidy-check", TIDY_FAIL="1", code=1)
         self.assertIn("make tidy", err)
 
+        # Shallow clone without tags must not locally replace a submodule whose go.sum already pins root.
+        self.write(
+            "automem/sysprobe/go.mod",
+            f"module {MODULE}/automem/sysprobe\n\ngo 1.25.0\n\nrequire {MODULE} v0.2.0\n",
+        )
+        self.write(
+            "automem/sysprobe/go.sum",
+            f"{MODULE} v0.2.0 h1:fixture=\n{MODULE} v0.2.0/go.mod h1:fixture=\n",
+        )
+        out_pinned = self.cli("modules", "tidy-check", "automem/sysprobe")
+        self.assertEqual(out_pinned.count("tidied:"), 1)
+
     def test_moved_untracked_format_and_docs(self):
         old = self.write("old.go", "package example\n")
         self.git("add", "old.go")

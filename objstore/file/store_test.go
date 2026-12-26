@@ -138,7 +138,7 @@ func TestFileRecoversUncompactedWALAfterAbruptExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen after crash: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	objs, err := s.List(t.Context(), objstore.Range{Scope: "prod", Kind: "bundle"})
 	if err != nil || len(objs) != 5 {
 		t.Fatalf("recovered objects = (%d, %v), want 5", len(objs), err)
@@ -204,7 +204,7 @@ func TestFileWatchFromAcrossRestartClosesStaleRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 
 	// Stale pre-restart revision must close immediately to force a View resync.
 	staleCh, err := s2.WatchFrom(ctx, o1.Revision, objstore.Range{Kind: "cfg"})
@@ -260,7 +260,7 @@ func TestFileCompactAfterCloseAndOversizedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	got, err := s2.Get(ctx, objstore.Key{Kind: "k", Name: "a"})
 	if err != nil || string(got.Data) != "hello" {
 		t.Fatalf("Get after reopen = (%+v, %v)", got, err)
@@ -408,7 +408,7 @@ func TestFileConcurrentPipelineLinearizabilityAndReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	items, err := s2.List(ctx, objstore.Range{Scope: "s", Kind: "item"})
 	if err != nil || len(items) != workers*perWorker {
 		t.Fatalf("reopened items = (%d, %v), want %d", len(items), err, workers*perWorker)

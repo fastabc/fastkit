@@ -81,7 +81,7 @@ def discover(root):
             continue  # staged or unstaged deletion
         if manifest.is_symlink():
             raise SystemExit(f"symlinked manifest: {name}")
-        directory = str(Path(name).parent)
+        directory = Path(name).parent.as_posix()
         if any(c.isspace() for c in directory):
             raise SystemExit(f"invalid module directory: {directory!r}")
         dirs.append(directory)
@@ -154,12 +154,22 @@ def has_git_tag(root, tag):
     return res.returncode == 0
 
 
+def has_mod_checksum(mod_dir, mod_path, version):
+    sum_file = mod_dir / "go.sum"
+    if not sum_file.is_file():
+        return False
+    prefix = f"{mod_path} {version} "
+    return any(line.startswith(prefix) for line in sum_file.read_text(encoding="utf-8").splitlines())
+
+
 def needs_local_root_override(root, directory, root_mod_path):
     if directory == "." or not root_mod_path:
         return False
     _, _, _, requires = parse_module_meta(root / directory / "go.mod")
     pin = requires.get(root_mod_path)
     if not pin:
+        return False
+    if has_mod_checksum(root / directory, root_mod_path, pin):
         return False
     return not has_git_tag(root, pin)
 
@@ -220,11 +230,13 @@ def run_modfile_action(root, mod_dir, root_mod_path, go, action):
     raise ValueError(f"unsupported modfile action: {action}")
 
 
-def run_workspace_command(root, mod_dir, floor_str, command, **kwargs):
+def run_workspace_command(root, mod_dir, root_mod_path, floor_str, command, **kwargs):
     with TemporaryDirectory() as tmp:
         work_file = Path(tmp) / "go.work"
+        sub_path = json.dumps(str(root / mod_dir))
+        root_path = json.dumps(str(root))
         work_file.write_text(
-            f"go {floor_str or '1.26.0'}\n\nuse (\n\t{root}\n\t{root / mod_dir}\n)\n",
+            f"go {floor_str or '1.26.0'}\n\nuse {sub_path}\n\nreplace {root_mod_path} => {root_path}\n",
             encoding="utf-8",
         )
         env = dict(kwargs.pop("env", os.environ))
@@ -252,6 +264,7 @@ def modules(action="test", *args):
         command = [go, "mod", "tidy", "-diff"]
     else:
         raise ValueError(f"unknown modules action: {action}")
+    args = tuple(Path(a).as_posix().rstrip("/") or "." for a in args)
     for name in args:
         if name not in dirs:
             raise ValueError(f"unknown module: {name}")
@@ -274,11 +287,11 @@ def modules(action="test", *args):
         print(f"modules: {action} / {name}", flush=True)
         if needs_local_root_override(root, name, root_mod_path):
             if action == "lint":
-                rc = run_workspace_command(root, name, floor_str, command).returncode
+                rc = run_workspace_command(root, name, root_mod_path, floor_str, command).returncode
             else:
                 rc = run_modfile_action(root, name, root_mod_path, go, action)
         else:
-            rc = subprocess.run(command, cwd=name).returncode
+            rc = subprocess.run(command, cwd=root / name).returncode
         if rc:
             failed = True
     if failed:
@@ -411,6 +424,7 @@ def vuln():
                 result = run_workspace_command(
                     Path.cwd(),
                     name,
+                    root_mod_path,
                     floor_str,
                     [scanner, "-show", "verbose", "./..."],
                     stdout=subprocess.PIPE,
@@ -420,7 +434,7 @@ def vuln():
             else:
                 result = subprocess.run(
                     [scanner, "-show", "verbose", "./..."],
-                    cwd=name,
+                    cwd=Path.cwd() / name,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,

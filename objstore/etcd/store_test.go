@@ -68,7 +68,7 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ring.Close()
+		defer func() { _ = ring.Close() }()
 
 		conformance.RunBackend(t, func(t *testing.T) conformance.Backend {
 			raw, _, _ := etcdtest.OpenIsolatedStore(t, endpoints, "/fastkit-enc-conformance")

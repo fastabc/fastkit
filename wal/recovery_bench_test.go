@@ -89,7 +89,7 @@ func TestWALGroupCommitMaxWaitEarlyWakeupAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	// Reaching GroupCommitMaxBatch=2 must wake immediately instead of sleeping 2s.
 	start := time.Now()
@@ -207,7 +207,7 @@ func TestWALTornSegmentHeaderZeroTailAndOnSegmentSealedNoDeadlock(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Open with torn tail segment header: %v", err)
 	}
-	defer l2.Close()
+	defer func() { _ = l2.Close() }()
 	if _, err := os.Stat(seg2); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("torn tail segment header was not removed: %v", err)
 	}

@@ -104,7 +104,7 @@ func TestFileKeyRingRotationAndHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ring.Close()
+	defer func() { _ = ring.Close() }()
 
 	if ring.Dir() == "" {
 		t.Fatal("expected resolved Dir()")
@@ -193,7 +193,7 @@ func TestDeriveSubKeyAndDomainKeyRing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer master.Close()
+	defer func() { _ = master.Close() }()
 
 	appRing, err := NewDomainKeyRing(master, "cluster-a", "example.appconfig.v1")
 	if err != nil {
@@ -279,7 +279,7 @@ func TestFileKeyRingOfAndCachedKeyRing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fr.Close()
+	defer func() { _ = fr.Close() }()
 
 	dom, err := NewDomainKeyRing(fr, "cluster-x", "example.domain.v1")
 	if err != nil {
@@ -326,7 +326,9 @@ func TestFileKeyRingOfAndCachedKeyRing(t *testing.T) {
 	if cnt.idLookups.Load() != 1 {
 		t.Fatalf("idLookups after Invalidate = %d, want 1", cnt.idLookups.Load())
 	}
-	cached.Close()
+	if err := cached.Close(); err != nil {
+		t.Fatalf("cached.Close: %v", err)
+	}
 	if _, _, err := cached.Active(ctx); !errors.Is(err, ErrKeyRingClosed) {
 		t.Fatalf("Active after Close = %v, want ErrKeyRingClosed", err)
 	}
