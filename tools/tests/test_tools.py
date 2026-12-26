@@ -274,8 +274,11 @@ class CommandsTest(RepoFixture):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")
         self.env.update(FASTRELEASE=str(tool))
 
-        # Default v0.3.0 clean baseline skips api-check until v0.3.0 is tagged.
-        skipped = self.invoke("make", "-s", "api-check")
+        # Default baseline compares against released v0.3.0; explicit BASE=none skips diff.
+        default_api = json.loads(self.invoke("make", "-s", "api-check"))
+        self.assertEqual(default_api[0], "api-check")
+        self.assertEqual(default_api[default_api.index("--base") + 1], "v0.3.0")
+        skipped = self.invoke("make", "-s", "api-check", BASE="none")
         self.assertIn("BASE=none", skipped)
 
         # Explicit API_BASE_POLICY passes --base-policy and omits --base on prefetch.

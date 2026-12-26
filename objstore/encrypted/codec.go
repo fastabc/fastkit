@@ -5,8 +5,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"sync"
 
 	"github.com/fastabc/fastkit/cryptox"
@@ -15,7 +13,6 @@ import (
 const (
 	// Binary envelope v2 layout:
 	//   [4B magic "FKE2"][1B version=2][1B keyIDLen][keyID bytes][raw GCM nonce+ct+tag]
-	// Eliminates base64 + JSON inflation while keeping v1 JSON read compatibility.
 	binaryEnvelopeVer  = byte(2)
 	binaryHeaderMinLen = 6
 	maxAEADCacheSize   = 32
@@ -92,44 +89,23 @@ func encodeBinaryEnvelope(keyID string, ct []byte) ([]byte, error) {
 	return buf, nil
 }
 
-// decodeEnvelope parses either binary FKE2 (preferred) or legacy JSON v1
-// ("fastkit.objstore.v1"). isEnvelope reports whether raw carried a recognized
-// encrypted envelope marker (even if malformed, so AllowPlaintextRead fails closed).
+// decodeEnvelope parses a binary FKE2 envelope. isEnvelope reports whether raw
+// carried the FKE2 magic marker (even if malformed, so AllowPlaintextRead fails
+// closed on tampered envelopes).
 func decodeEnvelope(raw []byte) (keyID string, ct []byte, isEnvelope bool, err error) {
-	if len(raw) >= 4 && bytes.Equal(raw[:4], binaryEnvelopeMagic[:]) {
-		if len(raw) < binaryHeaderMinLen || raw[4] != binaryEnvelopeVer {
-			return "", nil, true, ErrInvalidCiphertext
-		}
-		kidLen := int(raw[5])
-		if kidLen == 0 || len(raw) <= binaryHeaderMinLen+kidLen {
-			return "", nil, true, ErrInvalidCiphertext
-		}
-		kid := string(raw[binaryHeaderMinLen : binaryHeaderMinLen+kidLen])
-		if !cryptox.ValidKeyID(kid) {
-			return "", nil, true, ErrInvalidCiphertext
-		}
-		return kid, raw[binaryHeaderMinLen+kidLen:], true, nil
-	}
-
-	// Fast check before invoking JSON unmarshal on arbitrary payloads.
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(raw) < 4 || !bytes.Equal(raw[:4], binaryEnvelopeMagic[:]) {
 		return "", nil, false, nil
 	}
-	var env envelope
-	if !parseLegacyEnvelope(trimmed, &env) {
-		return "", nil, false, nil
-	}
-	if env.Version != envelopeVersion || !cryptox.ValidKeyID(env.KeyID) || env.Ciphertext == "" {
+	if len(raw) < binaryHeaderMinLen || raw[4] != binaryEnvelopeVer {
 		return "", nil, true, ErrInvalidCiphertext
 	}
-	decoded, err := base64.RawURLEncoding.Strict().DecodeString(env.Ciphertext)
-	if err != nil {
+	kidLen := int(raw[5])
+	if kidLen == 0 || len(raw) <= binaryHeaderMinLen+kidLen {
 		return "", nil, true, ErrInvalidCiphertext
 	}
-	return env.KeyID, decoded, true, nil
-}
-
-func parseLegacyEnvelope(trimmed []byte, env *envelope) bool {
-	return json.Unmarshal(trimmed, env) == nil && env.Marker == envelopeMarker
+	kid := string(raw[binaryHeaderMinLen : binaryHeaderMinLen+kidLen])
+	if !cryptox.ValidKeyID(kid) {
+		return "", nil, true, ErrInvalidCiphertext
+	}
+	return kid, raw[binaryHeaderMinLen+kidLen:], true, nil
 }

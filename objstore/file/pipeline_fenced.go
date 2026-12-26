@@ -15,9 +15,13 @@ type fencedFileStore struct {
 }
 
 var (
-	_ objstore.Store      = fencedFileStore{}
-	_ objstore.MetaLister = fencedFileStore{}
+	_ objstore.Store         = fencedFileStore{}
+	_ objstore.MetaLister    = fencedFileStore{}
+	_ objstore.ResumeWatcher = fencedFileStore{}
+	_ objstore.Unwrapper     = fencedFileStore{}
 )
+
+func (f fencedFileStore) Unwrap() objstore.Store { return f.Store }
 
 func (f fencedFileStore) resolveToken(ctx context.Context) (objstore.FenceToken, error) {
 	if f.source == nil {

@@ -40,4 +40,7 @@ func RunBackend(t *testing.T, open func(*testing.T) Backend, opts Options) {
 	t.Run("Leases", func(t *testing.T) {
 		RunLeaseConformance(t, open, opts)
 	})
+	t.Run("ReadOnlyAndWrappers", func(t *testing.T) {
+		RunReadOnlyConformance(t, open)
+	})
 }

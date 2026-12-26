@@ -14,8 +14,6 @@ import (
 )
 
 const (
-	envelopeMarker     = "fastkit.objstore.v1"
-	envelopeVersion    = 1
 	aadDomain          = "fastkit.objstore.enc.v1"
 	maxScopeLen        = 256
 	defaultMaxPlain    = 16 << 20
@@ -52,17 +50,10 @@ type Policy struct {
 	Keys cryptox.KeyRing
 	// MaxPlaintext bounds plaintext Object.Data length (default 16 MiB, cap 64 MiB).
 	MaxPlaintext int
-	// AllowPlaintextRead permits reading legacy unencrypted records during an
-	// online migration window (default false: fail-closed). Records carrying the
-	// encrypted envelope marker are always authenticated strictly even when true.
+	// AllowPlaintextRead permits reading unencrypted records during an online
+	// migration window (default false: fail-closed). Records carrying the FKE2
+	// envelope magic are always authenticated strictly even when true.
 	AllowPlaintextRead bool
-}
-
-type envelope struct {
-	Marker     string `json:"enc"`
-	Version    int    `json:"v"`
-	KeyID      string `json:"kid"`
-	Ciphertext string `json:"ct"`
 }
 
 // Store wraps an objstore.Store with transparent AES-256-GCM encryption for

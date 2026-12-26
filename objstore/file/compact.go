@@ -37,7 +37,7 @@ func (s *Store) triggerBackgroundCompact() {
 
 // compactBackground takes a microsecond snapshot under Engine lock and rotates
 // the WAL under commitMu (never blocking concurrent reads on disk I/O), then
-// encodes, fsyncs, and atomically renames snapshot.json completely lock-free,
+// encodes, fsyncs, and atomically renames snapshot.fks completely lock-free,
 // and finally reclaims covered WAL segments via TruncateBefore(cutSeq).
 func (s *Store) compactBackground() error {
 	s.compactMu.Lock()

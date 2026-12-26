@@ -33,10 +33,17 @@ func PermissionsAllow(mode os.FileMode, policy PermissionPolicy) bool {
 }
 
 // ReadPolicy bounds a regular-file read. The zero-value permission policy is
-// OperatorManaged. Zero MaxBytes permits only an empty file.
+// OperatorManaged and the zero-value Owner policy is OwnerAny. Zero MaxBytes
+// permits only an empty file.
+//
+// When Owner is set (non-OwnerAny), the target file must satisfy policy.Owner
+// on Unix, and its checked parent directory must be owned by the current user
+// or root (OwnerCurrentUserOrRoot) so operator-managed system directories such
+// as /etc or /run remain valid while rejecting untrusted third-party owners.
 type ReadPolicy struct {
 	MaxBytes        int64
 	Permissions     PermissionPolicy
+	Owner           OwnerPolicy
 	RequireNonEmpty bool
 }
 
@@ -51,7 +58,8 @@ type ReadPolicy struct {
 // writes and platform ACLs are not authorized/serialized by this helper.
 // Readers needing a consistent generation should use immutable files.
 func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error) {
-	if root == nil || !cleanLocalPath(name) || name == "." || policy.Permissions > GroupReadable {
+	if root == nil || !cleanLocalPath(name) || name == "." ||
+		policy.Permissions > GroupReadable || policy.Owner > OwnerCurrentUserOrRoot {
 		return nil, fs.ErrInvalid
 	}
 	if policy.MaxBytes < 0 {
@@ -62,9 +70,17 @@ func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
+	dirOwner := parentDirOwnerPolicy(policy.Owner)
+	if dirInfo, err := dir.Stat("."); err != nil {
+		return nil, err
+	} else if !trustedDirectoryWithOwner(dirInfo, dirOwner) {
+		return nil, fs.ErrPermission
+	}
 	base := filepath.Base(name)
 	check := func(info os.FileInfo) bool {
-		return info.Mode().IsRegular() && PermissionsAllow(info.Mode(), policy.Permissions)
+		return info.Mode().IsRegular() &&
+			PermissionsAllow(info.Mode(), policy.Permissions) &&
+			CheckOwner(info, policy.Owner) == nil
 	}
 	before, err := dir.Lstat(base)
 	if err != nil {
@@ -111,7 +127,7 @@ func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error
 		dirInfo, e := dir.Stat(".")
 		if e != nil {
 			err = e
-		} else if !trustedDirectory(dirInfo) {
+		} else if !trustedDirectoryWithOwner(dirInfo, dirOwner) {
 			err = fs.ErrPermission
 		}
 	}
@@ -129,15 +145,17 @@ func ReadRegularAt(root *os.Root, name string, policy ReadPolicy) ([]byte, error
 // be a trusted non-symlink directory; ancestor paths must be trusted as well.
 // Use ReadRegularAt when the caller already owns a pinned root.
 func ReadProtectedFile(path string, policy ReadPolicy) ([]byte, error) {
-	if !filepath.IsAbs(path) || path != filepath.Clean(path) || path == filepath.Dir(path) {
+	if !filepath.IsAbs(path) || path != filepath.Clean(path) || path == filepath.Dir(path) ||
+		policy.Permissions > GroupReadable || policy.Owner > OwnerCurrentUserOrRoot {
 		return nil, fs.ErrInvalid
 	}
+	dirOwner := parentDirOwnerPolicy(policy.Owner)
 	parent := filepath.Dir(path)
 	before, err := os.Lstat(parent)
 	if err != nil {
 		return nil, err
 	}
-	if !trustedDirectory(before) {
+	if !trustedDirectoryWithOwner(before, dirOwner) {
 		return nil, fs.ErrPermission
 	}
 	root, err := os.OpenRoot(directoryPath(parent))
@@ -153,10 +171,22 @@ func ReadProtectedFile(path string, policy ReadPolicy) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !trustedDirectory(got) || !trustedDirectory(after) || !os.SameFile(before, got) || !os.SameFile(got, after) {
+	if !trustedDirectoryWithOwner(got, dirOwner) || !trustedDirectoryWithOwner(after, dirOwner) ||
+		!os.SameFile(before, got) || !os.SameFile(got, after) {
 		return nil, fs.ErrPermission
 	}
 	return ReadRegularAt(root, filepath.Base(path), policy)
+}
+
+func parentDirOwnerPolicy(fileOwner OwnerPolicy) OwnerPolicy {
+	if fileOwner == OwnerAny {
+		return OwnerAny
+	}
+	return OwnerCurrentUserOrRoot
+}
+
+func trustedDirectoryWithOwner(info os.FileInfo, owner OwnerPolicy) bool {
+	return trustedDirectory(info) && CheckOwner(info, owner) == nil
 }
 
 func cleanLocalPath(name string) bool {

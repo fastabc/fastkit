@@ -144,7 +144,10 @@ type Log struct {
 // an incomplete or zero-filled trailing frame at EOF of the active tail segment
 // is truncated.
 func Open(dir string, opts Options) (*Log, error) {
-	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{Create: true})
+	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{
+		Create: true,
+		Owner:  fsx.OwnerCurrentUser,
+	})
 	if err != nil {
 		return nil, err
 	}

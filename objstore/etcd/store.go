@@ -70,7 +70,10 @@ var (
 	_ objstore.TransactionLimiter = fencedStore{}
 	_ objstore.ResumeWatcher      = (*Store)(nil)
 	_ objstore.ResumeWatcher      = fencedStore{}
+	_ objstore.Unwrapper          = fencedStore{}
 )
+
+func (f fencedStore) Unwrap() objstore.Store { return f.Store }
 
 type storedObject struct {
 	UpdatedAt time.Time         `json:"updatedAt"`

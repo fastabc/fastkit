@@ -73,31 +73,34 @@ type ResumeWatcher interface {
 	WatchFrom(ctx context.Context, afterRevision int64, ranges ...Range) (<-chan RevisionBatch, error)
 }
 
-// SupportsResumeWatch reports whether st (or its unwrapped underlying Store)
-// genuinely supports ResumeWatcher.WatchFrom.
+// SupportsResumeWatch reports whether st and every wrapper in its Unwrapper
+// chain implement ResumeWatcher so WatchFrom can resume without dropping
+// wrapper semantics.
 func SupportsResumeWatch(st Store) bool {
 	for range maxUnwrapDepth {
 		if st == nil {
 			return false
 		}
-		if u, ok := st.(Unwrapper); ok {
-			next := u.Unwrap()
-			if next == st {
-				return false
-			}
-			st = next
-			continue
+		if _, ok := st.(ResumeWatcher); !ok {
+			return false
 		}
-		_, ok := st.(ResumeWatcher)
-		return ok
+		u, ok := st.(Unwrapper)
+		if !ok {
+			return true
+		}
+		next := u.Unwrap()
+		if next == st {
+			return false
+		}
+		st = next
 	}
 	return false
 }
 
-// WatchFrom invokes st's ResumeWatcher fast path when implemented, returning
-// errors.ErrUnsupported otherwise.
+// WatchFrom invokes st's ResumeWatcher fast path when every layer in st's
+// wrapper chain supports resumption, returning errors.ErrUnsupported otherwise.
 func WatchFrom(ctx context.Context, st Store, afterRevision int64, ranges ...Range) (<-chan RevisionBatch, error) {
-	if st == nil {
+	if !SupportsResumeWatch(st) {
 		return nil, errors.ErrUnsupported
 	}
 	rw, ok := st.(ResumeWatcher)

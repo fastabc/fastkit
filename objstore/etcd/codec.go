@@ -37,54 +37,38 @@ func encodeStoredObject(updatedAt time.Time, labels map[string]string, data []by
 }
 
 func decodeStoredObject(raw []byte) (storedObject, error) {
-	if len(raw) >= 4 && bytes.Equal(raw[:4], objectFrameMagic[:]) {
-		if len(raw) < 8 {
-			return storedObject{}, errors.New("objstore/etcd: corrupt object frame header")
-		}
-		metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-		if 8+metaLen > len(raw) {
-			return storedObject{}, errors.New("objstore/etcd: corrupt object frame metadata length")
-		}
-		var meta storedObjectMeta
-		if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
-			return storedObject{}, err
-		}
-		var data []byte
-		if tail := raw[8+metaLen:]; len(tail) > 0 {
-			data = append([]byte(nil), tail...)
-		}
-		return storedObject{
-			UpdatedAt: meta.UpdatedAt,
-			Labels:    meta.Labels,
-			Data:      data,
-		}, nil
+	if len(raw) < 8 || !bytes.Equal(raw[:4], objectFrameMagic[:]) {
+		return storedObject{}, errors.New("objstore/etcd: invalid object frame magic")
 	}
-	// Legacy JSON v1 read fallback.
-	var stored storedObject
-	if err := json.Unmarshal(raw, &stored); err != nil {
+	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
+	if 8+metaLen > len(raw) {
+		return storedObject{}, errors.New("objstore/etcd: corrupt object frame metadata length")
+	}
+	var meta storedObjectMeta
+	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
 		return storedObject{}, err
 	}
-	return stored, nil
+	var data []byte
+	if tail := raw[8+metaLen:]; len(tail) > 0 {
+		data = append([]byte(nil), tail...)
+	}
+	return storedObject{
+		UpdatedAt: meta.UpdatedAt,
+		Labels:    meta.Labels,
+		Data:      data,
+	}, nil
 }
 
 func decodeStoredObjectMeta(raw []byte) (storedObjectMeta, error) {
-	if len(raw) >= 4 && bytes.Equal(raw[:4], objectFrameMagic[:]) {
-		if len(raw) < 8 {
-			return storedObjectMeta{}, errors.New("objstore/etcd: corrupt object frame header")
-		}
-		metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-		if 8+metaLen > len(raw) {
-			return storedObjectMeta{}, errors.New("objstore/etcd: corrupt object frame metadata length")
-		}
-		var meta storedObjectMeta
-		if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
-			return storedObjectMeta{}, err
-		}
-		return meta, nil
+	if len(raw) < 8 || !bytes.Equal(raw[:4], objectFrameMagic[:]) {
+		return storedObjectMeta{}, errors.New("objstore/etcd: invalid object frame magic")
 	}
-	// Legacy JSON v1 read fallback.
+	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
+	if 8+metaLen > len(raw) {
+		return storedObjectMeta{}, errors.New("objstore/etcd: corrupt object frame metadata length")
+	}
 	var meta storedObjectMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
+	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
 		return storedObjectMeta{}, err
 	}
 	return meta, nil

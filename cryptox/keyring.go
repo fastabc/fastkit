@@ -203,10 +203,13 @@ func FileKeyRingOf(kr KeyRing) (*FileKeyRing, bool) {
 	return nil, false
 }
 
-// OpenFileKeyRing pins an existing private (0700 on Unix), non-symlink key
-// directory via fsx.OpenPrivateRoot.
+// OpenFileKeyRing pins an existing private (0700 on Unix, owned by the current
+// user), non-symlink key directory via fsx.OpenPrivateRoot.
 func OpenFileKeyRing(dir string) (*FileKeyRing, error) {
-	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{Create: false})
+	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{
+		Create: false,
+		Owner:  fsx.OwnerCurrentUser,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +307,7 @@ func (k *FileKeyRing) readFile(ctx context.Context, name string, maxBytes int64)
 	data, err := fsx.ReadRegularAt(k.root, name, fsx.ReadPolicy{
 		MaxBytes:        maxBytes,
 		Permissions:     fsx.OwnerOnly,
+		Owner:           fsx.OwnerCurrentUser,
 		RequireNonEmpty: true,
 	})
 	if err != nil {

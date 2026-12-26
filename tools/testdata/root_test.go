@@ -3,6 +3,7 @@ package consumer
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -212,10 +213,67 @@ func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
 	}
 	check(t, enc.Close())
 
-	// Exercise v0.3.0 unified httpx.DecodeJSON, fsx.OpenPrivateRoot, CachedKeyRing, Gate, and TwoPhase.Close.
-	privRoot, _, err := fsx.OpenPrivateRoot(filepath.Join(t.TempDir(), "priv"), fsx.PrivateRootOptions{Create: true})
+	// Exercise v0.3.0 & v0.3.1 public APIs: fsx.OpenPrivateRoot/OwnerPolicy,
+	// cryptox.ReadKey32File/DecodeKey32/CachedKeyRing, wal.HasSegments/ReplayReadOnly,
+	// objstore.NewReadOnly/IsReadOnly/Follow, file.HasState/OpenReadOnly, Gate, TwoPhase.Close.
+	privDir := filepath.Join(t.TempDir(), "priv")
+	privRoot, _, err := fsx.OpenPrivateRoot(privDir, fsx.PrivateRootOptions{
+		Create: true,
+		Owner:  fsx.OwnerCurrentUser,
+	})
 	check(t, err)
+	privInfo, err := privRoot.Stat(".")
+	check(t, err)
+	check(t, fsx.CheckOwner(privInfo, fsx.OwnerCurrentUser))
 	check(t, privRoot.Close())
+
+	keyPath := filepath.Join(privDir, "key32")
+	check(t, os.WriteFile(keyPath, master[:], 0600))
+	loadedKey, err := cryptox.ReadKey32File(keyPath)
+	check(t, err)
+	if loadedKey != master {
+		t.Fatal("ReadKey32File mismatch")
+	}
+
+	hasState, err := file.HasStateWithOptions(raw.Dir(), file.ReadOnlyOptions{Owner: fsx.OwnerCurrentUser})
+	check(t, err)
+	if !hasState {
+		t.Fatal("HasStateWithOptions returned false for live store")
+	}
+	roFile, err := file.OpenReadOnly(raw.Dir(), file.ReadOnlyOptions{Owner: fsx.OwnerCurrentUser})
+	check(t, err)
+	defer roFile.Close()
+	if !objstore.IsReadOnly(roFile) {
+		t.Fatal("IsReadOnly(file.OpenReadOnly) returned false")
+	}
+	if _, err := roFile.Put(ctx, objstore.Object{Key: key, Data: []byte("x")}); !errors.Is(err, objstore.ErrReadOnly) {
+		t.Fatalf("roFile.Put = %v, want ErrReadOnly", err)
+	}
+	encRO, err := encrypted.Wrap(roFile, encrypted.Policy{
+		Scope:      "spiffe://consumer.local/prod:1",
+		ProtectAll: true,
+		Keys:       derived,
+	})
+	check(t, err)
+	gotRO, err := encRO.Get(ctx, key)
+	check(t, err)
+	if string(gotRO.Data) != "private-key-material" {
+		t.Fatalf("encRO.Get = %q", gotRO.Data)
+	}
+	if _, err := wal.HasSegments(filepath.Join(raw.Dir(), "wal"), wal.ReadOnlyOptions{Owner: fsx.OwnerCurrentUser}); err != nil {
+		t.Fatalf("wal.HasSegments: %v", err)
+	}
+	followCtx, cancelFollow := context.WithCancel(ctx)
+	if err := objstore.Follow(followCtx, objstore.NewReadOnly(enc), objstore.FollowOptions{
+		Ranges: []objstore.Range{{Kind: "secret"}},
+		OnReset: func(_ context.Context, _ objstore.View) error {
+			cancelFollow()
+			return nil
+		},
+		OnBatch: func(_ context.Context, _ objstore.RevisionBatch) error { return nil },
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Follow = %v, want context.Canceled", err)
+	}
 
 	cached, err := cryptox.NewCachedKeyRing(derived, time.Minute)
 	check(t, err)

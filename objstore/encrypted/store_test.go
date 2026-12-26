@@ -3,12 +3,7 @@ package encrypted_test
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -231,11 +226,11 @@ func TestEncryptedAllowPlaintextMigrationAndWatchFailClosed(t *testing.T) {
 		t.Fatalf("strict Get after migration = (%q, %v)", gotStrict.Data, err)
 	}
 
-	// Tampered envelope still fails closed even when AllowPlaintextRead is true.
+	// Tampered FKE2 envelope still fails closed even when AllowPlaintextRead is true.
 	tamperedKey := objstore.Key{Scope: "default", Kind: "appcfg", Name: "bad-env"}
 	if _, err := mem.Create(ctx, objstore.Object{
 		Key:  tamperedKey,
-		Data: []byte(`{"enc":"fastkit.objstore.v1","v":1,"kid":"k1","ct":"not-valid"}`),
+		Data: []byte{'F', 'K', 'E', '2', 2, 2, 'k', '1', 0xde, 0xad, 0xbe, 0xef},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +383,7 @@ func (s *watchCancelSpyStore) Watch(ctx context.Context, ranges ...objstore.Rang
 	return ch, nil
 }
 
-func TestEncryptedFKE2LegacyJSONv1WatchCancelAndRekeyReport(t *testing.T) {
+func TestEncryptedFKE2FailClosedWatchCancelAndRekeyReport(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()
 	defer func() { _ = mem.Close() }()
@@ -417,58 +412,32 @@ func TestEncryptedFKE2LegacyJSONv1WatchCancelAndRekeyReport(t *testing.T) {
 		t.Fatalf("raw envelope = %q (%v), want FKE2 prefix", rawBin.Data[:min(4, len(rawBin.Data))], err)
 	}
 
-	// Hand-craft a legacy JSON v1 envelope sealed with k1 and confirm backward-compatible read + RekeyWithReport upgrade.
-	kLegacy := objstore.Key{Scope: "default", Kind: "cfg", Name: "legacy-json-v1"}
-	k1 := keys.keys["k1"]
-	block, err := aes.NewCipher(k1[:])
-	if err != nil {
+	// Non-FKE2 payload (such as raw JSON) must fail closed under strict mode.
+	kBad := objstore.Key{Scope: "default", Kind: "cfg", Name: "non-fke2"}
+	if _, err := mem.Create(ctx, objstore.Object{
+		Key:  kBad,
+		Data: []byte(`{"enc":"fastkit.objstore.v1","v":1,"kid":"k1","ct":"abc"}`),
+	}); err != nil {
 		t.Fatal(err)
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
+	if _, err := enc.Get(ctx, kBad); !errors.Is(err, encrypted.ErrInvalidCiphertext) {
+		t.Fatalf("non-FKE2 Get = %v, want ErrInvalidCiphertext", err)
+	}
+	if err := mem.Delete(ctx, kBad); err != nil {
 		t.Fatal(err)
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	_, _ = rand.Read(nonce)
-	var aad []byte
-	for _, p := range [...]string{"fastkit.objstore.enc.v1", "cluster-bin", "default", "cfg", "legacy-json-v1", "k1"} {
-		aad = binary.BigEndian.AppendUint32(aad, uint32(len(p)))
-		aad = append(aad, p...)
-	}
-	ct := gcm.Seal(nonce, nonce, []byte("legacy-v1-secret"), aad)
-	legacyRaw, err := json.Marshal(struct {
-		Enc string `json:"enc"`
-		V   int    `json:"v"`
-		KID string `json:"kid"`
-		CT  string `json:"ct"`
-	}{
-		Enc: "fastkit.objstore.v1",
-		V:   1,
-		KID: "k1",
-		CT:  base64.RawURLEncoding.EncodeToString(ct),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mem.Create(ctx, objstore.Object{Key: kLegacy, Data: legacyRaw}); err != nil {
-		t.Fatal(err)
-	}
-	gotLegacy, err := enc.Get(ctx, kLegacy)
-	if err != nil || string(gotLegacy.Data) != "legacy-v1-secret" {
-		t.Fatalf("legacy JSON v1 Get = (%q, %v)", gotLegacy.Data, err)
 	}
 
-	// Rotate to k2 and verify RekeyWithReport upgrades both objects to FKE2 under k2.
+	// Rotate to k2 and verify RekeyWithReport upgrades the FKE2 object under k2.
 	keys.mu.Lock()
 	keys.active = "k2"
 	keys.mu.Unlock()
 	rep, err := enc.RekeyWithReport(ctx, objstore.Range{Kind: "cfg"}, encrypted.RekeyOptions{MaxObjects: 10})
-	if err != nil || rep.Scanned != 2 || rep.Rekeyed != 2 || rep.Skipped != 0 {
+	if err != nil || rep.Scanned != 1 || rep.Rekeyed != 1 || rep.Skipped != 0 {
 		t.Fatalf("RekeyWithReport = (%+v, %v)", rep, err)
 	}
-	rawUpgraded, err := mem.Get(ctx, kLegacy)
+	rawUpgraded, err := mem.Get(ctx, kBin)
 	if err != nil || !bytes.HasPrefix(rawUpgraded.Data, []byte("FKE2")) {
-		t.Fatalf("upgraded legacy object prefix = %q, want FKE2", rawUpgraded.Data[:min(4, len(rawUpgraded.Data))])
+		t.Fatalf("upgraded object prefix = %q, want FKE2", rawUpgraded.Data[:min(4, len(rawUpgraded.Data))])
 	}
 
 	// Undecryptable watch event must cancel upstream Watch context immediately (BUG-06).

@@ -236,12 +236,30 @@ type TransactionLimiter interface {
 	MaxTransactionChanges() int
 }
 
-// MaxTransactionChanges returns 0 when st does not enforce a transaction limit.
+// MaxTransactionChanges returns the tightest non-zero transaction limit across
+// st and its Unwrapper chain, or 0 when no layer enforces a limit.
 func MaxTransactionChanges(st Store) int {
-	if l, ok := st.(TransactionLimiter); ok {
-		return l.MaxTransactionChanges()
+	limit := 0
+	for range maxUnwrapDepth {
+		if st == nil {
+			break
+		}
+		if l, ok := st.(TransactionLimiter); ok {
+			if n := l.MaxTransactionChanges(); n > 0 && (limit == 0 || n < limit) {
+				limit = n
+			}
+		}
+		u, ok := st.(Unwrapper)
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == st {
+			break
+		}
+		st = next
 	}
-	return 0
+	return limit
 }
 
 // SortObjects orders objects deterministically by Scope, Kind, and Name.

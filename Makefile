@@ -7,8 +7,8 @@ export GOWORK := off
 export GOTOOLCHAIN := local
 
 GO ?= go
-# v0.3.0 establishes a clean baseline (switch to v0.3.0 after tagging).
-BASE ?= none
+# Compare API compatibility against the released v0.3.0 baseline.
+BASE ?= v0.3.0
 API_VERSION ?= next-minor
 API_TARGET ?= all
 API_BASE_POLICY ?=

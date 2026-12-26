@@ -203,7 +203,7 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 		}
 	})
 
-	t.Run("FKO1BinaryFrameLegacyJSONv1CompatAndCanceledContext", func(t *testing.T) {
+	t.Run("FKO1BinaryFrameFailClosedAndCanceledContext", func(t *testing.T) {
 		ctx := t.Context()
 		st, _, prefix := etcdtest.OpenIsolatedStore(t, endpoints, "/fastkit-fko1")
 
@@ -226,19 +226,20 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 			t.Fatalf("FKO1 Get = (%+v, %v)", gotBin, err)
 		}
 
-		// Hand-seed a legacy JSON v1 object directly in etcd and verify Get + ListMeta fallback.
-		legacyRawKey := prefix + "/objects/cfg/acme/legacy"
-		legacyJSON := `{"data":"bGVnYWN5LXYx","labels":{"tier":"old"},"updatedAt":"2026-01-01T00:00:00Z"}`
-		if _, err := st.Client().Put(ctx, legacyRawKey, legacyJSON); err != nil {
+		// Non-FKO1 raw values in etcd must fail closed on both Get and ListMeta.
+		corruptRawKey := prefix + "/objects/cfg/acme/non-fko1"
+		corruptJSON := `{"data":"bGVnYWN5LXYx","labels":{"tier":"old"},"updatedAt":"2026-01-01T00:00:00Z"}`
+		if _, err := st.Client().Put(ctx, corruptRawKey, corruptJSON); err != nil {
 			t.Fatal(err)
 		}
-		gotLegacy, err := st.Get(ctx, objstore.Key{Scope: "acme", Kind: "cfg", Name: "legacy"})
-		if err != nil || string(gotLegacy.Data) != "legacy-v1" || gotLegacy.Labels["tier"] != "old" {
-			t.Fatalf("legacy JSON v1 Get = (%+v, %v)", gotLegacy, err)
+		if _, err := st.Get(ctx, objstore.Key{Scope: "acme", Kind: "cfg", Name: "non-fko1"}); err == nil {
+			t.Fatal("non-FKO1 Get succeeded, want fail-closed error")
 		}
-		metas, err := st.ListMeta(ctx, objstore.Range{Scope: "acme", Kind: "cfg"})
-		if err != nil || len(metas) != 2 {
-			t.Fatalf("ListMeta mixed FKO1+JSONv1 = (%+v, %v)", metas, err)
+		if _, err := st.ListMeta(ctx, objstore.Range{Scope: "acme", Kind: "cfg"}); err == nil {
+			t.Fatal("non-FKO1 ListMeta succeeded, want fail-closed error")
+		}
+		if _, err := st.Client().Delete(ctx, corruptRawKey); err != nil {
+			t.Fatal(err)
 		}
 
 		// Canceled context must preserve context.Canceled rather than misclassifying as ErrConflict.

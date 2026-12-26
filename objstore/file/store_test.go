@@ -99,8 +99,8 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 	}
 	_ = s2.Close()
 
-	// Empty (0-byte) snapshot.json fails closed on reopen.
-	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), nil, 0o600); err != nil {
+	// Empty (0-byte) snapshot.fks fails closed on reopen.
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.fks"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := file.Open(dir, file.Options{}); !errors.Is(err, file.ErrCorruptSnapshot) {
@@ -267,54 +267,63 @@ func TestFileCompactAfterCloseAndOversizedSnapshot(t *testing.T) {
 	}
 }
 
-func TestFileLegacyJSONv1ReadCompatibility(t *testing.T) {
+func TestFileRejectsNonBinaryMagicFailClosed(t *testing.T) {
 	ctx := t.Context()
-	dir := filepath.Join(t.TempDir(), "legacy-v1")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+
+	// Non-FKS1 snapshot file fails closed with ErrCorruptSnapshot.
+	snapDir := filepath.Join(t.TempDir(), "bad-snap")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Seed a legacy JSON v1 snapshot.json and a legacy JSON v1 WAL frame.
 	legacySnap := `{"version":2,"logSeq":2,"objects":[{"Key":{"Scope":"default","Kind":"cfg","Name":"from-snap"},"Data":"c25hcA==","Revision":2}]}`
-	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), []byte(legacySnap), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(snapDir, "snapshot.fks"), []byte(legacySnap), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wlog, err := wal.Open(filepath.Join(dir, "wal"), wal.Options{NextSeq: 3})
+	if _, err := file.Open(snapDir, file.Options{}); !errors.Is(err, file.ErrCorruptSnapshot) {
+		t.Fatalf("non-FKS1 snapshot Open = %v, want ErrCorruptSnapshot", err)
+	}
+
+	// Non-FKM1 WAL payload fails closed with wal.ErrCorrupt.
+	walDir := filepath.Join(t.TempDir(), "bad-wal")
+	if err := os.MkdirAll(walDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wlog, err := wal.Open(filepath.Join(walDir, "wal"), wal.Options{NextSeq: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyMut := `{"v":3,"seq":3,"put":[{"Key":{"Scope":"default","Kind":"cfg","Name":"from-wal"},"Data":"d2Fs","Revision":3}]}`
+	legacyMut := `{"v":1,"seq":1,"put":[{"Key":{"Scope":"default","Kind":"cfg","Name":"from-wal"},"Data":"d2Fs","Revision":1}]}`
 	if _, err := wlog.Append(ctx, []byte(legacyMut), 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := wlog.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := file.Open(walDir, file.Options{}); !errors.Is(err, wal.ErrCorrupt) {
+		t.Fatalf("non-FKM1 WAL Open = %v, want wal.ErrCorrupt", err)
+	}
 
-	s, err := file.Open(dir, file.Options{})
+	// Normal open + compact produces FKS1 binary snapshot.fks.
+	goodDir := filepath.Join(t.TempDir(), "good-bin")
+	s, err := file.Open(goodDir, file.Options{})
 	if err != nil {
-		t.Fatalf("Open legacy v1: %v", err)
+		t.Fatal(err)
 	}
-	o1, err := s.Get(ctx, objstore.Key{Kind: "cfg", Name: "from-snap"})
-	if err != nil || string(o1.Data) != "snap" {
-		t.Fatalf("from-snap = (%+v, %v)", o1, err)
-	}
-	o2, err := s.Get(ctx, objstore.Key{Kind: "cfg", Name: "from-wal"})
-	if err != nil || string(o2.Data) != "wal" {
-		t.Fatalf("from-wal = (%+v, %v)", o2, err)
+	if _, err := s.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "ok"}, Data: []byte("bin")}); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.Compact(); err != nil {
-		t.Fatalf("Compact after legacy load: %v", err)
+		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	raw, err := os.ReadFile(filepath.Join(dir, "snapshot.json"))
+	raw, err := os.ReadFile(filepath.Join(goodDir, "snapshot.fks"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.HasPrefix(raw, []byte("FKS1")) {
-		t.Fatalf("compacted snapshot header = %q, want FKS1 binary format", raw[:min(4, len(raw))])
+		t.Fatalf("compacted snapshot.fks header = %q, want FKS1", raw[:min(4, len(raw))])
 	}
 }
 

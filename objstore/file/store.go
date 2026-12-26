@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	snapshotFileName     = "snapshot.json"
+	snapshotFileName     = "snapshot.fks"
 	walSubDirName        = "wal"
 	flagMutation         = uint16(1)
 	defaultCompactOps    = 256
@@ -31,9 +31,9 @@ const (
 )
 
 var (
-	// ErrMissingDir is returned when Open is called with an empty or relative path.
+	// ErrMissingDir is returned when Open/OpenReadOnly/HasState is called with an empty or relative path.
 	ErrMissingDir = errors.New("objstore/file: absolute private directory required")
-	// ErrCorruptSnapshot is returned when snapshot.json is empty, oversized, or unreadable.
+	// ErrCorruptSnapshot is returned when snapshot.fks is empty, oversized, or unreadable.
 	ErrCorruptSnapshot = errors.New("objstore/file: corrupt snapshot")
 )
 
@@ -47,7 +47,7 @@ type Options struct {
 	CompactBytes int64
 	// WALSegmentMaxBytes bounds individual WAL segment size (default 16 MiB).
 	WALSegmentMaxBytes int64
-	// MaxSnapshotBytes bounds snapshot.json size on Open (default 128 MiB).
+	// MaxSnapshotBytes bounds snapshot.fks size on Open (default 128 MiB).
 	MaxSnapshotBytes int64
 	// WatchBuffer sets per-watcher channel capacity (default 1024).
 	WatchBuffer int
@@ -97,17 +97,28 @@ var (
 	_ objstore.ResumeWatcher = (*Store)(nil)
 )
 
-// Open exclusively owns dir until Close. dir must be an absolute non-symlink
-// directory (created with mode 0700 if absent). Pass Options{} for defaults.
-func Open(dir string, opts Options) (*Store, error) {
+func validateStoreDir(dir string) (string, error) {
 	if !filepath.IsAbs(dir) {
-		return nil, ErrMissingDir
+		return "", ErrMissingDir
 	}
 	cleaned := filepath.Clean(dir)
 	if cleaned == filepath.Dir(cleaned) {
-		return nil, ErrMissingDir
+		return "", ErrMissingDir
 	}
-	root, resolved, err := fsx.OpenPrivateRoot(cleaned, fsx.PrivateRootOptions{Create: true})
+	return cleaned, nil
+}
+
+// Open exclusively owns dir until Close. dir must be an absolute non-symlink
+// directory (created with mode 0700 if absent). Pass Options{} for defaults.
+func Open(dir string, opts Options) (*Store, error) {
+	cleaned, err := validateStoreDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	root, resolved, err := fsx.OpenPrivateRoot(cleaned, fsx.PrivateRootOptions{
+		Create: true,
+		Owner:  fsx.OwnerCurrentUser,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -323,22 +334,35 @@ func (s *Store) cleanStaleTempFilesLocked() {
 }
 
 func (s *Store) loadSnapshotLocked() (memengine.Snapshot, error) {
-	raw, err := fsx.ReadRegularAt(s.root, snapshotFileName, fsx.ReadPolicy{
-		MaxBytes:        s.maxSnapshotBytes,
+	snap, _, err := readSnapshotAt(s.root, s.maxSnapshotBytes, fsx.OwnerCurrentUser)
+	return snap, err
+}
+
+func readSnapshotAt(root *os.Root, maxBytes int64, owner fsx.OwnerPolicy) (memengine.Snapshot, os.FileInfo, error) {
+	info, statErr := root.Lstat(snapshotFileName)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return memengine.Snapshot{}, nil, nil
+	}
+	if statErr != nil {
+		return memengine.Snapshot{}, nil, fmt.Errorf("%w: %v", ErrCorruptSnapshot, statErr)
+	}
+	raw, err := fsx.ReadRegularAt(root, snapshotFileName, fsx.ReadPolicy{
+		MaxBytes:        maxBytes,
 		Permissions:     fsx.OwnerOnly,
+		Owner:           owner,
 		RequireNonEmpty: true,
 	})
 	if errors.Is(err, fs.ErrNotExist) {
-		return memengine.Snapshot{}, nil
+		return memengine.Snapshot{}, nil, nil
 	}
 	if err != nil {
-		return memengine.Snapshot{}, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
+		return memengine.Snapshot{}, nil, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
 	snap, err := decodeSnapshot(raw)
 	if err != nil {
-		return memengine.Snapshot{}, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
+		return memengine.Snapshot{}, nil, fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
-	return snap, nil
+	return snap, info, nil
 }
 
 func (s *Store) persistLocked(mut memengine.Mutation, _ func() memengine.Snapshot) error {

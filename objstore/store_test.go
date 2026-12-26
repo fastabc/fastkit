@@ -171,7 +171,13 @@ func TestKeyLeaseValidationAndSupportsResumeWatch(t *testing.T) {
 	if SupportsResumeWatch(nil) || SupportsResumeWatch(stubStore{}) {
 		t.Fatal("SupportsResumeWatch unexpectedly true")
 	}
-	if !SupportsResumeWatch(resumeStubStore{}) || !SupportsResumeWatch(&wrapStore{inner: resumeStubStore{}}) {
-		t.Fatal("SupportsResumeWatch failed to detect ResumeWatcher through Unwrapper")
+	if !SupportsResumeWatch(resumeStubStore{}) || !SupportsResumeWatch(NewReadOnly(resumeStubStore{})) {
+		t.Fatal("SupportsResumeWatch failed to detect ResumeWatcher through ResumeWatcher wrapper")
+	}
+	if SupportsResumeWatch(&wrapStore{inner: resumeStubStore{}}) {
+		t.Fatal("SupportsResumeWatch returned true for Unwrapper not implementing ResumeWatcher")
+	}
+	if SupportsResumeWatch(NewReadOnly(stubStore{})) {
+		t.Fatal("SupportsResumeWatch returned true when leaf store lacks ResumeWatcher")
 	}
 }

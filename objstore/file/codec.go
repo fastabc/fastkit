@@ -91,62 +91,55 @@ func encodeMutation(mut memengine.Mutation) ([]byte, error) {
 }
 
 func decodeMutation(raw []byte) (memengine.Mutation, error) {
-	if len(raw) >= 4 && bytes.Equal(raw[:4], mutationMagic[:]) {
-		if len(raw) < 8 {
-			return memengine.Mutation{}, errors.New("truncated binary mutation header")
-		}
-		metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-		if 8+metaLen > len(raw) {
-			return memengine.Mutation{}, errors.New("truncated binary mutation metadata")
-		}
-		var meta binaryMutationMeta
-		if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
-			return memengine.Mutation{}, err
-		}
-		mut := memengine.Mutation{
-			Version:           meta.Version,
-			LogSeq:            meta.LogSeq,
-			DeleteObjects:     meta.DeleteObjects,
-			PutLease:          meta.PutLease,
-			DeleteLease:       meta.DeleteLease,
-			PutObjectLease:    meta.PutObjectLease,
-			DeleteObjectLease: meta.DeleteObjectLease,
-		}
-		off := 8 + metaLen
-		if len(meta.PutObjects) > 0 {
-			mut.PutObjects = make([]objstore.Object, len(meta.PutObjects))
-			for i, hdr := range meta.PutObjects {
-				if off+4 > len(raw) {
-					return memengine.Mutation{}, errors.New("truncated binary mutation object length")
-				}
-				dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
-				off += 4
-				if off+dLen > len(raw) {
-					return memengine.Mutation{}, errors.New("truncated binary mutation object data")
-				}
-				var data []byte
-				if dLen > 0 {
-					data = append([]byte(nil), raw[off:off+dLen]...)
-				}
-				off += dLen
-				mut.PutObjects[i] = objstore.Object{
-					Key:       hdr.Key,
-					Revision:  hdr.Revision,
-					UpdatedAt: hdr.UpdatedAt,
-					Data:      data,
-					Labels:    hdr.Labels,
-					Lease:     hdr.Lease,
-				}
+	if len(raw) < 8 || !bytes.Equal(raw[:4], mutationMagic[:]) {
+		return memengine.Mutation{}, errors.New("invalid binary mutation magic")
+	}
+	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
+	if 8+metaLen > len(raw) {
+		return memengine.Mutation{}, errors.New("truncated binary mutation metadata")
+	}
+	var meta binaryMutationMeta
+	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
+		return memengine.Mutation{}, err
+	}
+	mut := memengine.Mutation{
+		Version:           meta.Version,
+		LogSeq:            meta.LogSeq,
+		DeleteObjects:     meta.DeleteObjects,
+		PutLease:          meta.PutLease,
+		DeleteLease:       meta.DeleteLease,
+		PutObjectLease:    meta.PutObjectLease,
+		DeleteObjectLease: meta.DeleteObjectLease,
+	}
+	off := 8 + metaLen
+	if len(meta.PutObjects) > 0 {
+		mut.PutObjects = make([]objstore.Object, len(meta.PutObjects))
+		for i, hdr := range meta.PutObjects {
+			if off+4 > len(raw) {
+				return memengine.Mutation{}, errors.New("truncated binary mutation object length")
+			}
+			dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			off += 4
+			if off+dLen > len(raw) {
+				return memengine.Mutation{}, errors.New("truncated binary mutation object data")
+			}
+			var data []byte
+			if dLen > 0 {
+				data = append([]byte(nil), raw[off:off+dLen]...)
+			}
+			off += dLen
+			mut.PutObjects[i] = objstore.Object{
+				Key:       hdr.Key,
+				Revision:  hdr.Revision,
+				UpdatedAt: hdr.UpdatedAt,
+				Data:      data,
+				Labels:    hdr.Labels,
+				Lease:     hdr.Lease,
 			}
 		}
-		if off != len(raw) {
-			return memengine.Mutation{}, fmt.Errorf("trailing %d bytes in binary mutation", len(raw)-off)
-		}
-		return mut, nil
 	}
-	var mut memengine.Mutation
-	if err := json.Unmarshal(raw, &mut); err != nil {
-		return memengine.Mutation{}, err
+	if off != len(raw) {
+		return memengine.Mutation{}, fmt.Errorf("trailing %d bytes in binary mutation", len(raw)-off)
 	}
 	return mut, nil
 }
@@ -194,59 +187,52 @@ func encodeSnapshot(snap memengine.Snapshot) ([]byte, error) {
 }
 
 func decodeSnapshot(raw []byte) (memengine.Snapshot, error) {
-	if len(raw) >= 4 && bytes.Equal(raw[:4], snapshotMagic[:]) {
-		if len(raw) < 8 {
-			return memengine.Snapshot{}, errors.New("truncated binary snapshot header")
-		}
-		metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-		if 8+metaLen > len(raw) {
-			return memengine.Snapshot{}, errors.New("truncated binary snapshot metadata")
-		}
-		var meta binarySnapshotMeta
-		if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
-			return memengine.Snapshot{}, err
-		}
-		snap := memengine.Snapshot{
-			Version:      meta.Version,
-			LogSeq:       meta.LogSeq,
-			Leases:       meta.Leases,
-			ObjectLeases: meta.ObjectLeases,
-		}
-		off := 8 + metaLen
-		if len(meta.Objects) > 0 {
-			snap.Objects = make([]objstore.Object, len(meta.Objects))
-			for i, hdr := range meta.Objects {
-				if off+4 > len(raw) {
-					return memengine.Snapshot{}, errors.New("truncated binary snapshot object length")
-				}
-				dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
-				off += 4
-				if off+dLen > len(raw) {
-					return memengine.Snapshot{}, errors.New("truncated binary snapshot object data")
-				}
-				var data []byte
-				if dLen > 0 {
-					data = append([]byte(nil), raw[off:off+dLen]...)
-				}
-				off += dLen
-				snap.Objects[i] = objstore.Object{
-					Key:       hdr.Key,
-					Revision:  hdr.Revision,
-					UpdatedAt: hdr.UpdatedAt,
-					Data:      data,
-					Labels:    hdr.Labels,
-					Lease:     hdr.Lease,
-				}
+	if len(raw) < 8 || !bytes.Equal(raw[:4], snapshotMagic[:]) {
+		return memengine.Snapshot{}, errors.New("invalid binary snapshot magic")
+	}
+	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
+	if 8+metaLen > len(raw) {
+		return memengine.Snapshot{}, errors.New("truncated binary snapshot metadata")
+	}
+	var meta binarySnapshotMeta
+	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
+		return memengine.Snapshot{}, err
+	}
+	snap := memengine.Snapshot{
+		Version:      meta.Version,
+		LogSeq:       meta.LogSeq,
+		Leases:       meta.Leases,
+		ObjectLeases: meta.ObjectLeases,
+	}
+	off := 8 + metaLen
+	if len(meta.Objects) > 0 {
+		snap.Objects = make([]objstore.Object, len(meta.Objects))
+		for i, hdr := range meta.Objects {
+			if off+4 > len(raw) {
+				return memengine.Snapshot{}, errors.New("truncated binary snapshot object length")
+			}
+			dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			off += 4
+			if off+dLen > len(raw) {
+				return memengine.Snapshot{}, errors.New("truncated binary snapshot object data")
+			}
+			var data []byte
+			if dLen > 0 {
+				data = append([]byte(nil), raw[off:off+dLen]...)
+			}
+			off += dLen
+			snap.Objects[i] = objstore.Object{
+				Key:       hdr.Key,
+				Revision:  hdr.Revision,
+				UpdatedAt: hdr.UpdatedAt,
+				Data:      data,
+				Labels:    hdr.Labels,
+				Lease:     hdr.Lease,
 			}
 		}
-		if off != len(raw) {
-			return memengine.Snapshot{}, fmt.Errorf("trailing %d bytes in binary snapshot", len(raw)-off)
-		}
-		return snap, nil
 	}
-	var snap memengine.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return memengine.Snapshot{}, err
+	if off != len(raw) {
+		return memengine.Snapshot{}, fmt.Errorf("trailing %d bytes in binary snapshot", len(raw)-off)
 	}
 	return snap, nil
 }

@@ -87,13 +87,23 @@ type Unwrapper interface {
 const maxUnwrapDepth = 32
 
 // LeaseStoreOf inspects st and any wrapped Store chain via Unwrapper to find
-// an underlying LeaseStore implementation.
+// an underlying LeaseStore implementation. When any layer in the chain is
+// read-only (see NewReadOnly / IsReadOnly), the returned LeaseStore permits
+// GetLease for read-only inspection while rejecting AcquireLease, RenewLease,
+// and ReleaseLease with ErrReadOnly.
 func LeaseStoreOf(st Store) (LeaseStore, bool) {
+	readOnly := false
 	for range maxUnwrapDepth {
 		if st == nil {
 			return nil, false
 		}
+		if m, ok := st.(readOnlyMarker); ok && m.isReadOnly() {
+			readOnly = true
+		}
 		if ls, ok := st.(LeaseStore); ok {
+			if readOnly {
+				return wrapReadOnlyLeaseStore(ls), true
+			}
 			return ls, true
 		}
 		u, ok := st.(Unwrapper)

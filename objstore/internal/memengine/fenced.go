@@ -19,9 +19,13 @@ type fencedEngine struct {
 }
 
 var (
-	_ objstore.Store      = fencedEngine{}
-	_ objstore.MetaLister = fencedEngine{}
+	_ objstore.Store         = fencedEngine{}
+	_ objstore.MetaLister    = fencedEngine{}
+	_ objstore.ResumeWatcher = fencedEngine{}
+	_ objstore.Unwrapper     = fencedEngine{}
 )
+
+func (f fencedEngine) Unwrap() objstore.Store { return f.Engine }
 
 func (e *Engine) checkFenceLocked(token objstore.FenceToken, now time.Time) error {
 	if token.Name == "" || token.Holder == "" {
