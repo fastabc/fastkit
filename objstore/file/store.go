@@ -66,6 +66,7 @@ type Options struct {
 // snapshot checkpoint paired with an incremental fastkit/wal delta log.
 type Store struct {
 	*memengine.Engine
+	pipeline         *writePipeline
 	dir              string
 	root             *os.Root
 	lock             *fsx.Lock
@@ -141,11 +142,13 @@ func Open(dir string, opts Options) (*Store, error) {
 		stopCompact:      make(chan struct{}),
 		compactDone:      make(chan struct{}),
 	}
+	s.pipeline = newWritePipeline(s)
 	s.Engine = memengine.New(memengine.Options{
-		Persist:      s.persistLocked,
-		Warn:         cfg.Warn,
-		WatchBuffer:  cfg.WatchBuffer,
-		WatchHistory: cfg.WatchHistory,
+		Persist:         s.persistLocked,
+		BeforeWriteLock: s.pipeline.lockCommit,
+		Warn:            cfg.Warn,
+		WatchBuffer:     cfg.WatchBuffer,
+		WatchHistory:    cfg.WatchHistory,
 	})
 
 	s.cleanStaleTempFilesLocked()
@@ -255,9 +258,12 @@ func (s *Store) Close() error {
 	}
 	s.stopOnce.Do(func() { close(s.stopCompact) })
 	<-s.compactDone
+	s.pipeline.closeAndDrain()
 
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
+	s.pipeline.commitMu.Lock()
+	defer s.pipeline.commitMu.Unlock()
 
 	return s.Engine.Close(func(snap memengine.Snapshot) error {
 		s.closed = true

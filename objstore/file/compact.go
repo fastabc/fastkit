@@ -35,21 +35,26 @@ func (s *Store) triggerBackgroundCompact() {
 	}
 }
 
-// compactBackground takes a microsecond snapshot + WAL Rotate under Engine lock,
-// then encodes, fsyncs, and atomically renames snapshot.json completely lock-free,
+// compactBackground takes a microsecond snapshot under Engine lock and rotates
+// the WAL under commitMu (never blocking concurrent reads on disk I/O), then
+// encodes, fsyncs, and atomically renames snapshot.json completely lock-free,
 // and finally reclaims covered WAL segments via TruncateBefore(cutSeq).
 func (s *Store) compactBackground() error {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
 
+	s.pipeline.commitMu.Lock()
 	s.Engine.Lock()
 	if s.closed || s.log == nil || s.root == nil {
 		s.Engine.Unlock()
+		s.pipeline.commitMu.Unlock()
 		return os.ErrClosed
 	}
 	snap := s.Engine.SnapshotLocked()
+	s.Engine.Unlock()
+
 	if err := s.log.Rotate(); err != nil {
-		s.Engine.Unlock()
+		s.pipeline.commitMu.Unlock()
 		if errors.Is(err, wal.ErrCommitUncertain) {
 			s.walUncertain.Store(true)
 			return errors.Join(objstore.ErrCommitUncertain, err)
@@ -59,7 +64,7 @@ func (s *Store) compactBackground() error {
 	cutSeq := s.log.LastSeq() + 1
 	opsBefore := s.walOps.Load()
 	bytesBefore := s.walBytes.Load()
-	s.Engine.Unlock()
+	s.pipeline.commitMu.Unlock()
 
 	if err := s.writeSnapshotAtomic(snap); err != nil {
 		return err
