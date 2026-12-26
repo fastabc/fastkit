@@ -7,10 +7,11 @@ export GOWORK := off
 export GOTOOLCHAIN := local
 
 GO ?= go
-BASE ?= v0.2.0
+# v0.3.0 establishes a clean baseline (switch to v0.3.0 after tagging).
+BASE ?= none
 API_VERSION ?= next-minor
-API_TARGET ?= $(if $(filter v0.2.0,$(BASE)),.,all)
-API_BASE_POLICY ?= $(if $(filter v0.2.0,$(BASE)),tools/release-policy.v0.2.0.json)
+API_TARGET ?= all
+API_BASE_POLICY ?=
 API_PREFETCH ?= 0
 API_SKIP_PIN_ONLY ?= 0
 API_JOBS ?= 0
@@ -29,7 +30,7 @@ MODULES ?=
 CROSS_TARGETS ?= linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64
 SUBMODULES := $(patsubst %/go.mod,%,$(wildcard */go.mod */*/go.mod))
 
-.PHONY: help check-root-deps check-submodule-deps deps-check vet-all test-root test-submodules test-all \
+.PHONY: help check-root-deps check-submodule-deps deps-check purity-check vet-all test-root test-submodules test-all \
         lint fmt-check docs-check tidy tidy-check tools-check test-tools check \
         bench bench-guard vulnerabilities check-platforms module-matrix api-check \
         release-check fastrelease-check fastrelease-plan fastrelease-status \
@@ -52,6 +53,9 @@ check-submodule-deps:
 
 deps-check:
 	GO="$(GO)" python3 -B tools/fk.py repo deps
+
+purity-check:
+	python3 -B tools/fk.py repo purity
 
 # Cross-compilation is not cross-platform test execution.
 check-platforms:
@@ -90,7 +94,7 @@ tidy:
 tidy-check:
 	GO="$(GO)" python3 -B tools/fk.py modules tidy-check $(MODULES)
 
-check: fmt-check deps-check docs-check tidy-check test-tools
+check: fmt-check deps-check purity-check docs-check tidy-check test-tools
 
 bench:
 	"$(GO)" test -mod=readonly -run '^$$' -bench . -benchmem ./...

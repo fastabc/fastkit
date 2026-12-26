@@ -36,6 +36,9 @@ BENCH_PATTERN = "^(" + "|".join(REQUIRED_BENCHMARKS) + ")$"
 BENCH_LINE_RE = re.compile(
     r"^(" + "|".join(REQUIRED_BENCHMARKS) + r")(?:/[^\s]+)?(?:-[0-9]+)?$"
 )
+HOST_PURITY_RE = re.compile(
+    r"(?i)\b(?:fastmesh|fastcert|fastiam|fastdash|fastgate|fastworkq|fastconf|fastui|fastwan|fastpool|fd_mod_[a-z0-9_]*)\b"
+)
 
 
 def go_bin():
@@ -308,8 +311,28 @@ def repo(action, *args):
         run("sh", str(ROOT / "tools/check-deps.sh"), "sysprobe", env=env)
         if (ROOT / "objstore/etcd/go.mod").is_file():
             run("sh", str(ROOT / "tools/check-deps.sh"), "etcd", env=env)
+    elif action == "purity":
+        names = (
+            subprocess.check_output(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.go"]
+            )
+            .decode()
+            .split("\0")
+        )
+        violations = []
+        for name in names:
+            if not name:
+                continue
+            path = ROOT / name
+            if not path.is_file():
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if HOST_PURITY_RE.search(line):
+                    violations.append(f"{name}:{lineno}: {line.strip()}")
+        if violations:
+            raise SystemExit("Host-specific references found in Go sources:\n" + "\n".join(violations))
     else:
-        raise ValueError("expected repo deps|fmt")
+        raise ValueError("expected repo deps|fmt|purity")
 
 
 def bench_guard():

@@ -51,4 +51,7 @@ func TestOptionalEtcdSubmoduleConsumer(t *testing.T) {
 	if ls, ok := objstore.LeaseStoreOf(enc); !ok || ls != st {
 		t.Fatalf("LeaseStoreOf(enc) = (%v, %v), want st", ls, ok)
 	}
+	if !objstore.SupportsResumeWatch(st) || !objstore.SupportsResumeWatch(enc) {
+		t.Fatal("SupportsResumeWatch(etcd) returned false")
+	}
 }

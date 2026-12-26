@@ -98,7 +98,6 @@ class RepoFixture(unittest.TestCase):
             "tools/doc_links.py",
             "tools/check-deps.sh",
             "tools/release-policy.json",
-            "tools/release-policy.v0.2.0.json",
         ):
             shutil.copy2(ROOT / name, self.repo / name)
         self.env = dict(
@@ -275,27 +274,32 @@ class CommandsTest(RepoFixture):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")
         self.env.update(FASTRELEASE=str(tool))
 
-        # Default v0.2.0 baseline selects historical fixture policy and root target.
-        default_args = json.loads(self.invoke("make", "-s", "api-check"))
-        self.assertEqual(default_args[0], "api-check")
-        self.assertEqual(default_args[default_args.index("--base") + 1], "v0.2.0")
-        self.assertEqual(default_args[default_args.index("--version") + 1], "next-minor")
-        self.assertEqual(default_args[default_args.index("--target") + 1], ".")
-        self.assertEqual(default_args[default_args.index("--base-policy") + 1], "tools/release-policy.v0.2.0.json")
-        self.assertIn("--trust-source", default_args)
-        self.assertIn("--tool-network", default_args)
-        self.assertNotIn("--skip-pin-only", default_args)
+        # Default v0.3.0 clean baseline skips api-check until v0.3.0 is tagged.
+        skipped = self.invoke("make", "-s", "api-check")
+        self.assertIn("BASE=none", skipped)
 
-        # Prefetch on v0.2.0 avoids passing --base without base-policy support while warming target externals.
-        v020_prefetched = [
+        # Explicit API_BASE_POLICY passes --base-policy and omits --base on prefetch.
+        custom_policy_prefetched = [
             json.loads(line)
-            for line in self.invoke("make", "-s", "api-check", API_PREFETCH="1").splitlines()
+            for line in self.invoke(
+                "make",
+                "-s",
+                "api-check",
+                BASE="v0.3.0",
+                API_TARGET=".",
+                API_BASE_POLICY="tools/custom-base-policy.json",
+                API_PREFETCH="1",
+            ).splitlines()
         ]
-        self.assertEqual([cmd[0] for cmd in v020_prefetched], ["prefetch", "api-check"])
-        self.assertNotIn("--base", v020_prefetched[0])
-        self.assertEqual(v020_prefetched[0][v020_prefetched[0].index("--target") + 1], ".")
+        self.assertEqual([cmd[0] for cmd in custom_policy_prefetched], ["prefetch", "api-check"])
+        self.assertNotIn("--base", custom_policy_prefetched[0])
+        self.assertEqual(custom_policy_prefetched[0][custom_policy_prefetched[0].index("--target") + 1], ".")
+        custom_api = custom_policy_prefetched[1]
+        self.assertEqual(custom_api[custom_api.index("--base-policy") + 1], "tools/custom-base-policy.json")
+        self.assertIn("--trust-source", custom_api)
+        self.assertIn("--tool-network", custom_api)
 
-        # Post-v0.2.0 baselines drop historical base-policy and prefetch baseline + candidate.
+        # Standard v0.3.0+ baselines prefetch baseline + candidate and check all modules.
         future_prefetched = [
             json.loads(line)
             for line in self.invoke(
@@ -325,8 +329,12 @@ class CommandsTest(RepoFixture):
         self.assertEqual(api[api.index("--apidiff") + 1], "/tmp/pinned-apidiff")
         self.assertNotIn("--tool-network", api)
 
-        skipped = self.invoke("make", "-s", "api-check", BASE="none")
-        self.assertIn("BASE=none", skipped)
+    def test_repo_purity(self):
+        self.write("clean.go", "package example\n// generic library code\n")
+        self.cli("repo", "purity")
+        self.write("leaky.go", "package example\n// leaked fastdash host mention\n")
+        err = self.cli("repo", "purity", code=1)
+        self.assertIn("leaky.go:2:", err)
 
     def test_bench_guard(self):
         self.stub(

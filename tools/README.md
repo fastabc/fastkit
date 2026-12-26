@@ -32,11 +32,12 @@ when verifying offline gates against a warmed module cache.
 | `make lint` | Run Makefile-pinned `golangci-lint` across all discovered Go modules using [`.golangci.yml`](../.golangci.yml) |
 | `make fmt-check` | Verify `gofmt` and `golangci-lint fmt` across all tracked and unignored Go files |
 | `make deps-check` | Verify module paths and exact root/submodule dependency graphs |
+| `make purity-check` | Verify tracked Go sources contain zero host-application references |
 | `make docs-check` | Validate local file links and heading anchors in repository Markdown via `tools/doc_links.py` |
 | `make tidy` / `make tidy-check` | Run `go mod tidy` / read-only `go mod tidy -diff` across all discovered modules |
 | `make test-tools` | Run isolated tooling and Makefile flag regression tests (`tools/tests/test_tools.py`) |
 | `make tools-check` | Compile Python tools in memory, syntax-check `tools/*.sh`, and run `actionlint` |
-| `make check` | Run `fmt-check`, `deps-check`, `docs-check`, `tidy-check`, and `test-tools` |
+| `make check` | Run `fmt-check`, `deps-check`, `purity-check`, `docs-check`, `tidy-check`, and `test-tools` |
 | `make vulnerabilities` | Scan every module independently with pinned `govulncheck` |
 | `make module-matrix` | Print module inventory and declared Go floors via `fastrelease modules` |
 | `make fastrelease-check` | Read-only manifest check (`RELEASE_CHECK=1` for strict, `PUBLISHED=1` for local tags) |
@@ -93,11 +94,9 @@ composite action with an independently pinned Linux `amd64` archive SHA-256:
   verifies the `evidence_sha256` digest, and qualifies all matching SDKs offline
   with `GOPROXY=off`.
 - **API compatibility (`api-check`)**: runs as an independent parallel job on Go
-  `1.27.5` via `make api-check API_PREFETCH=1`. Against `BASE=v0.2.0`,
-  [release-policy.v0.2.0.json](release-policy.v0.2.0.json) supplies the historical
-  `scripts/testdata/` fixture paths and `API_TARGET` defaults to `.` (because
-  `automem/sysprobe` has not yet been tagged). Once a newer root tag with
-  `tools/testdata/` becomes `BASE`, `API_BASE_POLICY` becomes empty automatically.
+  `1.27.5` via `make api-check API_PREFETCH=1`. While `v0.3.0` is establishing a
+  clean baseline before tagging, `BASE` defaults to `none` (skipping diff). Switch
+  default `BASE` to `v0.3.0` once tagged.
 
 See [release qualification](../docs/releasing.md) for the complete release procedure.
 

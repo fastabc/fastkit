@@ -15,11 +15,13 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/fastabc/fastkit/automem"
 	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/httpx"
 	"github.com/fastabc/fastkit/httpx/spa"
 	"github.com/fastabc/fastkit/jsonx"
+	"github.com/fastabc/fastkit/lifecycle"
 	"github.com/fastabc/fastkit/netx"
 	"github.com/fastabc/fastkit/objstore"
 	"github.com/fastabc/fastkit/objstore/encrypted"
@@ -200,6 +202,44 @@ func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
 	if bytes.Contains(stored.Data, []byte("private-key-material")) {
 		t.Fatal("plaintext leaked into raw file store")
 	}
+	if !objstore.SupportsResumeWatch(enc) {
+		t.Fatal("SupportsResumeWatch(enc) returned false")
+	}
+	rep, err := enc.RekeyWithReport(ctx, objstore.Range{Kind: "secret"}, encrypted.RekeyOptions{})
+	check(t, err)
+	if rep.Scanned != 1 || rep.Rekeyed != 0 {
+		t.Fatalf("unexpected RekeyWithReport: %+v", rep)
+	}
+	check(t, enc.Close())
+
+	// Exercise v0.3.0 unified httpx.DecodeJSON, fsx.OpenPrivateRoot, CachedKeyRing, Gate, and TwoPhase.Close.
+	privRoot, _, err := fsx.OpenPrivateRoot(filepath.Join(t.TempDir(), "priv"), fsx.PrivateRootOptions{Create: true})
+	check(t, err)
+	check(t, privRoot.Close())
+
+	cached, err := cryptox.NewCachedKeyRing(derived, time.Minute)
+	check(t, err)
+	defer cached.Close()
+	if _, _, err := cached.Active(ctx); err != nil {
+		t.Fatalf("CachedKeyRing.Active: %v", err)
+	}
+
+	var decoded struct {
+		A int `json:"a"`
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1,"a":2}`))
+	if err := httpx.DecodeJSON(httptest.NewRecorder(), req, 1024, &decoded); !errors.Is(err, httpx.ErrInvalidJSON) {
+		t.Fatalf("DecodeJSON duplicate key = %v, want ErrInvalidJSON", err)
+	}
+
+	gate := automem.NewGate(2, nil)
+	check(t, gate.Admit())
+	gate.Release()
+
+	tp := lifecycle.NewTwoPhase[int](nil, nil, nil)
+	v := 1
+	tp.Publish(&v, time.Second)
+	check(t, tp.Close(ctx))
 }
 
 func check(t *testing.T, err error) {
