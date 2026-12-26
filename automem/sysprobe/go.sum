@@ -1,4 +1,4 @@
-github.com/fastabc/fastkit v0.3.1 h1:NKPOutfqj9l6Eiusqw0nCzdR00x+wfVikxvJ4rYvcpg=
-github.com/fastabc/fastkit v0.3.1/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
+github.com/fastabc/fastkit v0.3.2 h1:q6evrxlXb6uazAhZmIece8hWXxy1OQZwhL0QWFZIOQ8=
+github.com/fastabc/fastkit v0.3.2/go.mod h1:F1nXxo0kLKY2A9J5jXUOxckqTHCZkh8J1WG9mSzOkr4=
 golang.org/x/sys v0.45.0 h1:dO4czNzziLiiXplLQgBCEpCvXQ3dnkn0SdaZSYdQ+FY=
 golang.org/x/sys v0.45.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
