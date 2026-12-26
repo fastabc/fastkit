@@ -99,7 +99,7 @@ func (s *Store) subtractWALCounters(ops, bytes int64) {
 }
 
 func (s *Store) writeSnapshotAtomic(next memengine.Snapshot) error {
-	encoded, err := encodeSnapshot(next)
+	encoded, err := encodeSnapshot(next, s.maxSnapshotBytes)
 	if err != nil {
 		return err
 	}

@@ -15,14 +15,8 @@ func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, erro
 	if name == "" {
 		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
 	}
-	resp, err := s.client.Get(ctx, s.leaseKey(name))
-	if err != nil {
-		return objstore.Lease{}, err
-	}
-	if len(resp.Kvs) == 0 {
-		return objstore.Lease{}, objstore.ErrNotFound
-	}
-	return decodeLeaseValue(resp.Kvs[0].Value)
+	current, err := s.readLease(ctx, s.leaseKey(name))
+	return current.Lease, err
 }
 
 // AcquireLease implements objstore.LeaseStore. Ownership expiry is strictly
@@ -33,24 +27,35 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 	}
 	now := req.EffectiveTime()
 	key := s.leaseKey(req.Name)
-	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
+	current, err := s.readLease(ctx, key)
 	if err != nil && !errors.Is(err, objstore.ErrNotFound) {
 		return objstore.Lease{}, false, err
 	}
 	if err == nil && current.Holder != req.Holder {
-		return current, false, nil
+		return current.Lease, false, nil
 	}
-	oldToken := current.Token
 
 	grant, err := s.client.Grant(ctx, ttlSeconds(req.TTL))
 	if err != nil {
+		return objstore.Lease{}, false, err
+	}
+	// Native lease IDs are unique, but not ordered across cluster members.
+	// Reserve an MVCC revision for this attempt. Comparing the reservation
+	// at commit prevents an older, delayed acquisition from succeeding even if
+	// an intervening holder acquired and released the same (now absent) key.
+	// The marker belongs to the grant: release, expiry and failed attempts
+	// leave no permanent counter or tombstone in the application's keyspace.
+	reservationKey := s.prefix + "/lease-reservations/" + escape(req.Name)
+	reserved, err := s.client.Put(ctx, reservationKey, "", clientv3.WithLease(grant.ID))
+	if err != nil {
+		_, _ = s.client.Revoke(ctx, grant.ID)
 		return objstore.Lease{}, false, err
 	}
 	next := objstore.Lease{
 		Name:      req.Name,
 		Holder:    req.Holder,
 		Metadata:  req.Metadata,
-		Token:     int64(grant.ID),
+		Token:     reserved.Header.Revision,
 		ExpiresAt: now.Add(req.TTL),
 		UpdatedAt: now,
 	}
@@ -61,10 +66,10 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 	}
 	fenceKey := s.leaseFenceKey(req.Name)
 	cmp := clientv3.Compare(clientv3.CreateRevision(key), "=", 0)
-	if modRevision != 0 {
-		cmp = clientv3.Compare(clientv3.ModRevision(key), "=", modRevision)
+	if current.revision != 0 {
+		cmp = clientv3.Compare(clientv3.ModRevision(key), "=", current.revision)
 	}
-	txn, err := s.client.Txn(ctx).If(cmp).Then(
+	txn, err := s.client.Txn(ctx).If(cmp, clientv3.Compare(clientv3.ModRevision(reservationKey), "=", next.Token)).Then(
 		clientv3.OpPut(key, string(value), clientv3.WithLease(grant.ID)),
 		clientv3.OpPut(fenceKey, leaseFenceValue(next.Holder, next.Token), clientv3.WithLease(grant.ID)),
 	).Commit()
@@ -76,8 +81,8 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 		_, _ = s.client.Revoke(ctx, grant.ID)
 		return objstore.Lease{}, false, objstore.ErrConflict
 	}
-	if oldToken != 0 && oldToken != next.Token {
-		_, _ = s.client.Revoke(ctx, clientv3.LeaseID(oldToken))
+	if current.nativeID != 0 && current.nativeID != grant.ID {
+		_, _ = s.client.Revoke(ctx, current.nativeID)
 	}
 	return next, true, nil
 }
@@ -89,36 +94,36 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 	}
 	now := req.EffectiveTime()
 	key := s.leaseKey(req.Name)
-	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
+	current, err := s.readLease(ctx, key)
 	if err != nil {
 		return objstore.Lease{}, false, err
 	}
 	if current.Holder != req.Holder || current.Token != req.Token {
-		return current, false, nil
+		return current.Lease, false, nil
 	}
-	ka, err := s.client.KeepAliveOnce(ctx, clientv3.LeaseID(req.Token))
+	ka, err := s.client.KeepAliveOnce(ctx, current.nativeID)
 	if isEtcdLeaseNotFound(err) {
-		return current, false, nil
+		return current.Lease, false, nil
 	}
 	if err != nil {
 		return objstore.Lease{}, false, err
 	}
 	if ka == nil || ka.TTL <= 0 {
-		return current, false, nil
+		return current.Lease, false, nil
 	}
 	current.ExpiresAt = now.Add(time.Duration(ka.TTL) * time.Second)
 	current.UpdatedAt = now
 	current.Metadata = req.Metadata
-	value, err := json.Marshal(storedLease(current))
+	value, err := json.Marshal(storedLease(current.Lease))
 	if err != nil {
 		return objstore.Lease{}, false, err
 	}
 	txn, err := s.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", modRevision)).
-		Then(clientv3.OpPut(key, string(value), clientv3.WithLease(clientv3.LeaseID(req.Token)))).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", current.revision)).
+		Then(clientv3.OpPut(key, string(value), clientv3.WithLease(current.nativeID))).
 		Commit()
 	if isEtcdLeaseNotFound(err) {
-		return current, false, nil
+		return current.Lease, false, nil
 	}
 	if err != nil {
 		return objstore.Lease{}, false, err
@@ -126,7 +131,7 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 	if !txn.Succeeded {
 		return objstore.Lease{}, false, objstore.ErrConflict
 	}
-	return current, true, nil
+	return current.Lease, true, nil
 }
 
 // ReleaseLease implements objstore.LeaseStore.
@@ -135,7 +140,7 @@ func (s *Store) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) err
 		return err
 	}
 	key := s.leaseKey(req.Name)
-	current, modRevision, err := s.getLeaseWithRevision(ctx, key)
+	current, err := s.readLease(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -143,7 +148,7 @@ func (s *Store) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) err
 		return objstore.ErrConflict
 	}
 	txn, err := s.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", modRevision)).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", current.revision)).
 		Then(
 			clientv3.OpDelete(key),
 			clientv3.OpDelete(s.leaseFenceKey(req.Name)),
@@ -155,6 +160,6 @@ func (s *Store) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) err
 	if !txn.Succeeded {
 		return objstore.ErrConflict
 	}
-	_, _ = s.client.Revoke(ctx, clientv3.LeaseID(req.Token))
+	_, _ = s.client.Revoke(ctx, current.nativeID)
 	return nil
 }

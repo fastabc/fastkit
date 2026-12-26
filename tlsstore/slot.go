@@ -16,8 +16,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/fastabc/fastkit/domainmatch"
 )
 
 // SlotOptions configures verification and rollback guarantees for a Slot.
@@ -41,7 +39,8 @@ type slotVersion struct {
 }
 
 // Slot holds a single immutable TLS certificate generation, atomically
-// replaceable. Returned certificates must be treated as read-only.
+// replaceable. Its zero value is an empty Slot with default options. Returned
+// certificates and the signer's private key must be treated as read-only.
 type Slot struct {
 	opts SlotOptions
 	cur  atomic.Pointer[slotVersion]
@@ -90,9 +89,12 @@ func (s *Slot) Load() *tls.Certificate {
 func (s *Slot) Verify(cert *tls.Certificate) error { _, err := s.prepare(cert); return err }
 
 func (s *Slot) prepare(cert *tls.Certificate) (*slotVersion, error) {
+	if s == nil {
+		return nil, errors.New("tlsstore: nil slot")
+	}
 	// Freeze DER and leaf metadata from the actual transmitted bytes, never
 	// a caller-supplied Leaf that might describe another certificate.
-	parsed, err := ensureLeaf(cert)
+	parsed, err := clonePair(cert)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +103,7 @@ func (s *Slot) prepare(cert *tls.Certificate) (*slotVersion, error) {
 		return nil, err
 	}
 	leaf := certs[0]
+	parsed.Leaf = leaf
 	if err := validateLocalLeaf(certs); err != nil {
 		return nil, err
 	}
@@ -108,7 +111,10 @@ func (s *Slot) prepare(cert *tls.Certificate) (*slotVersion, error) {
 		return nil, err
 	}
 	v := &slotVersion{cert: parsed, begin: leaf.NotBefore, end: leaf.NotAfter}
-	now := s.opts.Now()
+	var now time.Time
+	if s.opts.StrictVerify || s.opts.TrustRoots != nil {
+		now = s.opts.Now()
+	}
 	if s.opts.StrictVerify {
 		if err := presentedPath(certs); err != nil {
 			return nil, err
@@ -121,8 +127,8 @@ func (s *Slot) prepare(cert *tls.Certificate) (*slotVersion, error) {
 	}
 	normDNS := make([]string, 0, len(s.opts.ExpectedDNSNames))
 	for _, want := range s.opts.ExpectedDNSNames {
-		norm := domainmatch.NormalizeDomain(want)
-		if norm == "" || !literalDNSName(norm) {
+		norm := normalizedDNSPattern(want)
+		if norm == "" {
 			return nil, errors.New("tlsstore: invalid expected DNS SAN")
 		}
 		if strings.HasPrefix(norm, "*.") {
@@ -202,9 +208,6 @@ func (s *Slot) prepare(cert *tls.Certificate) (*slotVersion, error) {
 // Its rollback is conditional on this exact installation still being active;
 // a stale or repeated rollback cannot overwrite a subsequent generation.
 func (s *Slot) SwapVerified(cert *tls.Certificate) (func(), error) {
-	if s == nil {
-		return nil, errors.New("tlsstore: nil slot")
-	}
 	next, err := s.prepare(cert)
 	if err != nil {
 		return nil, err
@@ -227,7 +230,7 @@ func (s *Slot) SwapVerified(cert *tls.Certificate) (func(), error) {
 	}
 }
 
-func ensureLeaf(cert *tls.Certificate) (*tls.Certificate, error) {
+func clonePair(cert *tls.Certificate) (*tls.Certificate, error) {
 	if cert == nil || len(cert.Certificate) == 0 {
 		return nil, errors.New("tlsstore: empty certificate")
 	}
@@ -250,10 +253,6 @@ func ensureLeaf(cert *tls.Certificate) (*tls.Certificate, error) {
 		cp.SignedCertificateTimestamps[i] = bytes.Clone(b)
 	}
 	cp.SupportedSignatureAlgorithms = slices.Clone(cert.SupportedSignatureAlgorithms)
-	leaf, err := x509.ParseCertificate(cp.Certificate[0])
-	if err != nil {
-		return nil, errors.New("tlsstore: invalid leaf certificate DER")
-	}
-	cp.Leaf = leaf
+	cp.Leaf = nil // prepare sets this from the frozen DER, not caller metadata.
 	return &cp, nil
 }

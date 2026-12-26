@@ -96,19 +96,48 @@ func (r Roots) OpenRoot(dir string) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := os.OpenRoot(directoryPath(root.path))
+	base, err := root.open()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = base.Close() }()
-	info, err := base.Stat(".")
+	return base.OpenRoot(directoryPath(rel))
+}
+
+func (root allowedRoot) open() (*os.Root, error) {
+	base, err := os.OpenRoot(directoryPath(root.path))
 	if err != nil {
 		return nil, err
 	}
+	info, err := base.Stat(".")
+	if err != nil {
+		_ = base.Close()
+		return nil, err
+	}
 	if !os.SameFile(root.info, info) {
+		_ = base.Close()
 		return nil, fmt.Errorf("fsx: allowed root %q changed", root.path)
 	}
-	return base.OpenRoot(directoryPath(rel))
+	return base, nil
+}
+
+// ReadFile reads a bounded regular file at an absolute path under a configured
+// root. Replacing the root requires a new Roots. In-root symlinks are supported;
+// permissions and ownership are not checked. Use ReadRegularAt for protected files.
+func (r Roots) ReadFile(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, iox.ErrInvalidLimit
+	}
+	root, rel, err := r.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	base, err := root.open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = base.Close() }()
+	return readFileAt(base, rel, maxBytes)
 }
 
 // OpenOrCreateDir pins an existing configured root and creates missing
@@ -165,7 +194,10 @@ func ReadFileWithin(root, name string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
+	return readFileAt(r, name, maxBytes)
+}
 
+func readFileAt(r *os.Root, name string, maxBytes int64) ([]byte, error) {
 	f, err := r.OpenFile(name, os.O_RDONLY|nonblock, 0)
 	if err != nil {
 		return nil, err

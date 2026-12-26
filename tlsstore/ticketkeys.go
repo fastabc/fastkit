@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/fastabc/fastkit/cryptox"
@@ -34,8 +33,8 @@ type TicketKeySource interface {
 type loaderTicketKeySource struct {
 	path   string
 	loader func(context.Context) ([]byte, error)
-	mu     sync.Mutex
-	cur    atomic.Value // []TicketKey
+	gate   chan struct{} // serializes reloads without swallowing a waiter's cancellation
+	cur    atomic.Value  // []TicketKey
 }
 
 // NewFileTicketKeySource constructs a TicketKeySource backed by a local file
@@ -84,7 +83,10 @@ func NewBytesTicketKeySource(loader func() ([]byte, error)) (TicketKeySource, er
 
 // NewContextTicketKeySource constructs a TicketKeySource backed by a
 // context-aware loader (for example a secret resolver or remote KMS).
-// Reload zeroizes the slice returned by loader after parsing.
+// Concurrent reloads are serialized; waiting respects ctx, and cancellation
+// observed before publication leaves the prior keys intact. The loader should
+// honor ctx during its own I/O and return a buffer owned by this source;
+// Reload clears that buffer, including on error.
 func NewContextTicketKeySource(ctx context.Context, loader func(context.Context) ([]byte, error)) (TicketKeySource, error) {
 	return newTicketKeySource(ctx, "", loader)
 }
@@ -96,7 +98,7 @@ func newTicketKeySource(ctx context.Context, path string, loader func(context.Co
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s := &loaderTicketKeySource{path: path, loader: loader}
+	s := &loaderTicketKeySource{path: path, loader: loader, gate: make(chan struct{}, 1)}
 	if err := s.Reload(ctx); err != nil {
 		return nil, err
 	}
@@ -117,19 +119,30 @@ func (s *loaderTicketKeySource) Reload(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	raw, err := s.loader(ctx)
+	defer clear(raw)
 	if err != nil {
 		return err
 	}
-	defer clear(raw)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	keys, err := ParseTicketKeys(raw)
 	if err != nil {
 		return fmt.Errorf("tlsstore/ticketkeys: parse %s: %w", s.sourceName(), err)
 	}
-	if len(keys) == 0 {
-		return fmt.Errorf("tlsstore/ticketkeys: %s contains no keys", s.sourceName())
+	if err := ctx.Err(); err != nil {
+		clear(keys)
+		return err
 	}
 	s.cur.Store(keys)
 	return nil

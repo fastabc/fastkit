@@ -68,6 +68,41 @@ func TestRootsCheck(t *testing.T) {
 	}
 }
 
+// ReadFile preserves the configured roots' bounds without imposing a new
+// access-mode policy. A legitimate symlink under the root may name data.
+func TestRootsReadFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data")
+	if err := os.WriteFile(path, []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := NewRoots([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		max int64
+		err error
+	}{{3, nil}, {2, iox.ErrLimitExceeded}, {-1, iox.ErrInvalidLimit}} {
+		got, err := roots.ReadFile(path, tc.max)
+		if !errors.Is(err, tc.err) || (err == nil && string(got) != "abc") {
+			t.Fatalf("max=%d: got %q, %v", tc.max, got, err)
+		}
+	}
+	if _, err := roots.ReadFile(dir, 32); err == nil {
+		t.Fatal("directory is not a file")
+	}
+	t.Run("in-root link", func(t *testing.T) {
+		alias := filepath.Join(dir, "current")
+		if err := os.Symlink("data", alias); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if got, err := roots.ReadFile(alias, 3); err != nil || string(got) != "abc" {
+			t.Fatalf("linked read got %q, %v", got, err)
+		}
+	})
+}
+
 func TestWriteFileAtomicWithOptionsAndStage(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "state.json")

@@ -141,3 +141,59 @@ func TestReplayReadOnlyTornTailAndFailClosedCorruption(t *testing.T) {
 		t.Fatalf("ReplayReadOnly(corrupt non-tail) = %v, want ErrCorrupt", err)
 	}
 }
+
+func TestReplayReadOnlyTailPolicy(t *testing.T) {
+	header := encodeSegmentHeader(nil)
+	frame := appendEncodedFrame(nil, Record{Seq: 1, BatchCount: 1, Payload: []byte("data")})
+	for _, tc := range []struct {
+		name    string
+		segment []byte
+		liveOK  bool
+	}{
+		{"partial_segment", header[:5], true},
+		{"partial_frame_header", append(encodeSegmentHeader(nil), frame[:3]...), true},
+		{"partial_payload", append(encodeSegmentHeader(nil), frame[:len(frame)-1]...), true},
+		{"zero_padding", append(encodeSegmentHeader(nil), make([]byte, frameHeaderBytes+8)...), true},
+		{"bad_header_before_data", append(append(encodeSegmentHeader(nil), make([]byte, frameHeaderBytes)...), 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "wal")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, segmentFileName(1)), tc.segment, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReplayReadOnly(dir, ReadOnlyOptions{}, 1, nil); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("strict replay: got %v, want ErrCorrupt", err)
+			}
+			_, err := ReplayReadOnly(dir, ReadOnlyOptions{AllowLiveTail: true}, 1, nil)
+			if (tc.liveOK && err != nil) || (!tc.liveOK && !errors.Is(err, ErrCorrupt)) {
+				t.Fatalf("live replay: got %v, want success=%v", err, tc.liveOK)
+			}
+		})
+	}
+}
+
+func TestReplayReadOnlyBoundsLiveAppend(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "wal")
+	w, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if _, err := w.Append(ctx, []byte("before"), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ReplayReadOnly(dir, ReadOnlyOptions{AllowLiveTail: true}, 1, func(r Record) error {
+		if r.Seq != 1 {
+			t.Fatalf("replay included concurrent append: %d", r.Seq)
+		}
+		_, err := w.Append(ctx, []byte("after"), 1, 1)
+		return err
+	})
+	if err != nil || res.Replayed != 1 || res.LastSeq != 1 {
+		t.Fatalf("snapshot replay = %+v, %v", res, err)
+	}
+}

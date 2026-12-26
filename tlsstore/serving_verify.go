@@ -3,6 +3,7 @@ package tlsstore
 import (
 	"bytes"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -65,6 +66,14 @@ func verifyKey(pair *tls.Certificate, leaf *x509.Certificate) error {
 	signer, ok := pair.PrivateKey.(crypto.Signer)
 	if !ok || signer == nil || (reflect.ValueOf(signer).Kind() == reflect.Pointer && reflect.ValueOf(signer).IsNil()) {
 		return errors.New("tlsstore: private signing key required")
+	}
+	// Ed25519 is a slice-backed standard signer. Its Public method assumes
+	// a full private key, which need not hold for a caller-built TLS pair.
+	if k, ok := signer.(*ed25519.PrivateKey); ok {
+		signer = *k
+	}
+	if k, ok := signer.(ed25519.PrivateKey); ok && len(k) != ed25519.PrivateKeySize {
+		return errors.New("tlsstore: invalid Ed25519 private key length")
 	}
 	der, err := x509.MarshalPKIXPublicKey(signer.Public())
 	if err != nil || !bytes.Equal(der, leaf.RawSubjectPublicKeyInfo) {
@@ -172,12 +181,16 @@ func PresentedValidity(pair *tls.Certificate, now time.Time) (time.Time, time.Ti
 }
 
 func literalDNSName(name string) bool {
-	suffix := strings.TrimPrefix(name, "*.")
-	if !ValidServerName(suffix) {
+	if len(name) > 253 {
 		return false
 	}
-	_, err := netip.ParseAddr(suffix)
-	return err != nil
+	suffix := strings.TrimPrefix(name, "*.")
+	if mayBeIPLiteral(suffix) {
+		if _, err := netip.ParseAddr(suffix); err == nil {
+			return false
+		}
+	}
+	return validDNSLabels(suffix)
 }
 
 // VerifyPair verifies the key, actual DER leaf, requested DNS/IP identity,
@@ -209,6 +222,9 @@ func VerifyPair(pair *tls.Certificate, policy VerifyPolicy) (VerifiedPair, error
 	if err = verifyKey(pair, leaf); err != nil {
 		return VerifiedPair{}, err
 	}
+	if policy.AllowAnyServerName && usage != x509.ExtKeyUsageServerAuth {
+		return fail("AllowAnyServerName requires server authentication usage")
+	}
 	if policy.AllowAnyServerName && (policy.ServerName != "" || policy.ExactDNSName != "") {
 		return fail("AllowAnyServerName cannot be combined with ServerName or ExactDNSName")
 	}
@@ -230,7 +246,9 @@ func VerifyPair(pair *tls.Certificate, policy VerifyPolicy) (VerifiedPair, error
 		if host == "" {
 			host = policy.ExactDNSName
 			if suffix, ok := strings.CutPrefix(host, "*."); ok {
-				host = "wildcard-probe." + suffix
+				// One label, the same length as "*", so a legal 253-byte
+				// identity remains a legal hostname during verification.
+				host = "x." + suffix
 			}
 		}
 	}
@@ -287,24 +305,43 @@ func VerifyServerCertificate(pair *tls.Certificate, hostname string, roots *x509
 	return v.NotBefore, v.NotAfter, err
 }
 
-// ValidServerName reports whether host is one concrete DNS hostname (ASCII
-// labels, not a wildcard or a URL) or an IP literal without a zone.
-func ValidServerName(host string) bool {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Zone() == ""
-	}
+func mayBeIPLiteral(s string) bool {
+	return len(s) > 0 && ((s[0] >= '0' && s[0] <= '9' && s[len(s)-1] >= '0' && s[len(s)-1] <= '9') || strings.IndexByte(s, ':') >= 0)
+}
+
+func validDNSLabels(host string) bool {
 	if len(host) == 0 || len(host) > 253 {
 		return false
 	}
-	for _, part := range strings.Split(host, ".") {
+	for rest := host; ; {
+		part := rest
+		dot := strings.IndexByte(rest, '.')
+		if dot >= 0 {
+			part = rest[:dot]
+		}
 		if len(part) == 0 || len(part) > 63 || part[0] == '-' || part[len(part)-1] == '-' {
 			return false
 		}
-		for _, c := range []byte(part) {
+		for i := range len(part) {
+			c := part[i]
 			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
 				return false
 			}
 		}
+		if dot < 0 {
+			return true
+		}
+		rest = rest[dot+1:]
 	}
-	return true
+}
+
+// ValidServerName reports whether host is one concrete DNS hostname (ASCII
+// labels, not a wildcard or a URL) or an IP literal without a zone.
+func ValidServerName(host string) bool {
+	if mayBeIPLiteral(host) {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return ip.Zone() == ""
+		}
+	}
+	return validDNSLabels(host)
 }

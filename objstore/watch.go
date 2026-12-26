@@ -88,11 +88,7 @@ func SupportsResumeWatch(st Store) bool {
 		if !ok {
 			return true
 		}
-		next := u.Unwrap()
-		if next == st {
-			return false
-		}
-		st = next
+		st = u.Unwrap()
 	}
 	return false
 }

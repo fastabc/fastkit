@@ -94,9 +94,18 @@ func ParseKeyPairStrict(certPEM, keyPEM []byte) (tls.Certificate, error) {
 	if err != nil || len(tail) != 0 || (b.Type != "PRIVATE KEY" && b.Type != "RSA PRIVATE KEY" && b.Type != "EC PRIVATE KEY") {
 		return tls.Certificate{}, errors.New("tlsstore: expected exactly one unencrypted private key PEM block")
 	}
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	// Let crypto/tls check the key against precisely the admitted leaf, not
+	// a second scan of the original bundle which can skip indented blocks.
+	// Populate the wire chain from the DER we actually inspected.
+	defer clear(b.Bytes)
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain[0].Raw})
+	pair, err := tls.X509KeyPair(leafPEM, bytes.TrimSpace(keyPEM))
 	if err != nil {
 		return tls.Certificate{}, errors.New("tlsstore: invalid certificate/key pair")
+	}
+	pair.Certificate = make([][]byte, len(chain))
+	for i, cert := range chain {
+		pair.Certificate[i] = cert.Raw
 	}
 	pair.Leaf = chain[0]
 	return pair, nil

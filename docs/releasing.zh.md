@@ -1,44 +1,44 @@
-# FastKit v0.3.2 发布验收
+# FastKit 发版验收
 
 [English](releasing.md)
 
-根库、可选平台探针和消费项目拥有独立版本边界。当前根版本为 `v0.3.2`（Git Tag，**没有受控版本常量**）。本地准备和测试通过不代表新版本已经在远端可解析。
+FastKit 发布的是 Go SDK 源码模块，不发布二进制或容器。本次拟以已发布的 `v0.3.1` 为基线，验收根模块候选 `v0.3.2`。候选版本号、本地测试通过、归档彩排成功，都不表示版本已发布；版本依据是不可变 Git 标签，而不是源码常量。
 
-| 模块 | 最低 Go | 依赖契约 |
+| 源码模块 | 最低 Go | 依赖及发布边界 |
 | --- | --- | --- |
-| `github.com/fastabc/fastkit` | 1.25.0 | 标准库和自身包，真正零外部依赖 |
-| `github.com/fastabc/fastkit/automem/sysprobe` | 1.25.0 | FastKit 根（`v0.3.1`）及固定 `golang.org/x/sys`，显式调用 `sysprobe.Enable()` 才启用 |
-| `github.com/fastabc/fastkit/objstore/etcd` | 1.26.0 | FastKit 根（`v0.3.1`）及固定 `go.etcd.io/etcd/client/v3`，可选高可用 etcd 后端（禁用 SQLite/bbolt） |
+| `github.com/fastabc/fastkit` | 1.25.0 | 仅依赖标准库和自身包。含 `tlsstore`；导入它不需要签发服务、DNS 驱动或 etcd 客户端。 |
+| `…/automem/sysprobe` | 1.25.0 | 固定根库 `v0.3.1` 和 `golang.org/x/sys`；显式调用 `sysprobe.Enable()` 才启用。 |
+| `…/objstore/etcd` | 1.26.0 | 固定根库 `v0.3.1` 和 etcd v3 客户端；只有选用此后端的消费方需要 etcd。 |
 
-两个可选子模块 manifest（`automem/sysprobe` 与 `objstore/etcd`）均在无 `replace` 前提下固定指向已公开发布且可达的根版本 `v0.3.1`。分阶段发布时必须先发布并验证根版本可解析，再更新各可选子模块的实际依赖校验和并独立打带目录前缀的标签（如 `automem/sysprobe/v0.3.1`、`objstore/etcd/v0.3.1`）。FastKit 采用分阶段发布（未声明 `same_commit`，不套用 `prepare-checksums`），不会自动修改其他项目。
+## 候选版本变更
 
-## 本地门禁
+- **TLS 托管：** `tlsstore` 从内存提供外部签发的 PEM 证书并热载有效的新证书。候选异常时不替换已验证的证书，旧证书过期后不再提供。签发和续签仍由签发方负责。
+- **文件读取与恢复：** `fsx.Roots.ReadFile` 在固定根目录内有界读取。文件存储在发布检查点前校验快照大小；超限时保留旧快照和 WAL。严格只读检查 WAL 时，不再将末尾残缺的帧视为正常结束；读取活跃日志尾部时仍可显式开启容错。
 
-分别使用最低版本 Go 1.25.0 与日常工具链（Go 1.27.5）执行 `test-all` 与 `check-platforms`；`release-check` / `fastrelease-candidate` 需使用精确最低版本 Go 1.25.0，`api-check` / `lint` / `vulnerabilities` 使用 Go 1.27.5（完整 Make 目标见 [tools/README.md](../tools/README.md)）：
+- **存储包装链：** 能力探测保留整条包装链的只读语义，并安全处理不可比较的 Go 值。
+- **可选 etcd（后续独立发布）：** 同一持续运行的集群内，同名租约的 token 单调递增，续期保持 token。更新已有网络间接依赖，不影响根库依赖边界。不得跨版本、恢复的快照或重建的集群比较 token。
+
+## 验收源码
+
+在复审过的提交上执行下列命令。FastRelease 读取已提交的源码，因此旧提交的输出不能证明工作区的新修复通过。工具要求见 [tools/README.md](../tools/README.md)，模块清单与消费端夹具配置见 [tools/release-policy.json](../tools/release-policy.json)。
 
 ```sh
-# 使用精确最低版本 Go 1.25.0（fastrelease candidate 要求精确最低工具链）：
-make GOPROXY=off GO=/path/to/go1.25.0 test-all release-check check-platforms
+# 使用根模块的精确最低工具链；单独验收根模块，不把可选模块算进来。
+make GO=/path/to/go1.25.0 GOPROXY=off test-all check-platforms
+make GO=/path/to/go1.25.0 GOPROXY=off release-check FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.2 RELEASE_CHECK=1
 
-# 使用项目日常工具链（Go 1.27.5）：
+# 使用日常工具链（Go 1.27.5）。
 make GOPROXY=off test-all check-platforms
-make check lint bench-guard
-make api-check API_PREFETCH=1
-make vulnerabilities
+make check lint tools-check bench-guard vulnerabilities
 ```
 
-- `test-all`：分别执行根及可选模块的本机 vet/race；通过 `tools/check-deps.sh` 精确检查模块、生产包与测试包导入图，`go list` 失败不会被管道吞掉。
-- `check-platforms`：通过 `tools/check-platforms.sh` 在临时目录交叉编译 Linux amd64/arm64、macOS arm64、Windows amd64/arm64 的生产和测试包，可用 `CROSS_TARGETS` 增加目标。可选探针使用临时 alternate modfile 指向当前候选根库交叉编译，不修改受控 pin。非当前平台仅是**编译验证**；ACL、文件锁、非阻塞 I/O、持久化须在各平台原生测试。CI 将 6 单元三平台原生 race 矩阵（Linux/macOS/Windows × Go 1.25.0/1.27.5）与 5 目标 `platforms` 跨平台编译拆分为独立并行作业；正式发版须确认实际候选 commit 的 CI 全绿。
-- `check` / `lint` / `tools-check` / `bench-guard` / `vulnerabilities`：覆盖格式检查（`gofmt` + `golangci-lint fmt`）、精确依赖边界、宿主词纯净度（`purity-check`）、Markdown 本地链接与锚点校验（`tools/doc_links.py`）、只读 `go mod tidy -diff`、工具回归测试（`tools/tests/test_tools.py`）、固定版本 `golangci-lint`（`.golangci.yml`）、`actionlint`、热路径零分配守卫（`domainmatch`、`ruleset`、`netx`）与固定版本 `govulncheck` 漏洞扫描。
-- `release-check` / `fastrelease-*`：使用 `fastrelease v0.1.5` 对冻结提交 `HEAD` 执行只读发版门禁，读取 [tools/release-policy.json](../tools/release-policy.json) 与 `tools/testdata/` 下的消费端夹具。`fastrelease check` 检查 Go 基线、预期依赖契约、版本格式及不存在开发替换、占位或测试版本；`fastrelease candidate` 将冻结源码打包为只读本地 File Proxy，在全新 Module Cache 中无 `replace` 执行校验和验证、公开 API 测试与显式探针注册。
-- 离线彩排依赖本地缓存的外部模块（`golang.org/x/sys`）；如本地模块缓存为空，可先联网执行一次 `make fastrelease-prefetch`。如需在不改动受控 `go.sum` 的前提下为独立消费者补充可信外部校验和证据，可将私有 `FASTRELEASE_EVIDENCE` 路径传给 `make fastrelease-prefetch`，核验其输出的 `evidence_sha256` 后再传给离线 `make fastrelease-candidate`。候选模拟版本不可能存在于公网 SumDB，`fastrelease` 仅临时隔离候选模块命名空间，绝不修改全局 Go 配置，也不创建真实标签、不上传、不改消费仓。
-- `api-check`：委托 `fastrelease api-check`（需 Go 1.26+ 以运行固定版本的 `apidiff`）执行离线同仓依赖解析与并发 API 兼容性检查。当前 `v0.3.0` 处于建立新基线阶段，`BASE` 默认为 `none`（跳过 diff），待 `v0.3.0` 打标后再将默认 `BASE` 切回 `v0.3.0`。冷缓存可加 `API_PREFETCH=1`，补丁版本检查传 `API_VERSION=next-patch`，本地快速迭代可传 `API_SKIP_PIN_ONLY=1`。
-- CI 通过固定完整提交 SHA 的 FastRelease Composite Action 与独立固定的 Linux `amd64` 归档 SHA-256 安装 `fastrelease v0.1.5`，拆分为并行门禁：`modules`（动态发现 SDK Go 基线）、无 Go 工具链的 `release-gates`（`check`、选择/全量 `plan`、`status`）、`native`（6 单元原生 race + `bench-guard`）、`platforms`（5 目标跨平台编译）、`fastrelease`（按各 SDK Go 基线先执行严格无外部证据的离线根模块 `candidate`，再执行带 `evidence_sha256` 校验的离线全量 `candidate`）、`api-check`、`vulnerabilities` 与 `lint`（SHA-256 校验预编译 `golangci-lint`、`check` 及 `actionlint`）。本地快捷入口包括 `make module-matrix`、`make fastrelease-check`、`make fastrelease-plan`、`make fastrelease-status`、`make fastrelease-prefetch`、`make fastrelease-candidate`、`make fastrelease-verify` 与 `make api-check`。实际打标、发布和各系统原生探针测试仍保留在本仓内。
+- **开发阶段 API 策略：** FastKit v0.3.2 不要求兼容历史版本。本仓选择 `BASE=none`，旧版 API 比较应记为**不适用**，不能记为通过。当前公开接口仍须由独立源码消费端验证能编译且行为正确。该决定不修改 FastRelease 工具。
+- **平台证据：** 本机 vet/race 仅覆盖所选 Go 版本能够支持的模块；Go 1.25 不验证 etcd 模块。单独验证 etcd 运行时集成需将 `etcd` 可执行文件放入 PATH。CI 有 6 个原生组合（Linux/macOS/Windows × Go 1.25.0/1.27.5）；`check-platforms` 的 5 个 Linux/macOS/Windows 目标只证明可编译，不代表已在对应平台运行。可选包通过临时 modfile 对接当前根库，不修改受控依赖版本。
+- **打包证据：** `fastrelease check`、`plan`、`status` 用于核对版本和发布拓扑；`candidate` 使用独立模块缓存和本地代理验证消费端，不改下游、不打标签。按目标模块的精确最低 Go 验收。外部依赖若需预取，离线验收必须使用同一候选、模块和工具链的补充证据及其 SHA-256。彩排不等于真实标签可用。
+- **CI：** [工作流](../.github/workflows/ci.yml) 将 FastRelease 固定到提交并校验归档摘要。正式发布前必须确认精确候选提交的原生测试、当前消费端契约、打包、依赖、lint 和漏洞门禁；该工作流只验收，不代为发布。
 
-## 获明确授权后的正式版本步骤
+## 仅在获得授权后发布
 
-1. 核对候选 diff、依赖图、原生测试、跨平台 compile-only、静态/API/漏洞门禁和本地源码彩排。发布 manifest 不允许 replace、exclude、占位或测试版本。演练仅证明本地源码打包、可独立消费，不代表真实远端版本有效。
-2. 单独授权后核实根版本尚未使用，推送已签名且获批的提交，确认该精确 commit 的 CI 全绿，再创建并推送不可变签名版本标签。再用正常校验策略，从空缓存以真实根标签运行外部消费者（`make fastrelease-verify VERSION=vX.Y.Z FASTRELEASE_TARGET=.`），禁止本地替换。
-3. 如果需要再将独立平台探针固定到已可达的根版本，复验其实际独立源码发布后推送嵌套标签，并通过 `make fastrelease-verify FASTRELEASE_TAG=automem/sysprobe/vX.Y.Z` 复验。之后只有用户明确要求才升级下游。
-
-CI 仅在 main/master 更新及 Pull Request 时验证；没有标签自动发版、写权限或发布步骤。
+1. 确认根版本未被占用，冻结已签名的源码提交，完成上述门禁。推送该提交，待精确提交的 CI 通过，再创建并推送签名根标签。
+2. 用真实发布标签、空消费端缓存与正常校验和策略验证，不使用本地替换：`make fastrelease-verify VERSION=vX.Y.Z FASTRELEASE_TARGET=.`。
+3. 两个可选模块**后发且需分别授权**。固定已经可达的根版本，记录真实校验和（无 `replace`），使用该模块的精确最低 Go 验收，发布并验证带目录前缀的标签，例如 `make fastrelease-verify FASTRELEASE_TAG=objstore/etcd/vX.Y.Z`；探针对应 `automem/sysprobe/vX.Y.Z`。准备根版本不改两个子模块的 manifest，也不升级下游。该分阶段策略不要求所有标签指向同一提交。

@@ -262,19 +262,28 @@ func (s fencedStore) Fenced(source objstore.FenceTokenSource) objstore.Store {
 	return fencedStore{Store: s.Store, source: source}
 }
 
-func (s *Store) getLeaseWithRevision(ctx context.Context, key string) (objstore.Lease, int64, error) {
+// observedLease separates the public fencing term from the underlying etcd
+// TTL handle. The KV's Lease attachment is authoritative for keepalive/revoke.
+type observedLease struct {
+	objstore.Lease
+	revision int64
+	nativeID clientv3.LeaseID
+}
+
+func (s *Store) readLease(ctx context.Context, key string) (observedLease, error) {
 	resp, err := s.client.Get(ctx, key)
 	if err != nil {
-		return objstore.Lease{}, 0, err
+		return observedLease{}, err
 	}
 	if len(resp.Kvs) == 0 {
-		return objstore.Lease{}, 0, objstore.ErrNotFound
+		return observedLease{}, objstore.ErrNotFound
 	}
-	lease, err := decodeLeaseValue(resp.Kvs[0].Value)
+	kv := resp.Kvs[0]
+	lease, err := decodeLeaseValue(kv.Value)
 	if err != nil {
-		return objstore.Lease{}, 0, err
+		return observedLease{}, err
 	}
-	return lease, resp.Kvs[0].ModRevision, nil
+	return observedLease{Lease: lease, revision: kv.ModRevision, nativeID: clientv3.LeaseID(kv.Lease)}, nil
 }
 
 func (s fencedStore) fenceToken(ctx context.Context) (objstore.FenceToken, error) {

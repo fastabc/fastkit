@@ -1,44 +1,44 @@
-# FastKit v0.3.2 release qualification
+# FastKit release qualification
 
 [简体中文](releasing.zh.md)
 
-The source module, the optional platform probe and consumer projects have independent version boundaries. The current root release is `v0.3.2` (Git tag, **not a tracked version constant**). Local preparation and passing tests do not create new tags or releases in a remote registry.
+FastKit publishes Go SDK modules, not a binary or container. The proposed root candidate is `v0.3.2`, relative to the published `v0.3.1`. A candidate name, a passing local test or an archive rehearsal is not a release. Version identity comes from the immutable Git tag, not a source constant.
 
-| Module | Minimum Go | Dependency contract |
+| Source module | Minimum Go | Dependency and release boundary |
 | --- | --- | --- |
-| `github.com/fastabc/fastkit` | 1.25.0 | standard library and its own packages only |
-| `github.com/fastabc/fastkit/automem/sysprobe` | 1.25.0 | FastKit root (`v0.3.1`) and pinned `golang.org/x/sys`; independently opted into with `sysprobe.Enable()` |
-| `github.com/fastabc/fastkit/objstore/etcd` | 1.26.0 | FastKit root (`v0.3.1`) and pinned `go.etcd.io/etcd/client/v3`; optional HA etcd backend (forbids SQLite/bbolt) |
+| `github.com/fastabc/fastkit` | 1.25.0 | Standard library and its own packages. Includes `tlsstore`; importing it does not require a CA, DNS driver or etcd client. |
+| `…/automem/sysprobe` | 1.25.0 | Pins root `v0.3.1` and `golang.org/x/sys`. Opt in with `sysprobe.Enable()`. |
+| `…/objstore/etcd` | 1.26.0 | Pins root `v0.3.1` and the etcd v3 client. Only consumers of this optional backend need etcd. |
 
-Both optional submodule manifests (`automem/sysprobe` and `objstore/etcd`) pin the reachable published root release (`v0.3.1`, without any `replace` directive). For staged releases, publish and verify the root tag first; once the new root release is reachable, update and verify each optional module's actual checksums and publish its directory-prefixed tag (for example, `automem/sysprobe/v0.3.1` or `objstore/etcd/v0.3.1`). FastKit uses staged releases (no `same_commit` policy and no `prepare-checksums` step). No other project is automatically updated.
+## Candidate notes
 
-## Local gates
+- **TLS serving:** `tlsstore` serves externally issued PEM pairs from memory and reloads valid rotations. Rejected input does not replace the active verified pair; an expired pair is not served. Issuance and renewal stay with the issuer.
+- **Filesystem and recovery:** `fsx.Roots.ReadFile` bounds reads below a pinned root. The file store now checks snapshot size before publishing a checkpoint and retains the previous snapshot and WAL if the limit is exceeded. Strict read-only WAL inspection no longer treats a torn final frame as a valid end of log; live-tail tolerance remains opt-in.
 
-Run `test-all` and `check-platforms` with both the minimum Go 1.25.0 and the normal project toolchain (Go 1.27.5); run `release-check` / `fastrelease-candidate` with exact minimum Go 1.25.0, and `api-check` / `lint` / `vulnerabilities` with Go 1.27.5 (see [tools/README.md](../tools/README.md) for the full Make target list):
+- **Store wrappers:** capability discovery preserves read-only semantics throughout the wrapper chain and handles non-comparable Go values safely.
+- **Optional etcd (later release):** the lease token is monotonic for each named lease within the same continuously running cluster. Renewal retains the token. Existing indirect network dependencies are updated to supported versions, without affecting the root dependency boundary. Do not compare lease tokens across versions, restored snapshots or recreated clusters.
+
+## Qualify the source
+
+Run these commands on the reviewed commit. FastRelease reads the committed source, so its output cannot qualify uncommitted fixes. See [tools/README.md](../tools/README.md) for prerequisites and [tools/release-policy.json](../tools/release-policy.json) for the module inventory and consumer fixtures.
 
 ```sh
-# With Go 1.25.0 (exact minimum toolchain required by fastrelease candidate):
-make GOPROXY=off GO=/path/to/go1.25.0 test-all release-check check-platforms
+# With the exact root minimum toolchain; the candidate must consume the root alone.
+make GO=/path/to/go1.25.0 GOPROXY=off test-all check-platforms
+make GO=/path/to/go1.25.0 GOPROXY=off release-check FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.2 RELEASE_CHECK=1
 
-# With the project toolchain (Go 1.27.5):
+# With the project toolchain (Go 1.27.5).
 make GOPROXY=off test-all check-platforms
-make check lint bench-guard
-make api-check API_PREFETCH=1
-make vulnerabilities
+make check lint tools-check bench-guard vulnerabilities
 ```
 
-- `test-all` performs native vet/race tests for each module. Module and package/test import graphs are checked by `tools/check-deps.sh` with exact dependency boundaries; failures in `go list` cannot pass the checks.
-- `check-platforms` uses `tools/check-platforms.sh` in a temporary directory to compile production and test packages for Linux amd64/arm64, macOS arm64, Windows amd64/arm64. Override `CROSS_TARGETS` for extra architectures. The optional probe is cross-compiled against the candidate root via a temporary alternate modfile, while checked-in pins remain unchanged. This is **compile-only** on non-host targets; ACLs, locking, nonblocking I/O and durability require native runtime tests. CI runs the 6-cell native race matrix (Linux/macOS/Windows × Go 1.25.0/1.27.5) separately from the 5-target `platforms` compile-only job; require green CI for the exact revision before any independently approved release.
-- `check` / `lint` / `tools-check` / `bench-guard` / `vulnerabilities` verify formatting (`gofmt` + `golangci-lint fmt`), exact dependency graphs, host-reference purity (`purity-check`), local Markdown links and heading anchors (`tools/doc_links.py`), read-only `go mod tidy -diff`, tooling regression tests (`tools/tests/test_tools.py`), pinned `golangci-lint` (`.golangci.yml`), `actionlint`, zero-allocation hot-path benchmarks (`domainmatch`, `ruleset`, `netx`), and pinned `govulncheck` across every module.
-- `release-check` / `fastrelease-*` runs read-only release gates with `fastrelease v0.1.5` against committed `HEAD` using [tools/release-policy.json](../tools/release-policy.json) and the consumer fixtures under `tools/testdata/`. `fastrelease check` verifies Go baselines, expected dependency contracts, version syntax, and the absence of development overrides or placeholder/test versions; `fastrelease candidate` packages frozen module archives into a strict read-only local file proxy with a fresh module cache, checksum verification, and public API/sysprobe consumer tests (no `replace` directives).
-- Offline rehearsal uses cached external module downloads (`golang.org/x/sys`); run `make fastrelease-prefetch` once with network access if the local Go module cache is empty. To authenticate supplemental external checksums for an isolated consumer graph without editing tracked `go.sum` files, pass a private `FASTRELEASE_EVIDENCE` file to `make fastrelease-prefetch`, verify its reported `evidence_sha256`, and pass both to offline `make fastrelease-candidate`. Synthetic candidate versions cannot exist in the public checksum DB, so `fastrelease` isolates only the local candidate module path without editing global Go settings. No external proxy, real tag, upload, or consumer repository mutation is performed during `candidate`.
-- `api-check` delegates to `fastrelease api-check` (requires Go 1.26+ for pinned `apidiff`) with offline same-repository resolution and concurrent module checking. While `v0.3.0` establishes a clean API baseline before tagging, `BASE` defaults to `none` (skipping diff); switch `BASE` to `v0.3.0` after tagging. Pass `API_PREFETCH=1` on a cold cache, `API_VERSION=next-patch` for patch checks, or `API_SKIP_PIN_ONLY=1` for fast local iteration.
-- CI installs verified `fastrelease v0.1.5` through the FastRelease composite Action pinned to a full commit SHA with an independently pinned Linux `amd64` archive SHA-256, and splits verification into parallel jobs: `modules` (dynamic SDK Go-floor discovery), toolchain-free `release-gates` (`check`, selective/full `plan`, `status`), `native` (6-cell race matrix + `bench-guard`), `platforms` (5-target cross-compile), `fastrelease` (strict zero-evidence offline root candidate + evidence-authenticated offline matching SDK candidate per discovered SDK Go floor), `api-check`, `vulnerabilities`, and `lint` (SHA-256-verified prebuilt `golangci-lint`, `check`, and `actionlint`). Local shortcuts are `make module-matrix`, `make fastrelease-check`, `make fastrelease-plan`, `make fastrelease-status`, `make fastrelease-prefetch`, `make fastrelease-candidate`, `make fastrelease-verify`, and `make api-check`. Actual tagging, publication and native platform probe tests remain in this repository.
+- **Development API policy:** Earlier-version compatibility is not a release requirement for FastKit v0.3.2. The repository selects `BASE=none`: record the historical API comparison as **not applicable**, never as passed. The current public interface must still compile and behave correctly for the independent source consumer. The FastRelease tool itself is unchanged.
+- **Platform evidence:** Native vet/race tests run only for modules supported by the selected Go version. Go 1.25 cannot qualify the etcd module. To exercise its runtime integration, put an `etcd` executable on PATH. CI runs a 6-cell native matrix (Linux/macOS/Windows × Go 1.25.0/1.27.5); the five Linux/macOS/Windows targets in `check-platforms` are compile checks, not remote runtime tests. Temporary modfiles test optional packages against the working root without altering their published pins.
+- **Packaging evidence:** `fastrelease check`, `plan` and `status` inspect the version and release topology. `candidate` exercises independent consumers with an isolated module cache and local proxy, without changing other repositories or creating a tag. Use the target's exact minimum Go. If external dependencies need prefetching, bind the supplemental evidence and its SHA-256 to the same candidate, target and toolchain before offline verification. This is not verification of a published tag.
+- **CI:** The [workflow](../.github/workflows/ci.yml) pins FastRelease to a commit and verifies its archive checksum. Require its native, current-consumer, packaging, dependency, lint and vulnerability gates on the exact release revision; the workflow validates but does not publish.
 
-## Subsequently publishing an approved version
+## Publish only after authorization
 
-1. Review the complete candidate diff, confirm the dependency graphs, native tests, compile-only targets, lint/API/vulnerability checks, and local archive rehearsal. Ensure there are no `replace`, `exclude`, placeholder or test-version entries in a release manifest. The local rehearsal is evidence of source packaging and consumption, not published version availability.
-2. After separate explicit authorization, verify the root version is unused, push the approved signed revision, require successful CI for that exact commit, then create and push its signed immutable version tag, and validate a fresh, ordinary external consumer that uses the actual root tag and normal checksum policy (`make fastrelease-verify VERSION=vX.Y.Z FASTRELEASE_TARGET=.`). No local replacement.
-3. If desired, pin the optional probe to that reachable root, reverify its actual versioned module independently, publish its own nested-module tag, and verify it with `make fastrelease-verify FASTRELEASE_TAG=automem/sysprobe/vX.Y.Z`. Only then update downstream consumers as separately requested.
-
-The CI workflow is validation-only on main/master changes and pull requests. It has no tag-triggered publication, write permissions or release step.
+1. Confirm the selected root version is unused, freeze the signed source commit, and require its gates above. Push that revision and, after exact-commit CI passes, create and push its signed root tag.
+2. Verify the real published module from a fresh consumer with ordinary checksum verification and no local replacement: `make fastrelease-verify VERSION=vX.Y.Z FASTRELEASE_TARGET=.`.
+3. Optional modules follow **later**, only when separately requested: pin the now-reachable root, record real checksums without `replace`, verify that module at its exact Go floor, publish its directory-prefixed tag and verify it, e.g. `make fastrelease-verify FASTRELEASE_TAG=objstore/etcd/vX.Y.Z`. The probe uses `automem/sysprobe/vX.Y.Z`. Root preparation does not update either manifest or any downstream repository. This staged policy does not require all tags to reference one commit.

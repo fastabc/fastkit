@@ -84,6 +84,8 @@ type Unwrapper interface {
 	Unwrap() Store
 }
 
+// Bound wrapper walks without comparing interfaces: a host may provide a value
+// wrapper containing a slice or map, for which interface equality panics.
 const maxUnwrapDepth = 32
 
 // LeaseStoreOf inspects st and any wrapped Store chain via Unwrapper to find
@@ -92,6 +94,7 @@ const maxUnwrapDepth = 32
 // GetLease for read-only inspection while rejecting AcquireLease, RenewLease,
 // and ReleaseLease with ErrReadOnly.
 func LeaseStoreOf(st Store) (LeaseStore, bool) {
+	var candidate LeaseStore
 	readOnly := false
 	for range maxUnwrapDepth {
 		if st == nil {
@@ -100,22 +103,19 @@ func LeaseStoreOf(st Store) (LeaseStore, bool) {
 		if m, ok := st.(readOnlyMarker); ok && m.isReadOnly() {
 			readOnly = true
 		}
-		if ls, ok := st.(LeaseStore); ok {
-			if readOnly {
-				return wrapReadOnlyLeaseStore(ls), true
-			}
-			return ls, true
+		if candidate == nil {
+			candidate, _ = st.(LeaseStore)
+		}
+		if readOnly && candidate != nil {
+			return wrapReadOnlyLeaseStore(candidate), true
 		}
 		u, ok := st.(Unwrapper)
 		if !ok {
-			return nil, false
+			return candidate, candidate != nil
 		}
-		next := u.Unwrap()
-		if next == st {
-			return nil, false
-		}
-		st = next
+		st = u.Unwrap()
 	}
+	// Never expose writable leases through an unknown or cyclic inner chain.
 	return nil, false
 }
 

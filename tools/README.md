@@ -15,8 +15,9 @@ export GOPROXY=direct
 ```
 
 CI respects Go's default `GOPROXY` so runner builds remain fast and deterministic.
-Pass `GOPROXY=off` explicitly (for example, `make GOPROXY=off test-all release-check`)
-when verifying offline gates against a warmed module cache.
+Pass `GOPROXY=off` explicitly (for example, `make GOPROXY=off test-all`)
+when verifying offline gates against a warmed module cache. Qualify each release
+target with its exact Go floor and the intended candidate version as described below.
 
 ## Development
 
@@ -44,7 +45,7 @@ when verifying offline gates against a warmed module cache.
 | `make fastrelease-plan` / `make fastrelease-status` | Preview staged release batches and tag/commit status via `fastrelease` |
 | `make fastrelease-prefetch` / `make fastrelease-candidate` | Warm external caches (with optional authenticated evidence) and run offline SDK candidate checks |
 | `make fastrelease-verify` | Verify published tags via public Go proxy, SumDB, and direct Git provenance |
-| `make api-check` | Compare committed SDK public APIs against `BASE` via `fastrelease api-check` |
+| `make api-check` | Optional prior-SDK diagnostic; defaults to no comparison (`BASE=none`) |
 | `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
 
 Use `MODULES=". automem/sysprobe objstore/etcd"` (or a single module directory) with `lint`,
@@ -93,10 +94,20 @@ composite action with an independently pinned Linux `amd64` archive SHA-256:
   dependencies via `fastrelease prefetch --version auto --match-go --network --evidence-out`,
   verifies the `evidence_sha256` digest, and qualifies all matching SDKs offline
   with `GOPROXY=off`.
-- **API compatibility (`api-check`)**: runs as an independent parallel job on Go
-  `1.27.5` via `make api-check API_PREFETCH=1`. While `v0.3.0` is establishing a
-  clean baseline before tagging, `BASE` defaults to `none` (skipping diff). Switch
-  default `BASE` to `v0.3.0` once tagged.
+
+FastKit development releases do not gate on API compatibility with older SDKs.
+The default `make api-check` (`BASE=none`) reports **skipped**, not compatible, and
+does not invoke FastRelease or download anything. To inspect committed APIs manually:
+
+```sh
+make api-check BASE=v0.3.1 API_VERSION=v0.3.2 API_TARGET=. API_PREFETCH=1
+```
+
+This opt-in comparison uses FastRelease's unchanged semver policy: adding a
+public package (such as `tlsstore`) is rejected for a patch. Failures remain
+visible to the caller; this diagnostic is not used to block FastKit development
+CI. Dependency boundaries, strict manifest checks and consumer qualification
+are separate from this choice.
 
 See [release qualification](../docs/releasing.md) for the complete release procedure.
 

@@ -9,22 +9,19 @@ import (
 // ACMEALPNProtocol is the RFC 8737 ALPN token negotiated during TLS-ALPN-01 validation.
 const ACMEALPNProtocol = "acme-tls/1"
 
-// InstallACMEHandshake clones base, advertises acme-tls/1 in NextProtos, and
-// intercepts exclusive acme-tls/1 handshakes via GetConfigForClient onto an
+// InstallACMEHandshake clones base and intercepts exclusive acme-tls/1 handshakes via GetConfigForClient onto an
 // isolated challenge *tls.Config (NoClientCert, SessionTicketsDisabled: true,
 // MinVersion: TLS 1.2) so mTLS listeners do not break TLS-ALPN-01 validation.
 // Mixed ALPN lists containing acme-tls/1 alongside other protocols are rejected.
 // Normal TLS handshakes delegate unchanged to base.GetConfigForClient and
-// base.GetCertificate.
+// base.GetCertificate. Only the challenge configuration negotiates the added
+// protocol; a nil challenge returns an unchanged clone of the base.
 func InstallACMEHandshake(base *tls.Config, challenge func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
 	var cfg *tls.Config
 	if base != nil {
 		cfg = base.Clone()
 	} else {
 		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
-	}
-	if !slices.Contains(cfg.NextProtos, ACMEALPNProtocol) {
-		cfg.NextProtos = append(slices.Clone(cfg.NextProtos), ACMEALPNProtocol)
 	}
 	if challenge == nil {
 		return cfg

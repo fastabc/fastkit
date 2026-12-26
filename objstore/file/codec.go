@@ -144,7 +144,7 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 	return mut, nil
 }
 
-func encodeSnapshot(snap memengine.Snapshot) ([]byte, error) {
+func encodeSnapshot(snap memengine.Snapshot, maxBytes int64) ([]byte, error) {
 	meta := binarySnapshotMeta{
 		Version:      snap.Version,
 		LogSeq:       snap.LogSeq,
@@ -175,7 +175,11 @@ func encodeSnapshot(snap memengine.Snapshot) ([]byte, error) {
 	if len(metaJSON) > math.MaxUint32 {
 		return nil, errors.New("objstore/file: snapshot metadata too large")
 	}
-	buf := make([]byte, 0, 8+int64(len(metaJSON))+payloadBytes)
+	size := 8 + int64(len(metaJSON)) + payloadBytes
+	if size > maxBytes {
+		return nil, fmt.Errorf("objstore/file: checkpoint size %d exceeds MaxSnapshotBytes %d", size, maxBytes)
+	}
+	buf := make([]byte, 0, size)
 	buf = append(buf, snapshotMagic[:]...)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(metaJSON)))
 	buf = append(buf, metaJSON...)

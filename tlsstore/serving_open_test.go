@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -150,6 +152,19 @@ func TestOpenServingFileSourceDefaultAndMismatchedRotation(t *testing.T) {
 }
 
 func TestOpenServingFileSourceVersionedAndDisabled(t *testing.T) {
+	t.Run("publication_gap", func(t *testing.T) {
+		testOpenServingVersioned(t, false)
+	})
+	t.Run("atomic_replacement", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("atomic directory symlink replacement is unsupported")
+		}
+		testOpenServingVersioned(t, true)
+	})
+}
+
+func testOpenServingVersioned(t *testing.T, atomicReplace bool) {
+	t.Helper()
 	f := newServingFixture(t)
 	root := t.TempDir()
 	c1, k1 := f.pair(t, 61, "control.test", x509.ExtKeyUsageServerAuth)
@@ -162,6 +177,13 @@ func TestOpenServingFileSourceVersionedAndDisabled(t *testing.T) {
 	o := servingOptions(filepath.Join(root, "current"), f.trust)
 	o.RootDir = root
 	o.Interval = 10 * time.Millisecond
+	failures := make(chan error, 1)
+	o.OnError = func(err error) {
+		select {
+		case failures <- err:
+		default:
+		}
+	}
 	auto, e := OpenServingFileSource(t.Context(), o)
 	if e != nil {
 		t.Fatal(e)
@@ -184,7 +206,26 @@ func TestOpenServingFileSourceVersionedAndDisabled(t *testing.T) {
 	if e = os.Symlink("v2", filepath.Join(root, ".next")); e != nil {
 		t.Fatal(e)
 	}
-	if e = os.Rename(filepath.Join(root, ".next"), filepath.Join(root, "current")); e != nil {
+	// Exercise a real publication gap on all platforms (including Windows,
+	// where os.Rename cannot replace a directory symlink). The serving pair
+	// must stay usable while current is absent, then rotate when it returns.
+	current := filepath.Join(root, "current")
+	if !atomicReplace {
+		if e = os.Remove(current); e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case err := <-failures:
+			if !errors.Is(err, errOpenServingGeneration) {
+				t.Fatalf("unexpected publication gap error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("publication gap not observed")
+		}
+		requireServingSerial(t, active, 61)
+		requireServingSerial(t, disabled, 61)
+	}
+	if e = os.Rename(filepath.Join(root, ".next"), current); e != nil {
 		t.Fatal(e)
 	}
 	awaitServingSerial(t, active, 62)

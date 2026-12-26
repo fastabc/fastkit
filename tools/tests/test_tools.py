@@ -274,12 +274,11 @@ class CommandsTest(RepoFixture):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")
         self.env.update(FASTRELEASE=str(tool))
 
-        # Default baseline compares against released v0.3.0; explicit BASE=none skips diff.
-        default_api = json.loads(self.invoke("make", "-s", "api-check"))
-        self.assertEqual(default_api[0], "api-check")
-        self.assertEqual(default_api[default_api.index("--base") + 1], "v0.3.0")
-        skipped = self.invoke("make", "-s", "api-check", BASE="none")
-        self.assertIn("BASE=none", skipped)
+        # Development baseline: no comparison, prefetch or tool execution by default.
+        for args in ({}, {"BASE": "none", "API_PREFETCH": "1"}):
+            skipped = self.invoke("make", "-s", "api-check", FASTRELEASE="missing-executable", **args)
+            self.assertIn("skipped (BASE=none;", skipped)
+            self.assertIn("not evaluated", skipped)
 
         # Explicit API_BASE_POLICY passes --base-policy and omits --base on prefetch.
         custom_policy_prefetched = [
@@ -331,6 +330,28 @@ class CommandsTest(RepoFixture):
         self.assertEqual(api[api.index("--jobs") + 1], "2")
         self.assertEqual(api[api.index("--apidiff") + 1], "/tmp/pinned-apidiff")
         self.assertNotIn("--tool-network", api)
+
+    def test_api_check_aborts_if_prefetch_fails(self):
+        tool = self.stub(
+            self.bin / "fastrelease",
+            """
+            print("invoked:" + sys.argv[1], flush=True)
+            sys.exit(42 if sys.argv[1] == "prefetch" else 0)
+            """,
+        )
+        out = self.invoke(
+            "make", "-s", "api-check", BASE="v0.3.1", FASTRELEASE=str(tool), API_PREFETCH="1", code=None
+        )
+        self.assertIn("invoked:prefetch", out)
+        self.assertNotIn("invoked:api-check", out)
+
+    def test_requested_api_comparison_is_not_masked(self):
+        tool = self.stub(self.bin / "fastrelease", "print('rejected:' + sys.argv[1]); sys.exit(1)")
+        output = self.invoke(
+            "make", "-s", "api-check", BASE="v0.3.1", API_VERSION="v0.3.2", FASTRELEASE=str(tool), code=None
+        )
+        self.assertIn("rejected:api-check", output)
+        self.assertNotIn("skipped", output)
 
     def test_repo_purity(self):
         self.write("clean.go", "package example\n// generic library code\n")

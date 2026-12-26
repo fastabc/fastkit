@@ -191,10 +191,12 @@ func replaySegmentReadOnly(
 		return 0, 0, 0, 0, fmt.Errorf("%w: unsafe WAL segment %q", ErrCorrupt, seg.name)
 	}
 
-	br := bufio.NewReaderSize(f, walReadBufSize)
+	// Freeze this segment at its observed length so a busy writer cannot
+	// turn bounded inspection into an unending follow of its active tail.
+	br := bufio.NewReaderSize(io.LimitReader(f, info.Size()), walReadBufSize)
 	var segHdr [segmentHeaderBytes]byte
 	_, hdrErr := io.ReadFull(br, segHdr[:])
-	if isTail && (errors.Is(hdrErr, io.EOF) || errors.Is(hdrErr, io.ErrUnexpectedEOF)) {
+	if isTail && allowLiveTail && (errors.Is(hdrErr, io.EOF) || errors.Is(hdrErr, io.ErrUnexpectedEOF)) {
 		return 0, 0, 0, 0, nil
 	}
 	if hdrErr != nil {
@@ -214,24 +216,27 @@ func replaySegmentReadOnly(
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			if isTail && errors.Is(err, io.ErrUnexpectedEOF) {
+			if isTail && allowLiveTail && errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
 			return 0, 0, 0, 0, fmt.Errorf("%w: read frame header in %q: %v", ErrCorrupt, seg.name, err)
 		}
 		pLen, rec, wantCRC, err := decodeFrameHeader(frameHdr[:], maxRec)
 		if err != nil {
-			if isTail && allZeroBytes(frameHdr[:]) && isRemainingAllZero(br) {
-				break
-			}
-			if isTail && allowLiveTail && isReaderAtEOF(br) {
-				break
+			if isTail && allowLiveTail {
+				if allZeroBytes(frameHdr[:]) {
+					if isRemainingAllZero(br) {
+						break
+					}
+				} else if isReaderAtEOF(br) {
+					break
+				}
 			}
 			return 0, 0, 0, 0, fmt.Errorf("%w: in %q", err, seg.name)
 		}
 		payload := make([]byte, pLen)
 		if _, err := io.ReadFull(br, payload); err != nil {
-			if isTail && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			if isTail && allowLiveTail && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 				break
 			}
 			return 0, 0, 0, 0, fmt.Errorf("%w: read frame payload in %q: %v", ErrCorrupt, seg.name, err)

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/fastabc/fastkit/fsx"
 )
 
 // Check a real bounded file read, not just the slot in isolation. Both
@@ -149,4 +151,45 @@ func TestFileWatcherNilContextStart(t *testing.T) {
 	//nolint:staticcheck // intentionally testing nil context safety
 	w.Start(nil)
 	w.Stop()
+}
+
+func TestFileWatcherConfiguredRootReplacement(t *testing.T) {
+	f := newServingFixture(t)
+	dir := filepath.Join(t.TempDir(), "generation-root")
+	cert, key := f.pair(t, 97, "control.test", x509.ExtKeyUsageServerAuth)
+	writeServingPair(t, dir, cert, key)
+	roots, err := fsx.NewRoots([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := FileWatcherOptions{CertPath: filepath.Join(dir, "cert.pem"), KeyPath: filepath.Join(dir, "key.pem"), Roots: &roots}
+	w, err := NewFileWatcher(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A re-provisioned directory is a new operator root, even if its
+	// name and file contents are unchanged. Recreate Roots to opt in.
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	writeServingPair(t, dir, cert, key)
+	if err := w.reload(); err == nil {
+		t.Fatal("accepted a replaced configured root")
+	}
+	if got := w.Slot().Load(); got == nil || got.Leaf.SerialNumber.Int64() != 97 {
+		t.Fatal("rejected reread lost last-good")
+	}
+	freshRoots, err := fsx.NewRoots([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Roots = &freshRoots
+	reopened, err := NewFileWatcher(opts)
+	if err != nil || reopened.Slot().Load() == nil {
+		t.Fatalf("explicit re-registration failed: %v", err)
+	}
+	opts.Interval = -time.Second
+	if _, err := NewFileWatcher(opts); err == nil {
+		t.Fatal("negative polling interval accepted")
+	}
 }

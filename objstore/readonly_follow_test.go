@@ -30,6 +30,35 @@ type limitedWrapper struct {
 func (w limitedWrapper) Unwrap() objstore.Store     { return w.Store }
 func (w limitedWrapper) MaxTransactionChanges() int { return w.maxOps }
 
+// A host adapter can expose several optional capabilities while retaining
+// uncomparable configuration such as an ordered list of labels.
+type hostAdapter struct {
+	objstore.Store
+	objstore.LeaseStore
+	objstore.ResumeWatcher
+	labels []string
+}
+
+func (w hostAdapter) Unwrap() objstore.Store { return w.Store }
+
+func TestHostAdapterCapabilitiesRespectInnerLayers(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.New()
+	ro := objstore.NewReadOnly(mem)
+	inner := hostAdapter{Store: ro, LeaseStore: mem, ResumeWatcher: mem, labels: []string{"inner"}}
+	outer := hostAdapter{Store: inner, LeaseStore: mem, ResumeWatcher: mem, labels: []string{"outer"}}
+	if !objstore.IsReadOnly(outer) || !objstore.SupportsResumeWatch(outer) || objstore.MaxTransactionChanges(outer) != 0 {
+		t.Fatal("unexpected capabilities through host wrappers")
+	}
+	ls, ok := objstore.LeaseStoreOf(outer)
+	if !ok {
+		t.Fatal("missing read-only lease interface")
+	}
+	if _, _, err := ls.AcquireLease(ctx, objstore.LeaseRequest{Name: "job", Holder: "h", TTL: time.Minute}); !errors.Is(err, objstore.ErrReadOnly) {
+		t.Fatalf("AcquireLease = %v, want ErrReadOnly", err)
+	}
+}
+
 func TestWrapperChainInvariants(t *testing.T) {
 	ctx := t.Context()
 	mem := memory.New()

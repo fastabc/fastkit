@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -141,6 +142,57 @@ func TestPresentedValidityRecoveryBounds(t *testing.T) {
 		gotB, gotE, err := PresentedValidity(&bad, now)
 		if err == nil || errors.Is(err, ErrPresentedValidityWindow) || !gotB.IsZero() || !gotE.IsZero() {
 			t.Fatal("invalid material or zero time classified as recoverable")
+		}
+	}
+}
+
+func TestVerifyPairClientUsagePolicy(t *testing.T) {
+	f := newServingFixture(t)
+	raw, key := f.pair(t, 75, "client.test", x509.ExtKeyUsageClientAuth)
+	pair, err := ParseKeyPairStrict(raw, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := VerifyPolicy{Usage: x509.ExtKeyUsageClientAuth, TrustRoots: f.trust, Now: f.now}
+	if _, err := VerifyPair(&pair, policy); err != nil {
+		t.Fatalf("client verification without DNS binding: %v", err)
+	}
+	policy.AllowAnyServerName = true
+	if _, err := VerifyPair(&pair, policy); err == nil {
+		t.Fatal("server-only option should be rejected for client usage")
+	}
+}
+
+func TestVerifyPairWildcardLengthBoundary(t *testing.T) {
+	f := newServingFixture(t)
+	// The longest permitted wildcard (253 bytes including the wildcard).
+	name := "*." + strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 59)
+	raw, key := f.pair(t, 76, name, x509.ExtKeyUsageServerAuth)
+	pair, err := ParseKeyPairStrict(raw, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyPair(&pair, VerifyPolicy{ExactDNSName: name, TrustRoots: f.trust, Now: f.now}); err != nil {
+		t.Fatalf("legitimate 253-byte literal wildcard: %v", err)
+	}
+	if literalDNSName(name + "a") {
+		t.Fatal("wildcard marker must count toward the DNS name length")
+	}
+}
+
+func TestPresentedValidityRejectsUninitializedSigner(t *testing.T) {
+	f := newServingFixture(t)
+	raw, key := f.pair(t, 77, "control.test", x509.ExtKeyUsageServerAuth)
+	pair, err := ParseKeyPairStrict(raw, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unset ed25519.PrivateKey
+	for _, signer := range []any{unset, &unset} {
+		pair.PrivateKey = signer
+		begin, end, err := PresentedValidity(&pair, f.now)
+		if err == nil || !begin.IsZero() || !end.IsZero() || errors.Is(err, ErrPresentedValidityWindow) {
+			t.Fatal("uninitialized signer must return a structural error")
 		}
 	}
 }

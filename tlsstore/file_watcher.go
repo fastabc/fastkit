@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -51,7 +52,14 @@ type watchRun struct {
 
 // NewFileWatcher eagerly loads and validates the initial certificate pair.
 func NewFileWatcher(opts FileWatcherOptions) (*FileWatcher, error) {
-	if opts.Interval <= 0 {
+	if opts.Interval < 0 {
+		return nil, errors.New("tlsstore: invalid file watcher poll interval")
+	}
+	if opts.Roots != nil {
+		roots := *opts.Roots // Freeze which immutable allowlist governs future polls.
+		opts.Roots = &roots
+	}
+	if opts.Interval == 0 {
 		opts.Interval = DefaultServingFileReloadInterval
 	}
 	certPEM, key, err := readWatchedPair(opts)
@@ -178,10 +186,7 @@ func (w *FileWatcher) reload() error {
 func readWatchedPair(o FileWatcherOptions) ([]byte, []byte, error) {
 	read := func(path string, limit int64) ([]byte, error) {
 		if o.Roots != nil {
-			var err error
-			if path, err = o.Roots.Check(path); err != nil {
-				return nil, err
-			}
+			return o.Roots.ReadFile(path, limit)
 		}
 		return fsx.ReadFileWithin(filepath.Dir(path), filepath.Base(path), limit)
 	}

@@ -10,8 +10,8 @@ import (
 	"github.com/fastabc/fastkit/domainmatch"
 )
 
-// ErrNoCertificate is returned when no matching certificate exists in Store
-// and no Fallback callback is configured.
+// ErrNoCertificate is returned when neither a matching certificate, a fallback,
+// nor a default certificate is available.
 var ErrNoCertificate = errors.New("tlsstore: no matching certificate")
 
 // Entry associates one certificate Slot with DNS names (exact or *.wildcard) and IP literals.
@@ -43,6 +43,8 @@ func NewStore() *Store {
 }
 
 // SetFallback configures a callback invoked when no entry matches the handshake SNI.
+// Return (nil, nil) or ErrNoCertificate to try the default slot. Any other
+// error is returned to the caller; an unavailable provider is not a miss.
 func (s *Store) SetFallback(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
 	if fn == nil {
 		s.fallback.Store(nil)
@@ -64,20 +66,18 @@ func (s *Store) Replace(entries []Entry, defaultSlot *Slot) {
 			continue
 		}
 		for _, d := range e.DNSNames {
-			norm := domainmatch.NormalizeDomain(d)
+			norm := normalizedDNSPattern(d)
 			if norm == "" {
 				continue
 			}
-			if strings.HasPrefix(norm, "*.") {
-				if len(norm) > 2 && !strings.Contains(norm[2:], "*") {
-					next.wildcard[norm[2:]] = e.Slot
-				}
-			} else if !strings.Contains(norm, "*") {
+			if suffix, wild := strings.CutPrefix(norm, "*."); wild {
+				next.wildcard[suffix] = e.Slot
+			} else {
 				next.exact[norm] = e.Slot
 			}
 		}
 		for _, rawIP := range e.IPs {
-			if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil && addr.Zone() == "" {
 				next.ipExact[addr.Unmap()] = e.Slot
 			}
 		}
@@ -99,19 +99,23 @@ func lookupInSnapshot(snap *snapshot, hello *tls.ClientHelloInfo) (*tls.Certific
 				return cert, nil
 			}
 		}
-		if dot := strings.IndexByte(sni, '.'); dot > 0 && dot+1 < len(sni) && strings.IndexByte(sni[:dot], '*') < 0 {
-			if slot := snap.wildcard[sni[dot+1:]]; slot != nil {
-				if cert := slot.Load(); cert != nil {
-					return cert, nil
-				}
-			}
-		}
-		if len(snap.ipExact) > 0 {
+		// An IP literal belongs only to the IP index, even if its textual
+		// suffix happens to match a DNS wildcard. Keep ordinary DNS lookups
+		// off the IP parser.
+		if sni != "" && ((sni[0] >= '0' && sni[0] <= '9') || strings.IndexByte(sni, ':') >= 0) {
 			if addr, err := netip.ParseAddr(sni); err == nil {
 				if slot := snap.ipExact[addr.Unmap()]; slot != nil {
 					if cert := slot.Load(); cert != nil {
 						return cert, nil
 					}
+				}
+				return nil, ErrNoCertificate
+			}
+		}
+		if dot := strings.IndexByte(sni, '.'); dot > 0 && dot+1 < len(sni) && len(sni) <= 253 {
+			if slot := snap.wildcard[sni[dot+1:]]; slot != nil && validWildcardLabel(sni[:dot]) {
+				if cert := slot.Load(); cert != nil {
+					return cert, nil
 				}
 			}
 		}
@@ -127,7 +131,11 @@ func (s *Store) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 		return cert, nil
 	}
 	if fb := s.fallback.Load(); fb != nil && *fb != nil {
-		if cert, err := (*fb)(hello); err == nil && cert != nil {
+		cert, err := (*fb)(hello)
+		if err != nil && !errors.Is(err, ErrNoCertificate) {
+			return nil, err
+		}
+		if err == nil && cert != nil {
 			return cert, nil
 		}
 	}
@@ -139,17 +147,43 @@ func (s *Store) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 	return nil, ErrNoCertificate
 }
 
-// normalizeSNIFast avoids allocations for standard lowercase SNI hostnames without trailing dots.
-func normalizeSNIFast(sni string) string {
-	n := len(sni)
-	if n > 0 && (sni[n-1] == '.' || sni[0] == '[') {
-		return domainmatch.NormalizeDomain(domainmatch.StripAuthority(sni))
+// normalizedDNSPattern accepts a single trailing root dot, never collapses
+// empty labels, and lowercases only after validation against the ASCII grammar.
+func normalizedDNSPattern(raw string) string {
+	name := strings.TrimSuffix(strings.TrimSpace(raw), ".")
+	if !literalDNSName(name) {
+		return ""
 	}
-	for i := range n {
-		c := sni[i]
-		if (c >= 'A' && c <= 'Z') || c <= ' ' || c == ':' {
-			return domainmatch.NormalizeDomain(domainmatch.StripAuthority(sni))
+	return strings.ToLower(name)
+}
+
+func validWildcardLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
 		}
 	}
-	return sni
+	return true
+}
+
+// normalizeSNIFast keeps the authority-input convenience without rewriting
+// malformed DNS labels into different names. Host keys are ASCII.
+func normalizeSNIFast(sni string) string {
+	host := domainmatch.StripAuthority(sni)
+	var upper bool
+	for i := range len(host) {
+		c := host[i]
+		if c >= 0x80 {
+			return ""
+		}
+		upper = upper || (c >= 'A' && c <= 'Z')
+	}
+	if upper {
+		return strings.ToLower(host)
+	}
+	return host
 }

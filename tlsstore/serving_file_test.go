@@ -1,6 +1,7 @@
 package tlsstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -390,11 +392,12 @@ func TestServingFileSourcePollingLifecycle(t *testing.T) {
 	}
 }
 
-// Continually flip a single relative link while reading: every candidate must
-// consist of two files from the same directory descriptor, not two resolutions.
+// Continually flip a single relative link while reading: each successful
+// candidate must use one directory descriptor. A transient generation lookup
+// failure must retain the previously verified pair.
 func TestServingFileConcurrentPublication(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("symlink setup requires privileges")
+		t.Skip("atomic directory symlink replacement is unsupported; see TestOpenServingFileSourceVersionedAndDisabled")
 	}
 	f := newServingFixture(t)
 	dir := t.TempDir()
@@ -410,8 +413,16 @@ func TestServingFileConcurrentPublication(t *testing.T) {
 	o := servingOptions(current, f.trust)
 	o.RootDir = dir
 	s := mustServe(t, o)
+	publish := func(target string) error {
+		temp := filepath.Join(dir, ".next")
+		if err := os.Symlink(target, temp); err != nil {
+			return err
+		}
+		return os.Rename(temp, current)
+	}
 	stop := make(chan struct{})
 	done := make(chan error, 1)
+	publishing := make(chan struct{})
 	go func() {
 		for i := 0; ; i++ {
 			select {
@@ -420,28 +431,52 @@ func TestServingFileConcurrentPublication(t *testing.T) {
 				return
 			default:
 			}
-			target := []string{"a", "b"}[i%2]
-			temp := filepath.Join(dir, ".next")
-			if e := os.Symlink(target, temp); e != nil {
-				done <- e
+			if err := publish([]string{"b", "a"}[i%2]); err != nil {
+				done <- err
 				return
 			}
-			if e := os.Rename(temp, current); e != nil {
-				done <- e
-				return
+			if i == 0 {
+				close(publishing)
 			}
 		}
 	}()
-	defer func() {
+	stopPublishing := sync.OnceFunc(func() {
 		close(stop)
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
-	}()
+	})
+	defer stopPublishing()
+	select {
+	case <-publishing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("publisher did not start")
+	}
 	for range 64 {
-		if e := s.reload(); e != nil {
-			t.Fatalf("mixed generation: %v", e)
+		before := s.snapshot.Load()
+		err := s.reload()
+		if err != nil {
+			if !errors.Is(err, errOpenServingGeneration) {
+				t.Fatalf("mixed or invalid generation: %v", err)
+			}
+			if s.snapshot.Load() != before {
+				t.Fatal("failed generation lookup changed the active pair")
+			}
 		}
+		serial, err := handshakeServing(t, s, "control.test", f.trust)
+		if err != nil || (serial != 51 && serial != 52) {
+			t.Fatalf("invalid serving generation: serial=%d err=%v", serial, err)
+		}
+	}
+	stopPublishing()
+	if err := publish("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reload(); err != nil {
+		t.Fatalf("stable generation did not reload: %v", err)
+	}
+	if serial, err := handshakeServing(t, s, "control.test", f.trust); err != nil || serial != 52 {
+		t.Fatalf("stable generation did not activate: serial=%d err=%v", serial, err)
 	}
 }
 
@@ -555,5 +590,46 @@ func TestServingFileSourceNilAndCanceledContext(t *testing.T) {
 	//nolint:staticcheck // intentionally testing nil context safety
 	if err := ProbeServing(nil, "not-an-addr", "control.test", f.trust, nil, time.Second); err == nil {
 		t.Fatal("expected invalid probe error with nil ctx")
+	}
+}
+
+// Strict PEM inspection and the pair returned for the wire must agree, even
+// when a PEM bundle contains surrounding whitespace between its blocks.
+func TestPEMChainMatchesWireChain(t *testing.T) {
+	f := newServingFixture(t)
+	raw, key := f.pair(t, 95, "control.test", x509.ExtKeyUsageServerAuth)
+	raw = bytes.Replace(raw, []byte("\n-----BEGIN"), []byte("\n  -----BEGIN"), 1)
+	parsed, err := ParseCertificatePEM(raw)
+	if err != nil || len(parsed) != 2 {
+		t.Fatalf("inspect chain: count=%d err=%v", len(parsed), err)
+	}
+	pair, err := ParseKeyPairStrict(raw, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pair.Certificate) != len(parsed) || !bytes.Equal(pair.Leaf.Raw, pair.Certificate[0]) {
+		t.Fatalf("wire chain length %d; expected %d with consistent leaf", len(pair.Certificate), len(parsed))
+	}
+	for i, cert := range parsed {
+		if !bytes.Equal(cert.Raw, pair.Certificate[i]) {
+			t.Fatalf("wire certificate %d differs from inspected certificate", i)
+		}
+	}
+}
+
+// An IP-literal TLS client omits SNI. Such a name is supported only as a
+// single origin: do not report readiness for a multi-name mapping we can't serve.
+func TestServingFileRejectsAmbiguousIPMapping(t *testing.T) {
+	f := newServingFixture(t)
+	for _, names := range [][]string{{"control.test", "127.0.0.1"}, {"127.0.0.1", "::1"}} {
+		dir := t.TempDir()
+		c, k := f.pairNames(t, 96, names, x509.ExtKeyUsageServerAuth)
+		writeServingPair(t, dir, c, k)
+		o := servingOptions(dir, f.trust)
+		o.ServerName, o.ServerNames = "", names
+		if s, err := NewServingFileSource(o); err == nil {
+			s.Stop()
+			t.Errorf("accepted ambiguous mapping %v", names)
+		}
 	}
 }

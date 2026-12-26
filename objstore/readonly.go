@@ -28,11 +28,7 @@ func IsReadOnly(st Store) bool {
 		if !ok {
 			return false
 		}
-		next := u.Unwrap()
-		if next == st {
-			return false
-		}
-		st = next
+		st = u.Unwrap()
 	}
 	return false
 }

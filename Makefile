@@ -7,9 +7,10 @@ export GOWORK := off
 export GOTOOLCHAIN := local
 
 GO ?= go
-# Compare API compatibility against the released v0.3.0 baseline.
-BASE ?= v0.3.0
-API_VERSION ?= next-minor
+# Development releases do not promise compatibility with older SDKs. Opt in
+# to an independent API diagnostic by selecting an explicit published base.
+BASE ?= none
+API_VERSION ?= next-patch
 API_TARGET ?= all
 API_BASE_POLICY ?=
 API_PREFETCH ?= 0
@@ -109,8 +110,8 @@ module-matrix:
 	@"$(FASTRELEASE)" modules --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)"
 
 api-check:
-	@if [ "$(BASE)" = "none" ]; then \
-		echo "api-check: skipped (BASE=none establishes a new baseline)"; \
+	@set -e; if [ "$(BASE)" = "none" ]; then \
+		echo "api-check: skipped (BASE=none; previous SDK compatibility was not evaluated)"; \
 	else \
 		if [ "$(API_PREFETCH)" = "1" ]; then \
 			"$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \

@@ -253,11 +253,7 @@ func MaxTransactionChanges(st Store) int {
 		if !ok {
 			break
 		}
-		next := u.Unwrap()
-		if next == st {
-			break
-		}
-		st = next
+		st = u.Unwrap()
 	}
 	return limit
 }

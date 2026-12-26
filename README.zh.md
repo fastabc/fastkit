@@ -52,7 +52,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `netx` | 严格 `ParseAuthority`、`ParseExplicitBind` 语法，IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes`、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、TCP 辅助及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
 | `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、复用 `netx.ParseAuthority` 拦截数字别名与前导零端口、已知 /96 NAT64 解包、拒绝未知 local-use NAT64 布局、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
 | `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`AuthenticateKeyID`、并发安全 `Close()` 及导出错误哨兵）、外部 `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing`（`FileKeyRingOf`、`KeyRingUnwrapper`）与 HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing` 域子密钥派生、受保护 32 字节密钥解析与加载（`DecodeKey32`、`ParseKey32String`、`ReadKey32File`）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`/`RandomBase64URL`、`ConstantTimeEqual` 与 `RedactSecret`。 |
-| `tlsstore` | 无锁不可变 SNI 证书路由（`Store`）、带 `TrustRoots`/单调 `NotBefore` 与条件回滚的原子校验 `Slot`（`SwapVerified`）、严格 PEM/X.509 密钥对与完整链校验（`ParseKeyPairStrict`、`ParseCertificatePEM`、`ParseTrustRoots`、`CanonicalPEMChain`、支持 `AllowAnyServerName` 的 `VerifyPair`、`VerifyServerCertificate`、`PresentedValidity`）、锚定根目录热重载证书源（支持 `AllowAnyServerName` 与可选 `fsx.OwnerPolicy` 的 `OpenServingFileSource`、`FileWatcher`）、回环 TLS 采纳探针（`ProbeServing`）、受保护且支持取消的轮换 `TicketKeySource`（`NewFileTicketKeySource`、`NewContextTicketKeySource`）及 mTLS 隔离的 RFC 8737 `InstallACMEHandshake`。 |
+| [`tlsstore`](tlsstore/) | `OpenServingFileSource` 从导出的 PEM 提供证书并热加载；`Store` 和 `Slot` 用于内存 SNI 路由。另提供 X.509 密钥对验证、会话票据密钥加载、回环采纳探针和 RFC 8737 握手钩子。不依赖签发器、DNS 服务商或 Worker。 |
 | `wal` | 崩溃安全、排他锁保护的滚动分段 CRC32C 预写日志（16B 段头 + 24B 记录帧），内置无人工睡眠 leader-follower Group Commit、`Sync`/`Stats`/`NextSeq`、缓冲恢复与回放、无锁只读探测与活尾容错回放（`HasSegments`、`ReplayReadOnly`）、`Rotate`/`TruncateBefore`/`Reset` 整段回收、尾残写安全截断与中部损坏 fail-closed。 |
 | `objstore` | 领域中立的版本化 `Store` 与 `LeaseStore` 契约（`Key.Validate`、`LeaseRequest.Validate`、`Range{NamePrefix}`、`MetaLister`、`ResumeWatcher`/`WatchFrom`/`SupportsResumeWatch`、`Follow`、`NewReadOnly`/`ErrReadOnly`/`IsReadOnly`、`LeaseStoreOf`、`Apply`/`CheckOnly` 原子事务、`View`/`Watch`、TTL 对象租约与 `FenceError`），内置零依赖 `memory`（`NewWithOptions`）、`file`（严格二进制 `FKM1`/`FKS1` `snapshot.fks`、无锁后台 `Rotate+TruncateBefore` 压缩、并发写 Group Commit 流水线、无锁 `HasState`/`OpenReadOnly`）、`encrypted`（严格二进制 `FKE2`、AEAD 缓存、`ProtectAll`/`Kinds`、零解密 `ListMeta`、`RekeyWithReport`、`Close`）与 `conformance` 一致性测试套件。 |
 | `httpx` | 精确 `ParseOrigin`、可指定时钟的 `ParseRetryAfter`，统一由 `jsonx.DecodeOne` 驱动的严格 `DecodeJSON`/`DecodeOptionalJSON`（支持 `WithJSONOptions`、`WithAllowUnknownFields`）、先编码后写响应、请求体限制、CORS/安全头、Bearer 提取、被动内容及健康 Handler。 |
@@ -74,7 +74,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 - `FormatAuto` 遇到以 `{` 开头的无效 JSON 会报错，识别 Clash 时会检查后续指令。所有格式的关键词都需显式启用，默认上限为 256。非严格模式会整条跳过无效的 sing-box 规则；严格对象解码拒绝 null 和结构体等价字段冲突，无效 authority 与带 zone 的 IP 不匹配。
 - `NewHTTPClient` 每次发送前都会校验 URL，包括首跳和复用连接。请通过 `client.CloseIdleConnections()` 释放空闲连接，避免将 `client.Transport` 断言为 `*http.Transport`。单独使用 `NewTransport` 时需自行逐次调用 `ValidateURL`。已知 /96 NAT64 的外层与内嵌 IPv4 均受拒绝列表约束。
 - 旧 IP 匹配函数仍将裸 IPv6 当作完整主机。严格 `ParseAuthority` / `ParseOrigin` 默认要求 IPv6 使用括号，拒绝数字别名、通配符、转义、非法 URI 成分与端口，可要求输入本身即规范形式。`ParseExplicitBind` 仅接受数字 IP:port（端口 0 合法），不承担网络监听授权。可信代理的 IPv4 映射前缀在掩码长度至少为 96 位时按 IPv4 匹配。预压缩资源的 gzip 和原文使用不同的强 ETag。
-- 受信目录被替换后须重新创建 `Roots`。新安全读原语要求可信目录与所有者，拒绝观察到的软链和特殊文件，核对打开前后文件身份/权限、实际字节数；Unix 非阻塞打开。`OwnerOnly` 为 0400/0600，`GroupReadable` 另允许 0440/0640；非 Unix 由调用方保证等效 ACL，硬链接和可信发布者并发修改不由本原语授权/序列化。故意使用版本软链时先固定目标代次；旧 `ReadFileWithin` 保留有意固定根/目录语义，并加固非目录与 FIFO 拒绝。
+- 受信目录被替换后须重新创建 `Roots`。新安全读原语要求可信目录与所有者，拒绝观察到的软链和特殊文件，核对打开前后文件身份/权限、实际字节数；Unix 非阻塞打开。`OwnerOnly` 为 0400/0600，`GroupReadable` 另允许 0440/0640；非 Unix 由调用方保证等效 ACL，硬链接和可信发布者并发修改不由本原语授权/序列化。故意使用版本软链时先固定目标代次；旧 `ReadFileWithin` 保留有意固定根/目录语义，并加固非目录与 FIFO 拒绝。 `Roots.ReadFile(path, maxBytes)` 在固定根目录内有界读取普通文件，允许根内软链，但不检查属主和权限；读取秘密文件请用 `ReadRegularAt`。
 - `SafeDialer` 仅支持 TCP/UDP，`DialTimeout` 包含 DNS 与全部拨号；显式 localhost 只能解析至 loopback。拒绝未知 local-use NAT64 布局和 opaque URL。
 - `StageDir` / `PromoteLink` 必须在同一稳定根锁内运行，写入方协作。目标父目录必须已存在，由调用方保证创建父目录的持久化；相同代次可幂等重放；不同内容或过期预期 active link 拒绝。若 `Renamed=true`、`Durable=false`，新代次可能已可见，锁内回读确认，不能盲回滚。同目录 rename 仅在 Unix 上保证原子替换，非 Unix 遵循 OS rename 语义。此 API 非 Unix 不支持目录 fsync：StageDir 在发布前失败，PromoteLink 则可能已 rename 但报告持久化失败。
 - 需重复键和深度策略的配置使用 `jsonx`。默认深度 64 层容器，拒绝无效 UTF-8 与孤立 UTF-16 surrogate 转义；默认 exact 保留 JSON map 成员字符串大小写敏感。`StructFold` 仅对普通 Go struct 解码对象拒绝 Unicode SimpleFold 等价键，map/raw/custom decoder 保留精确字符串比较；即使 struct tag 仅大小写等价也拒绝，不推断数字/自定义 map 键的语义碰撞。顶层 `RejectNull` 不拒绝嵌套 null；错误不复述不可信字段名及读取/自定义解析细节。类型解码失败可能已部分赋值，出错时丢弃目标值；`httpx.DecodeJSON` 与 `httpx.DecodeOptionalJSON` 已统一委托至 `jsonx.DecodeOne`（默认 `DisallowUnknownFields: true`），并支持通过 `httpx.WithJSONOptions` 显式定制解码策略。
@@ -87,6 +87,24 @@ go get github.com/fastabc/fastkit/objstore/etcd
 - ByteBudget 至 MaxInt64 饱和（TryAdd 溢出则拒绝）；Monitor 保证 warning/danger 阈值顺序并限制 hysteresis，使零使用量可恢复，cgroup 计数器使用严格十进制解析。TokenBucket 拒绝非有限或负 rate；合法零 rate 仅保留初始 burst。
 
 ## 快速示例
+
+### 热加载已签发的证书（`tlsstore`，v0.3.2 候选版本）
+
+适用于已有其他进程签发证书的宿主。传入运维方控制的绝对目录，内含 `current/fullchain.pem` 和 `current/privkey.pem`；`current` 可链接到**同一目录内**的不可变版本目录。私有 CA 请传入 `roots`，使用系统信任库则传 `nil`。示例需导入 `context`、`crypto/tls`、`crypto/x509`、`path/filepath` 和 `github.com/fastabc/fastkit/tlsstore`。
+
+```go
+func servingTLS(ctx context.Context, dir, host string, roots *x509.CertPool) (*tls.Config, func(), error) {
+    src, err := tlsstore.OpenServingFileSource(ctx, tlsstore.ServingFileOptions{
+        RootDir: dir, ServerName: host, TrustRoots: roots,
+        CertPath: filepath.Join(dir, "current", "fullchain.pem"),
+        KeyPath:  filepath.Join(dir, "current", "privkey.pem"),
+    })
+    if err != nil { return nil, nil, err }
+    return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: src.GetCertificate}, src.Stop, nil
+}
+```
+
+将返回的配置交给 TLS 监听器。首次加载同步校验；此后默认每 10 分钟轮询，可通过 `Interval` 覆盖。新证书无效时保留旧证书，但不会在已验证的证书路径过期后继续提供它。监听器排空后调用返回的 stop 函数。这里是本地 PEM 热加载，**不会自动续签，也不负责 HTTP 授权**。
 
 ### 安全配置读取与严格输入
 
@@ -233,10 +251,11 @@ make check-root-deps check-submodule-deps
 # 五目标编译库与测试制品（并非异平台运行测试）
 make check-platforms
 
-# 通过 fastrelease v0.1.5 执行离线只读发版门禁与 API 兼容性检查
-make release-check
-make api-check API_PREFETCH=1
+# 用精确最低 Go 版本验收冻结的根模块候选。
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.2 RELEASE_CHECK=1
 ```
+
+开发阶段的 v0.3.2 通过消费端测试验收当前公开契约；与旧版的 API 兼容性不作为发布门禁。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

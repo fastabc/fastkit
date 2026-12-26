@@ -47,7 +47,8 @@ type Options struct {
 	CompactBytes int64
 	// WALSegmentMaxBytes bounds individual WAL segment size (default 16 MiB).
 	WALSegmentMaxBytes int64
-	// MaxSnapshotBytes bounds snapshot.fks size on Open (default 128 MiB).
+	// MaxSnapshotBytes bounds snapshot.fks size on read and checkpoint (default
+	// 128 MiB). A checkpoint over the limit retains the prior snapshot and WAL.
 	MaxSnapshotBytes int64
 	// WatchBuffer sets per-watcher channel capacity (default 1024).
 	WatchBuffer int

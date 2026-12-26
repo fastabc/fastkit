@@ -250,3 +250,40 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 		}
 	})
 }
+
+func TestNamedLeaseTermsAcrossMembers(t *testing.T) {
+	ctx := t.Context()
+	endpoints := etcdtest.StartCluster(t, 3).Endpoints()
+	req := objstore.LeaseRequest{Name: "maintenance", Holder: "worker", TTL: 10 * time.Second}
+	var previous int64
+	for _, i := range []int{0, 1, 2, 0} {
+		s, err := etcd.Open(ctx, etcd.Config{Endpoints: endpoints[i : i+1], Prefix: "/multi-member-terms", DialTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		lease, ok, err := s.AcquireLease(ctx, req)
+		if err != nil || !ok || lease.Token <= previous {
+			t.Fatalf("member %d: acquire = (%+v, %v, %v), previous term %d", i, lease, ok, err, previous)
+		}
+		if previous != 0 {
+			stale := req
+			stale.Token = previous
+			if err := s.ReleaseLease(ctx, stale); !errors.Is(err, objstore.ErrConflict) {
+				t.Fatalf("stale ReleaseLease = %v, want ErrConflict", err)
+			}
+		}
+		req.Token, previous = lease.Token, lease.Token
+		renewed, ok, err := s.RenewLease(ctx, req)
+		if err != nil || !ok || renewed.Token != lease.Token {
+			t.Fatalf("renew = (%+v, %v, %v), want unchanged term", renewed, ok, err)
+		}
+		if err := s.ReleaseLease(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		keys, err := s.Client().Get(ctx, s.Prefix()+"/", clientv3.WithPrefix(), clientv3.WithCountOnly())
+		if err != nil || keys.Count != 0 {
+			t.Fatalf("released namespace = %+v, %v; want no keys", keys, err)
+		}
+	}
+}

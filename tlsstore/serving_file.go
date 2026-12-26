@@ -20,14 +20,19 @@ import (
 // Hosts can choose a shorter or longer interval explicitly.
 const DefaultServingFileReloadInterval = 10 * time.Minute
 
+var errOpenServingGeneration = errors.New("tlsstore: cannot open serving generation within root")
+
 // ServingFileOptions binds explicit DNS/IP names (or any SNI when
 // AllowAnyServerName is set) to a single read-only pair.
 // Provide ServerName for one name, ServerNames for a SAN group, or
 // AllowAnyServerName for trust-only verification without a fixed SNI (mutually
-// exclusive). A candidate must validate before its atomic adoption.
+// exclusive). An IP literal must be the sole configured name, since IP-literal
+// clients omit SNI. A candidate must validate before its atomic adoption.
 // CertPath and KeyPath must be absolute, distinct regular files in one directory.
-// For a publisher atomically switching current -> versions/<id>, specify its stable
+// For a versioned publisher switching current -> versions/<id>, specify its stable
 // trusted parent as RootDir; all links below it must remain inside the root.
+// Use atomic replacement where supported; failed concurrent resolutions or
+// publication gaps keep the last-good verified pair until it expires.
 // The root and publisher directories must be controlled by a trusted operator.
 // Owner optionally enforces Unix UID ownership on the certificate/key files
 // (and current-user-or-root ownership on RootDir and generation directories).
@@ -149,7 +154,10 @@ func NewServingFileSource(o ServingFileOptions) (*ServingFileSource, error) {
 		}
 		nameSet[host] = struct{}{}
 		names = append(names, host)
-		if _, err := netip.ParseAddr(host); len(rawNames) == 1 && err == nil {
+		if _, err := netip.ParseAddr(host); err == nil {
+			if len(rawNames) != 1 {
+				return nil, errors.New("tlsstore: IP literal requires a single serving name")
+			}
 			ipName = host
 		}
 	}
@@ -241,6 +249,9 @@ func (s *ServingFileSource) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+				if ctx.Err() != nil {
+					return
+				}
 				err := s.reload()
 				if err == nil {
 					lastError = ""
@@ -280,11 +291,16 @@ func (s *ServingFileSource) ReadyFor(host string) bool {
 }
 
 func normalizeServingName(raw string) (string, bool) {
-	if !ValidServerName(raw) {
-		return "", false
+	if mayBeIPLiteral(raw) {
+		if ip, err := netip.ParseAddr(raw); err == nil {
+			if ip.Zone() != "" {
+				return "", false
+			}
+			return ip.String(), true
+		}
 	}
-	if ip, err := netip.ParseAddr(raw); err == nil {
-		return ip.String(), true
+	if !validDNSLabels(raw) {
+		return "", false
 	}
 	return strings.ToLower(raw), true
 }
@@ -329,9 +345,22 @@ func (s *ServingFileSource) reload() error {
 	}
 	// OpenRoot confines relative links to base and pins the generation directory
 	// descriptor. A concurrent current rename cannot mix certificate and key.
-	gen, err := base.OpenRoot(s.relDir)
+	// The final dot forces a directory traversal before the last open.
+	// Go 1.25 on Unix otherwise opens the last component before checking
+	// that it is a directory, which can block polling and shutdown.
+	genPath := s.relDir + string(filepath.Separator) + "."
+	var gen *os.Root
+	// Link resolution is itself a sequence of filesystem operations. Even
+	// an atomic publication can temporarily make it fail. Retry a fixed
+	// number of times without relaxing the root boundary.
+	for range 3 {
+		gen, err = base.OpenRoot(genPath)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
-		return errors.New("tlsstore: cannot open serving generation within root")
+		return errOpenServingGeneration
 	}
 	defer func() { _ = gen.Close() }()
 	if info, err := gen.Stat("."); err != nil || !fsx.PermissionsAllow(info.Mode(), fsx.OperatorManaged) || fsx.CheckOwner(info, dirOwner) != nil {

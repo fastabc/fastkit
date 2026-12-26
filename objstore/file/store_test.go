@@ -448,3 +448,56 @@ func BenchmarkFilePutParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestOversizeCheckpointPreservesWAL(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "store")
+	opts := file.Options{MaxSnapshotBytes: 1024}
+	s, err := file.Open(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	key := objstore.Key{Kind: "cfg", Name: "keep"}
+	if _, err := s.Create(ctx, objstore.Object{Key: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(dir, "snapshot.fks")
+	before, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := bytes.Repeat([]byte("b"), int(opts.MaxSnapshotBytes))
+	if _, err := s.Put(ctx, objstore.Object{Key: key, Data: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(); err == nil {
+		t.Fatal("oversized checkpoint accepted")
+	}
+	if err := s.Close(); err == nil {
+		t.Fatal("oversized close checkpoint accepted")
+	}
+	after, err := os.ReadFile(snapshot)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("prior checkpoint changed: %v", err)
+	}
+	reopened, err := file.Open(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	got, err := reopened.Get(ctx, key)
+	if err != nil || !bytes.Equal(got.Data, payload) {
+		t.Fatalf("WAL update not recovered: %v", err)
+	}
+	if err := reopened.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close after reducing checkpoint: %v", err)
+	}
+}
