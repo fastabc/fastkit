@@ -62,7 +62,11 @@ func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, tok
 		if err != nil {
 			return 0, err
 		}
-		ops = append(ops, clientv3.OpPut(key, string(data)))
+		if obj.Lease > 0 {
+			ops = append(ops, clientv3.OpPut(key, string(data), clientv3.WithLease(clientv3.LeaseID(obj.Lease))))
+		} else {
+			ops = append(ops, clientv3.OpPut(key, string(data)))
+		}
 	}
 	txn := s.client.Txn(ctx)
 	if len(cmps) > 0 {
@@ -72,6 +76,9 @@ func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, tok
 		txn = txn.Then(ops...)
 	}
 	result, err := txn.Commit()
+	if isEtcdLeaseNotFound(err) {
+		return 0, objstore.ErrLeaseNotFound
+	}
 	if err != nil {
 		return 0, err
 	}

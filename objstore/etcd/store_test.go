@@ -287,3 +287,96 @@ func TestNamedLeaseTermsAcrossMembers(t *testing.T) {
 		}
 	}
 }
+
+func TestNamedLeaseRenewalAvoidsUnchangedMetadataWrites(t *testing.T) {
+	ctx := t.Context()
+	cluster := etcdtest.StartCluster(t, 1)
+	s, _, prefix := etcdtest.OpenIsolatedStore(t, cluster.Endpoints(), "/renewal")
+	observer := etcd.New(s.Client(), prefix)
+	req := objstore.LeaseRequest{Name: "coordinator", Holder: "worker", Metadata: "stable", TTL: 8 * time.Second}
+	first, ok, err := s.AcquireLease(ctx, req)
+	if err != nil || !ok {
+		t.Fatalf("acquire: %v, %v", ok, err)
+	}
+	req.Token = first.Token
+	rev := func() int64 {
+		t.Helper()
+		r, err := s.Client().Get(ctx, prefix+"/leases/coordinator")
+		if err != nil || len(r.Kvs) != 1 {
+			t.Fatalf("read lease revision: %v", err)
+		}
+		return r.Kvs[0].ModRevision
+	}
+	beforeRev := rev()
+	before, err := observer.GetLease(ctx, req.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait until native TTL has actually dropped by at least one second.
+	// No assumption about exact wall-clock scheduling at the server.
+	time.Sleep(1200 * time.Millisecond)
+	renewed, ok, err := s.RenewLease(ctx, req)
+	if err != nil || !ok || renewed.Token != first.Token || renewed.Metadata != req.Metadata {
+		t.Fatalf("renew: %+v, %t, %v", renewed, ok, err)
+	}
+	if afterRev := rev(); afterRev != beforeRev {
+		t.Errorf("unchanged metadata caused MVCC put: %d -> %d", beforeRev, afterRev)
+	}
+	observed, err := observer.GetLease(ctx, req.Name)
+	if err != nil || observed.Token != first.Token || !observed.ExpiresAt.After(before.ExpiresAt) {
+		t.Fatalf("fresh adapter did not observe native renewal: before=%+v after=%+v err=%v", before, observed, err)
+	}
+	if observed.ExpiresAt.After(time.Now().Add(req.TTL)) || observed.UpdatedAt.After(time.Now()) {
+		t.Fatalf("observer overestimated lease time: %+v", observed)
+	}
+	req.Metadata = "changed"
+	if updated, ok, err := s.RenewLease(ctx, req); err != nil || !ok || updated.Token != first.Token || rev() <= beforeRev {
+		t.Fatalf("metadata update not reflected durably: %+v %t %v", updated, ok, err)
+	}
+	if got, err := observer.GetLease(ctx, req.Name); err != nil || got.Metadata != req.Metadata {
+		t.Fatalf("observed changed metadata: %+v %v", got, err)
+	}
+	next, ok, err := s.AcquireLease(ctx, req)
+	if err != nil || !ok || next.Token <= first.Token {
+		t.Fatalf("reacquire: %+v %t %v", next, ok, err)
+	}
+	latestRev := rev()
+	if _, ok, err := s.RenewLease(ctx, req); err != nil || ok || rev() != latestRev {
+		t.Fatalf("stale renewal mutated current term: %t %v", ok, err)
+	}
+	req.Token = next.Token
+	if err := s.ReleaseLease(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observer.GetLease(ctx, req.Name); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("released lease: %v", err)
+	}
+
+	req.Name, req.TTL, req.Token = "expiring", time.Second, 0
+	expiring, ok, err := s.AcquireLease(ctx, req)
+	if err != nil || !ok {
+		t.Fatalf("acquire expiring term: %t %v", ok, err)
+	}
+	req.Token = expiring.Token
+	eventual, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := observer.GetLease(eventual, req.Name)
+		if errors.Is(err, objstore.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ticker.C:
+		case <-eventual.Done():
+			t.Fatal("native expiry never became visible")
+		}
+	}
+	if _, ok, err := s.RenewLease(ctx, req); ok || err != nil && !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("expired native lease renewed: %t %v", ok, err)
+	}
+}

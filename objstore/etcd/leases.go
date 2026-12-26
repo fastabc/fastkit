@@ -4,19 +4,74 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/fastabc/fastkit/objstore"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-// GetLease implements objstore.LeaseStore.
+// GetLease observes the named term and derives its timing from native TTL,
+// rather than treating the persisted metadata's timestamp as current. The
+// estimate is deliberately conservative: sample before the TTL RPC and use
+// whole seconds without rounding up. Re-read the lease key linearly to
+// ensure the observed TTL still belongs to the same current term.
 func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, error) {
 	if name == "" {
 		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
 	}
-	current, err := s.readLease(ctx, s.leaseKey(name))
-	return current.Lease, err
+	key := s.leaseKey(name)
+	for range 3 {
+		current, err := s.readLease(ctx, key)
+		if err != nil {
+			return objstore.Lease{}, err
+		}
+		observedAt := time.Now().UTC()
+		ttl, err := s.client.TimeToLive(ctx, current.nativeID)
+		if isEtcdLeaseNotFound(err) || err == nil && (ttl == nil || ttl.TTL < 0) {
+			// A successor may already be present: re-read rather than
+			// reporting an expired term as current.
+			if same, checkErr := s.sameLeaseRevision(ctx, key, current); checkErr != nil {
+				return objstore.Lease{}, checkErr
+			} else if same {
+				return objstore.Lease{}, objstore.ErrNotFound
+			}
+			continue
+		}
+		if err != nil {
+			return objstore.Lease{}, err
+		}
+		maxSecs := int64(math.MaxInt64 / int64(time.Second))
+		if ttl.TTL > maxSecs || ttl.GrantedTTL <= 0 || ttl.GrantedTTL > maxSecs {
+			return objstore.Lease{}, objstore.ErrInvalidLeaseTTL
+		}
+		same, err := s.sameLeaseRevision(ctx, key, current)
+		if err != nil {
+			return objstore.Lease{}, err
+		}
+		if !same {
+			continue
+		}
+		current.ExpiresAt = observedAt.Add(time.Duration(ttl.TTL) * time.Second)
+		current.UpdatedAt = current.ExpiresAt.Add(-time.Duration(ttl.GrantedTTL) * time.Second)
+		if current.UpdatedAt.After(observedAt) {
+			// Native failover may extend a lease; never claim a future
+			// update time while reporting the conservative TTL estimate.
+			current.UpdatedAt = observedAt
+		}
+		return current.Lease, nil
+	}
+	return objstore.Lease{}, objstore.ErrConflict
+}
+
+// sameLeaseRevision confirms the pre-operation snapshot through a read-only
+// linearizable lookup; no MVCC revision or lease attachment is modified.
+func (s *Store) sameLeaseRevision(ctx context.Context, key string, current observedLease) (bool, error) {
+	res, err := s.client.Get(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	return len(res.Kvs) == 1 && res.Kvs[0].ModRevision == current.revision && clientv3.LeaseID(res.Kvs[0].Lease) == current.nativeID, nil
 }
 
 // AcquireLease implements objstore.LeaseStore. Ownership expiry is strictly
@@ -111,8 +166,25 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 	if ka == nil || ka.TTL <= 0 {
 		return current.Lease, false, nil
 	}
+	if ka.TTL > int64(math.MaxInt64/int64(time.Second)) {
+		return objstore.Lease{}, false, objstore.ErrInvalidLeaseTTL
+	}
 	current.ExpiresAt = now.Add(time.Duration(ka.TTL) * time.Second)
 	current.UpdatedAt = now
+	if current.Metadata == req.Metadata {
+		// The native lessor already refreshed expiry. A KV write just to
+		// persist timestamps is redundant. Confirm the term after the
+		// keepalive, since a concurrent release or acquisition may have
+		// invalidated ownership during that RPC.
+		same, err := s.sameLeaseRevision(ctx, key, current)
+		if err != nil {
+			return objstore.Lease{}, false, err
+		}
+		if !same {
+			return objstore.Lease{}, false, objstore.ErrConflict
+		}
+		return current.Lease, true, nil
+	}
 	current.Metadata = req.Metadata
 	value, err := json.Marshal(storedLease(current.Lease))
 	if err != nil {

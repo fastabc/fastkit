@@ -12,6 +12,9 @@ import (
 // Watch implements objstore.Store, pushing single-range Kind/Scope/NamePrefix
 // filters into etcd's watch prefix while filtering multi-range watches cleanly.
 func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if err := objstore.ValidateWatchRanges(ranges); err != nil {
+		return nil, err
+	}
 	prefix := s.watchPrefix(ranges)
 	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
 	if err != nil {
@@ -26,6 +29,9 @@ func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan obj
 // callers can resume without gaps after a View snapshot. If afterRevision has
 // been compacted on the etcd server, the returned channel closes cleanly.
 func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if err := objstore.ValidateWatchRanges(ranges); err != nil {
+		return nil, err
+	}
 	if afterRevision < 0 {
 		return nil, objstore.ErrInvalidRevision
 	}

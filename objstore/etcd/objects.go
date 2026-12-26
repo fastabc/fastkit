@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
+
 	"github.com/fastabc/fastkit/objstore"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -24,48 +26,87 @@ func (s *Store) Get(ctx context.Context, key objstore.Key) (objstore.Object, err
 	return s.decodeObjectKV(resp.Kvs[0])
 }
 
-// List implements objstore.Store, pushing Scope, Kind, and NamePrefix into the
-// etcd key prefix whenever available.
+// rangeOptions deliberately does not push Limit into etcd: escaped key byte
+// order differs from the public decoded (Scope, Kind, Name) order. Applying
+// a backend limit before filtering and ordering could return the wrong objects.
+func rangeOptions(keysOnly bool) []clientv3.OpOption {
+	opts := []clientv3.OpOption{clientv3.WithPrefix()}
+	if keysOnly {
+		opts = append(opts, clientv3.WithKeysOnly())
+	}
+	return opts
+}
+
+func (s *Store) decodeRangeKV(kv *mvccpb.KeyValue, keysOnly bool) (objstore.Object, error) {
+	if !keysOnly {
+		return s.decodeObjectKV(kv)
+	}
+	key, err := s.parseObjectKey(string(kv.Key))
+	if err != nil {
+		return objstore.Object{}, err
+	}
+	return objstore.Object{Key: key, Revision: kv.ModRevision}, nil
+}
+
+// List implements objstore.Store, pushing selectors and key-only projection
+// into etcd when possible, and enforcing the portable decoded-key ordering.
 func (s *Store) List(ctx context.Context, r objstore.Range) ([]objstore.Object, error) {
-	prefix := s.objectListPrefix(r)
-	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Get(ctx, s.objectListPrefix(r), rangeOptions(r.KeysOnly)...)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]objstore.Object, 0, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
-		obj, err := s.decodeObjectKV(kv)
+		obj, err := s.decodeRangeKV(kv, r.KeysOnly)
 		if err != nil {
 			return nil, err
 		}
-		if !r.Matches(obj.Key) {
-			continue
+		if r.Matches(obj.Key) {
+			out = append(out, obj)
 		}
-		out = append(out, obj)
 	}
 	objstore.SortObjects(out)
+	if r.Limit > 0 && len(out) > r.Limit {
+		out = out[:r.Limit:r.Limit]
+	}
 	return out, nil
 }
 
-// ListMeta implements objstore.MetaLister without allocating or copying Data.
+// ListMeta implements objstore.MetaLister without allocating/copying Data.
 func (s *Store) ListMeta(ctx context.Context, r objstore.Range) ([]objstore.ObjectMeta, error) {
-	prefix := s.objectListPrefix(r)
-	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Get(ctx, s.objectListPrefix(r), rangeOptions(r.KeysOnly)...)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]objstore.ObjectMeta, 0, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
-		meta, err := s.decodeObjectMetaKV(kv)
-		if err != nil {
-			return nil, err
+		var meta objstore.ObjectMeta
+		if r.KeysOnly {
+			obj, err := s.decodeRangeKV(kv, true)
+			if err != nil {
+				return nil, err
+			}
+			meta = objstore.ObjectMeta{Key: obj.Key, Revision: obj.Revision}
+		} else {
+			meta, err = s.decodeObjectMetaKV(kv)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if !r.Matches(meta.Key) {
-			continue
+		if r.Matches(meta.Key) {
+			out = append(out, meta)
 		}
-		out = append(out, meta)
 	}
 	objstore.SortObjectMeta(out)
+	if r.Limit > 0 && len(out) > r.Limit {
+		out = out[:r.Limit:r.Limit]
+	}
 	return out, nil
 }
 
