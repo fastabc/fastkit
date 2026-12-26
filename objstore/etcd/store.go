@@ -59,6 +59,8 @@ var (
 	_ objstore.LeaseStore         = (*Store)(nil)
 	_ objstore.TransactionLimiter = (*Store)(nil)
 	_ objstore.TransactionLimiter = fencedStore{}
+	_ objstore.ResumeWatcher      = (*Store)(nil)
+	_ objstore.ResumeWatcher      = fencedStore{}
 )
 
 type storedObject struct {

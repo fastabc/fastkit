@@ -1,5 +1,13 @@
 package objstore
 
+import (
+	"context"
+	"errors"
+)
+
+// ErrInvalidRevision indicates a negative revision passed to WatchFrom.
+var ErrInvalidRevision = errors.New("objstore: invalid negative watch revision")
+
 // EventType identifies a put or delete watch notification.
 type EventType uint8
 
@@ -52,4 +60,28 @@ func FilterRevision(batch RevisionBatch, ranges []Range) RevisionBatch {
 		out = append(out, cloned)
 	}
 	return RevisionBatch{Revision: batch.Revision, Events: out}
+}
+
+// ResumeWatcher is an optional Store capability that streams committed
+// revision batches strictly after afterRevision (typically obtained from View).
+//
+// If afterRevision is older than the backend's retained history window (for
+// example compacted in etcd or evicted from an in-memory ring), WatchFrom
+// returns a closed channel with a nil error so callers resync via View and
+// resubscribe without silently missing revisions.
+type ResumeWatcher interface {
+	WatchFrom(ctx context.Context, afterRevision int64, ranges ...Range) (<-chan RevisionBatch, error)
+}
+
+// WatchFrom invokes st's ResumeWatcher fast path when implemented, returning
+// errors.ErrUnsupported otherwise.
+func WatchFrom(ctx context.Context, st Store, afterRevision int64, ranges ...Range) (<-chan RevisionBatch, error) {
+	if st == nil {
+		return nil, errors.ErrUnsupported
+	}
+	rw, ok := st.(ResumeWatcher)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return rw.WatchFrom(ctx, afterRevision, ranges...)
 }

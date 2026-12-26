@@ -84,3 +84,40 @@ func TestFenceErrorAndFilterRevision(t *testing.T) {
 		t.Fatalf("canceled UpdateJSON = %v", err)
 	}
 }
+
+type stubStore struct{ Store }
+type stubLeaseStore struct {
+	stubStore
+	LeaseStore
+}
+type wrapStore struct {
+	Store
+	inner Store
+}
+
+func (w *wrapStore) Unwrap() Store { return w.inner }
+
+func TestLeaseStoreOfAndWatchFromUnsupported(t *testing.T) {
+	if _, ok := LeaseStoreOf(nil); ok {
+		t.Fatal("LeaseStoreOf(nil) = true")
+	}
+	if _, ok := LeaseStoreOf(stubStore{}); ok {
+		t.Fatal("LeaseStoreOf(non-lease) = true")
+	}
+	base := stubLeaseStore{}
+	wrapped := &wrapStore{inner: &wrapStore{inner: base}}
+	got, ok := LeaseStoreOf(wrapped)
+	if !ok || got != base {
+		t.Fatalf("LeaseStoreOf(nested) = (%v, %v), want %v", got, ok, base)
+	}
+	// Cyclic Unwrapper must terminate safely instead of looping infinitely.
+	a := &wrapStore{}
+	b := &wrapStore{inner: a}
+	a.inner = b
+	if _, ok := LeaseStoreOf(a); ok {
+		t.Fatal("LeaseStoreOf(cycle) = true")
+	}
+	if _, err := WatchFrom(t.Context(), stubStore{}, 0); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("WatchFrom(unsupported) = %v, want ErrUnsupported", err)
+	}
+}

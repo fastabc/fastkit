@@ -61,6 +61,48 @@ func RunViewAndWatchConformance(t *testing.T, open func(*testing.T) objstore.Sto
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Watch Delete event")
 	}
+
+	// ResumeWatcher.WatchFrom delivers events committed after a View snapshot
+	// without gaps and continues streaming subsequent mutations.
+	if rw, ok := st.(objstore.ResumeWatcher); ok {
+		if _, err := rw.WatchFrom(ctx, -1, rApp); !errors.Is(err, objstore.ErrInvalidRevision) {
+			t.Fatalf("WatchFrom(-1) = %v, want ErrInvalidRevision", err)
+		}
+		snap, err := st.View(ctx, []objstore.Range{rApp})
+		if err != nil {
+			t.Fatalf("View before WatchFrom: %v", err)
+		}
+		kGap := objstore.Key{Scope: "acme", Kind: "cfg", Name: "gw/gap"}
+		gapObj, err := st.Create(ctx, objstore.Object{Key: kGap, Data: []byte("gap-v1")})
+		if err != nil {
+			t.Fatalf("Create during watch gap: %v", err)
+		}
+		resumed, err := rw.WatchFrom(ctx, snap.Revision, rApp)
+		if err != nil {
+			t.Fatalf("WatchFrom: %v", err)
+		}
+		select {
+		case batch, open := <-resumed:
+			if !open || batch.Revision != gapObj.Revision || len(batch.Events) != 1 || batch.Events[0].Object.Key != kGap || string(batch.Events[0].Object.Data) != "gap-v1" {
+				t.Fatalf("unexpected WatchFrom replay batch: open=%v batch=%+v", open, batch)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for WatchFrom replay batch")
+		}
+		kNext := objstore.Key{Scope: "acme", Kind: "cfg", Name: "gw/next"}
+		nextObj, err := st.Create(ctx, objstore.Object{Key: kNext, Data: []byte("next-v1")})
+		if err != nil {
+			t.Fatalf("Create live after WatchFrom: %v", err)
+		}
+		select {
+		case batch, open := <-resumed:
+			if !open || batch.Revision != nextObj.Revision || len(batch.Events) != 1 || batch.Events[0].Object.Key != kNext {
+				t.Fatalf("unexpected WatchFrom live batch: open=%v batch=%+v", open, batch)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for WatchFrom live batch")
+		}
+	}
 }
 
 // RunLeaseConformance verifies named LeaseStore acquisition/renewal/expiry/release

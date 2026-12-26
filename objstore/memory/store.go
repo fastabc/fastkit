@@ -12,9 +12,10 @@ type Store struct {
 }
 
 var (
-	_ objstore.Store      = (*Store)(nil)
-	_ objstore.MetaLister = (*Store)(nil)
-	_ objstore.LeaseStore = (*Store)(nil)
+	_ objstore.Store         = (*Store)(nil)
+	_ objstore.MetaLister    = (*Store)(nil)
+	_ objstore.LeaseStore    = (*Store)(nil)
+	_ objstore.ResumeWatcher = (*Store)(nil)
 )
 
 // New creates an empty in-memory Store.

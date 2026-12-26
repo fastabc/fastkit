@@ -178,3 +178,55 @@ func BenchmarkFilePutAtScale(b *testing.B) {
 		})
 	}
 }
+
+func TestFileWatchFromAcrossRestartClosesStaleRevision(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "watchfrom-restart")
+	s1, err := file.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o1, err := s1.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "a"}, Data: []byte("1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "b"}, Data: []byte("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := file.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	// Stale pre-restart revision must close immediately to force a View resync.
+	staleCh, err := s2.WatchFrom(ctx, o1.Revision, objstore.Range{Kind: "cfg"})
+	if err != nil {
+		t.Fatalf("WatchFrom stale: %v", err)
+	}
+	if _, ok := <-staleCh; ok {
+		t.Fatal("expected closed channel for pre-restart revision")
+	}
+
+	// Current View revision resumes cleanly without gap.
+	v, err := s2.View(ctx, []objstore.Range{{Kind: "cfg"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o3, err := s2.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "c"}, Data: []byte("3")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := s2.WatchFrom(ctx, v.Revision, objstore.Range{Kind: "cfg"})
+	if err != nil {
+		t.Fatalf("WatchFrom current: %v", err)
+	}
+	batch, ok := <-ch
+	if !ok || batch.Revision != o3.Revision || len(batch.Events) != 1 || batch.Events[0].Object.Key.Name != "c" {
+		t.Fatalf("unexpected WatchFrom batch after restart: ok=%v batch=%+v", ok, batch)
+	}
+}

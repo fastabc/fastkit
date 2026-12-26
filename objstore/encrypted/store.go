@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/objstore"
@@ -19,13 +21,14 @@ const (
 	envelopeMarker     = "fastkit.objstore.v1"
 	envelopeVersion    = 1
 	aadDomain          = "fastkit.objstore.enc.v1"
+	maxScopeLen        = 256
 	defaultMaxPlain    = 16 << 20
 	hardMaxPlain       = 64 << 20
 	maxRekeyCASRetries = 8
 )
 
 var (
-	// ErrInvalidPolicy reports missing Scope, Keys, or empty Kinds allowlist.
+	// ErrInvalidPolicy reports missing Scope, Keys, or empty/conflicting Kinds/ProtectAll.
 	ErrInvalidPolicy = errors.New("objstore/encrypted: invalid encryption policy")
 	// ErrInvalidCiphertext reports a malformed, unauthenticated, or unexpected
 	// plaintext record for a protected Kind.
@@ -37,11 +40,17 @@ var (
 // Policy configures transparent encryption at rest for an objstore.Store.
 type Policy struct {
 	// Scope uniquely identifies this cluster or deployment and is bound into
-	// AEAD AAD to prevent cross-deployment ciphertext replay.
+	// AEAD AAD to prevent cross-deployment ciphertext replay. Must be 1..256
+	// bytes of valid UTF-8 with no control characters or leading/trailing
+	// whitespace (identifiers like "fastmesh.local:ctrl-1" or SPIFFE URIs are valid).
 	Scope string
 	// Kinds is the explicit allowlist of Object.Key.Kind values encrypted at
-	// rest. Must contain at least one enabled kind (fail-closed).
+	// rest. Either Kinds must contain at least one enabled kind, or ProtectAll
+	// must be true (not both; zero-value Policy fails closed).
 	Kinds map[string]bool
+	// ProtectAll encrypts every non-empty Object.Key.Kind at rest. Mutually
+	// exclusive with a non-empty Kinds allowlist.
+	ProtectAll bool
 	// Keys supplies active and historical 32-byte KEKs (e.g. FileKeyRing or
 	// DomainKeyRing).
 	Keys cryptox.KeyRing
@@ -61,12 +70,14 @@ type envelope struct {
 }
 
 // Store wraps an objstore.Store with transparent AES-256-GCM encryption for
-// configured Kinds while preserving CAS, transactions, fencing, and zero-
-// decryption ListMeta.
+// configured Kinds while preserving CAS, transactions, fencing, WatchFrom,
+// and zero-decryption ListMeta. Use objstore.LeaseStoreOf to access an
+// underlying LeaseStore through encrypted wrappers.
 type Store struct {
 	inner      objstore.Store
 	scope      string
 	kinds      map[string]bool
+	protectAll bool
 	keys       cryptox.KeyRing
 	maxPlain   int
 	allowPlain bool
@@ -76,11 +87,26 @@ var (
 	_ objstore.Store              = (*Store)(nil)
 	_ objstore.MetaLister         = (*Store)(nil)
 	_ objstore.TransactionLimiter = (*Store)(nil)
+	_ objstore.Unwrapper          = (*Store)(nil)
+	_ objstore.ResumeWatcher      = (*Store)(nil)
 )
+
+func validScope(scope string) bool {
+	if len(scope) < 1 || len(scope) > maxScopeLen || strings.TrimSpace(scope) != scope || !utf8.ValidString(scope) {
+		return false
+	}
+	for i := range len(scope) {
+		ch := scope[i]
+		if ch < 0x20 || ch == 0x7f {
+			return false
+		}
+	}
+	return true
+}
 
 // Wrap constructs an encrypted Store view over inner.
 func Wrap(inner objstore.Store, policy Policy) (*Store, error) {
-	if inner == nil || policy.Keys == nil || !cryptox.ValidKeyID(policy.Scope) {
+	if inner == nil || policy.Keys == nil || !validScope(policy.Scope) {
 		return nil, ErrInvalidPolicy
 	}
 	kinds := make(map[string]bool, len(policy.Kinds))
@@ -89,7 +115,7 @@ func Wrap(inner objstore.Store, policy Policy) (*Store, error) {
 			kinds[k] = true
 		}
 	}
-	if len(kinds) == 0 {
+	if policy.ProtectAll == (len(kinds) > 0) {
 		return nil, ErrInvalidPolicy
 	}
 	maxPlain := policy.MaxPlaintext
@@ -103,13 +129,14 @@ func Wrap(inner objstore.Store, policy Policy) (*Store, error) {
 		inner:      inner,
 		scope:      policy.Scope,
 		kinds:      kinds,
+		protectAll: policy.ProtectAll,
 		keys:       policy.Keys,
 		maxPlain:   maxPlain,
 		allowPlain: policy.AllowPlaintextRead,
 	}, nil
 }
 
-// Unwrap returns the underlying unencrypted store (for tests or raw inspection).
+// Unwrap returns the underlying unencrypted store (for tests, LeaseStoreOf, or raw inspection).
 func (s *Store) Unwrap() objstore.Store { return s.inner }
 
 // MaxTransactionChanges implements objstore.TransactionLimiter.
@@ -118,6 +145,9 @@ func (s *Store) MaxTransactionChanges() int {
 }
 
 func (s *Store) protects(kind string) bool {
+	if s.protectAll {
+		return kind != ""
+	}
 	return s.kinds[kind]
 }
 
@@ -347,6 +377,20 @@ func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan obj
 	if err != nil {
 		return nil, err
 	}
+	return s.wrapWatchStream(ctx, rawCh), nil
+}
+
+// WatchFrom implements objstore.ResumeWatcher when the underlying store
+// supports resumption, decrypting protected EventPut payloads fail-closed.
+func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	rawCh, err := objstore.WatchFrom(ctx, s.inner, afterRevision, ranges...)
+	if err != nil {
+		return nil, err
+	}
+	return s.wrapWatchStream(ctx, rawCh), nil
+}
+
+func (s *Store) wrapWatchStream(ctx context.Context, rawCh <-chan objstore.RevisionBatch) <-chan objstore.RevisionBatch {
 	out := make(chan objstore.RevisionBatch, max(cap(rawCh), 16))
 	go func() {
 		defer close(out)
@@ -372,7 +416,7 @@ func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan obj
 			}
 		}
 	}()
-	return out, nil
+	return out
 }
 
 // GrantLease implements objstore.Store.
@@ -430,75 +474,9 @@ func (s *Store) Fenced(source objstore.FenceTokenSource) objstore.Store {
 		inner:      s.inner.Fenced(source),
 		scope:      s.scope,
 		kinds:      maps.Clone(s.kinds),
+		protectAll: s.protectAll,
 		keys:       s.keys,
 		maxPlain:   s.maxPlain,
 		allowPlain: s.allowPlain,
 	}
-}
-
-// Rekey re-encrypts protected objects matching r whose ciphertext is not
-// sealed under the current active keyID, using per-object CAS writes.
-func (s *Store) Rekey(ctx context.Context, r objstore.Range) (int, error) {
-	activeID, activeKey, err := s.keys.Active(ctx)
-	clear(activeKey[:])
-	if err != nil {
-		return 0, err
-	}
-	if !cryptox.ValidKeyID(activeID) {
-		return 0, cryptox.ErrInvalidKeyID
-	}
-	metas, err := objstore.ListMeta(ctx, s.inner, r)
-	if err != nil {
-		return 0, err
-	}
-	rekeyed := 0
-	for _, meta := range metas {
-		if !s.protects(meta.Key.Kind) {
-			continue
-		}
-		changed, err := s.rekeyKey(ctx, meta.Key, activeID)
-		if err != nil {
-			return rekeyed, err
-		}
-		if changed {
-			rekeyed++
-		}
-	}
-	return rekeyed, nil
-}
-
-func (s *Store) rekeyKey(ctx context.Context, key objstore.Key, activeID string) (bool, error) {
-	for range maxRekeyCASRetries {
-		rawObj, err := s.inner.Get(ctx, key)
-		if errors.Is(err, objstore.ErrNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		opened, kid, err := s.openObject(ctx, rawObj)
-		if err != nil {
-			return false, err
-		}
-		if kid == activeID {
-			return false, nil
-		}
-		sealed, err := s.sealObject(ctx, opened)
-		if err != nil {
-			return false, err
-		}
-		if rawObj.Lease > 0 {
-			_, err = s.inner.PutWithLease(ctx, sealed, rawObj.Lease)
-		} else {
-			_, err = s.inner.Put(ctx, sealed)
-		}
-		if err == nil {
-			return true, nil
-		}
-		if errors.Is(err, objstore.ErrConflict) && !objstore.IsNotFenced(err) {
-			continue
-		}
-		return false, err
-	}
-	return false, objstore.ErrConflict
 }

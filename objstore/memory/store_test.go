@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/fastabc/fastkit/objstore"
@@ -15,6 +16,33 @@ func TestMemoryConformance(t *testing.T) {
 		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}, conformance.Options{})
+}
+
+func TestMemoryWatchFromEvictionClosesChannel(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	defer s.Close()
+
+	first, err := s.Create(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "k0"}, Data: []byte("0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exceed the 1024-entry default history ring so first.Revision is evicted.
+	for i := 1; i <= 1100; i++ {
+		if _, err := s.Put(ctx, objstore.Object{
+			Key:  objstore.Key{Kind: "cfg", Name: fmt.Sprintf("k%d", i%16)},
+			Data: []byte("v"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch, err := s.WatchFrom(ctx, first.Revision, objstore.Range{Kind: "cfg"})
+	if err != nil {
+		t.Fatalf("WatchFrom evicted: %v", err)
+	}
+	if _, ok := <-ch; ok {
+		t.Fatal("expected closed channel when afterRevision was evicted from history")
+	}
 }
 
 func BenchmarkMemoryPut(b *testing.B) {

@@ -76,12 +76,15 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 		// Verify raw etcd contains only ciphertext for protected keys.
 		raw, _, _ := etcdtest.OpenIsolatedStore(t, endpoints, "/fastkit-enc-rawcheck")
 		enc, err := encrypted.Wrap(raw, encrypted.Policy{
-			Scope: "etcd-raw",
-			Kinds: map[string]bool{"secret.bundle": true},
-			Keys:  ring,
+			Scope:      "spiffe://etcd.local/cluster:1",
+			ProtectAll: true,
+			Keys:       ring,
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if ls, ok := objstore.LeaseStoreOf(enc); !ok || ls != raw {
+			t.Fatalf("LeaseStoreOf(enc) = (%v, %v), want raw", ls, ok)
 		}
 		key := objstore.Key{Scope: "acme", Kind: "secret.bundle", Name: "tls"}
 		if _, err := enc.Create(t.Context(), objstore.Object{Key: key, Data: []byte("-----BEGIN PRIVATE KEY-----")}); err != nil {
@@ -93,6 +96,28 @@ func TestEtcdConformanceAndEncryptedStack(t *testing.T) {
 		}
 		if bytes.Contains(rawObj.Data, []byte("PRIVATE KEY")) {
 			t.Fatal("plaintext leaked into etcd")
+		}
+
+		// Compact past rawObj.Revision and confirm WatchFrom closes cleanly on ErrCompacted.
+		k2 := objstore.Key{Scope: "acme", Kind: "secret.bundle", Name: "tls-2"}
+		o2, err := enc.Create(t.Context(), objstore.Object{Key: k2, Data: []byte("second")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Client().Compact(t.Context(), o2.Revision); err != nil {
+			t.Fatalf("etcd Compact: %v", err)
+		}
+		compCh, err := enc.WatchFrom(t.Context(), rawObj.Revision-1, objstore.Range{Scope: "acme", Kind: "secret.bundle"})
+		if err != nil {
+			t.Fatalf("WatchFrom compacted: %v", err)
+		}
+		select {
+		case _, ok := <-compCh:
+			if ok {
+				t.Fatal("expected closed channel after etcd compaction")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for compacted WatchFrom channel close")
 		}
 	})
 

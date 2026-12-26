@@ -73,9 +73,10 @@ type Store struct {
 }
 
 var (
-	_ objstore.Store      = (*Store)(nil)
-	_ objstore.MetaLister = (*Store)(nil)
-	_ objstore.LeaseStore = (*Store)(nil)
+	_ objstore.Store         = (*Store)(nil)
+	_ objstore.MetaLister    = (*Store)(nil)
+	_ objstore.LeaseStore    = (*Store)(nil)
+	_ objstore.ResumeWatcher = (*Store)(nil)
 )
 
 // Open exclusively owns dir until Close. dir must be an absolute non-symlink

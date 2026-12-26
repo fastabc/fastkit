@@ -15,7 +15,10 @@ import (
 	"github.com/fastabc/fastkit/objstore"
 )
 
-const defaultRecoveredLeaseTTL = 30 * time.Second
+const (
+	defaultRecoveredLeaseTTL = 30 * time.Second
+	defaultWatchHistory      = 1024
+)
 
 // StoredObjectLease is the JSON-persisted metadata for an object lease.
 type StoredObjectLease struct {
@@ -141,6 +144,9 @@ type Options struct {
 	Warn func(msg string, err error)
 	// WatchBuffer sets per-watcher channel capacity (default 2048).
 	WatchBuffer int
+	// WatchHistory sets how many recent revision batches are retained in memory
+	// for ResumeWatcher.WatchFrom replay (default 1024).
+	WatchHistory int
 }
 
 type scopeKindKey struct {
@@ -156,12 +162,14 @@ type objectLease struct {
 }
 
 type revisionWatcher struct {
-	ranges []objstore.Range
-	ch     chan objstore.RevisionBatch
-	done   chan struct{}
+	ranges      []objstore.Range
+	minRevision int64
+	ch          chan objstore.RevisionBatch
+	done        chan struct{}
 }
 
-// Engine implements objstore.Store, objstore.MetaLister, and objstore.LeaseStore.
+// Engine implements objstore.Store, objstore.MetaLister, objstore.LeaseStore,
+// and objstore.ResumeWatcher.
 type Engine struct {
 	mu                  sync.RWMutex
 	closed              bool
@@ -176,6 +184,8 @@ type Engine struct {
 	nextLeaseID         int64
 	nextWatcherID       uint64
 	watchers            map[uint64]revisionWatcher
+	historyFloor        int64
+	history             []objstore.RevisionBatch
 	droppedWatchEvents  int64
 	earliestLeaseExpiry time.Time
 	leaseTimer          *time.Timer
@@ -183,15 +193,17 @@ type Engine struct {
 	expiryRetryAt       time.Time
 	expiryBackoff       time.Duration
 
-	persist     func(Mutation, func() Snapshot) error
-	warn        func(string, error)
-	watchBuffer int
+	persist      func(Mutation, func() Snapshot) error
+	warn         func(string, error)
+	watchBuffer  int
+	watchHistory int
 }
 
 var (
-	_ objstore.Store      = (*Engine)(nil)
-	_ objstore.MetaLister = (*Engine)(nil)
-	_ objstore.LeaseStore = (*Engine)(nil)
+	_ objstore.Store         = (*Engine)(nil)
+	_ objstore.MetaLister    = (*Engine)(nil)
+	_ objstore.LeaseStore    = (*Engine)(nil)
+	_ objstore.ResumeWatcher = (*Engine)(nil)
 )
 
 // New constructs an empty Engine with opts.
@@ -199,6 +211,10 @@ func New(opts Options) *Engine {
 	buf := opts.WatchBuffer
 	if buf <= 0 {
 		buf = 2048
+	}
+	hist := opts.WatchHistory
+	if hist <= 0 {
+		hist = defaultWatchHistory
 	}
 	return &Engine{
 		objects:         make(map[objstore.Key]objstore.Object),
@@ -211,6 +227,7 @@ func New(opts Options) *Engine {
 		persist:         opts.Persist,
 		warn:            opts.Warn,
 		watchBuffer:     buf,
+		watchHistory:    hist,
 	}
 }
 
@@ -295,6 +312,8 @@ func (e *Engine) Load(snap Snapshot, now time.Time) {
 	defer e.mu.Unlock()
 	e.version = snap.Version
 	e.logSeq = max(snap.LogSeq, snap.Version)
+	e.historyFloor = snap.Version
+	e.history = nil
 	e.objects = make(map[objstore.Key]objstore.Object, len(snap.Objects))
 	e.byKind = make(map[string]map[objstore.Key]objstore.Object)
 	e.byScopeKind = make(map[scopeKindKey]map[objstore.Key]objstore.Object)
@@ -550,6 +569,76 @@ func (e *Engine) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan ob
 	return ch, nil
 }
 
+// WatchFrom implements objstore.ResumeWatcher, replaying retained revisions
+// strictly greater than afterRevision and streaming subsequent commits.
+// If afterRevision precedes retained history, WatchFrom returns a closed
+// channel with a nil error so callers resync via View.
+func (e *Engine) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if afterRevision < 0 {
+		return nil, objstore.ErrInvalidRevision
+	}
+	if ctx.Err() != nil {
+		ch := make(chan objstore.RevisionBatch)
+		close(ch)
+		return ch, nil
+	}
+	e.mu.Lock()
+	if e.persist != nil {
+		if err := e.ensureReadyLocked(time.Now()); err != nil {
+			e.mu.Unlock()
+			ch := make(chan objstore.RevisionBatch)
+			close(ch)
+			return ch, err
+		}
+	} else if e.closed {
+		e.mu.Unlock()
+		ch := make(chan objstore.RevisionBatch)
+		close(ch)
+		return ch, os.ErrClosed
+	}
+	if afterRevision < e.historyFloor {
+		e.mu.Unlock()
+		ch := make(chan objstore.RevisionBatch)
+		close(ch)
+		return ch, nil
+	}
+	var replay []objstore.RevisionBatch
+	for _, b := range e.history {
+		if b.Revision <= afterRevision {
+			continue
+		}
+		filtered := objstore.FilterRevision(b, ranges)
+		if len(filtered.Events) > 0 {
+			replay = append(replay, filtered)
+		}
+	}
+	ch := make(chan objstore.RevisionBatch, max(e.watchBuffer, len(replay)))
+	for _, b := range replay {
+		ch <- b
+	}
+	id := e.nextWatcherID
+	e.nextWatcherID++
+	w := revisionWatcher{
+		ranges:      slices.Clone(ranges),
+		minRevision: max(afterRevision, e.version),
+		ch:          ch,
+		done:        make(chan struct{}),
+	}
+	e.watchers[id] = w
+	e.mu.Unlock()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			e.mu.Lock()
+			e.closeWatchLocked(id)
+			e.mu.Unlock()
+		case <-w.done:
+		}
+	}()
+	return ch, nil
+}
+
 // DroppedWatchEvents returns how many watch batches were dropped due to slow consumers.
 func (e *Engine) DroppedWatchEvents() int64 {
 	e.mu.RLock()
@@ -565,7 +654,22 @@ func (e *Engine) broadcastObjectEventLocked(ev objstore.Event) {
 }
 
 func (e *Engine) broadcastRevisionLocked(batch objstore.RevisionBatch) {
+	if len(batch.Events) > 0 && e.watchHistory > 0 {
+		e.history = append(e.history, objstore.FilterRevision(batch, nil))
+		if len(e.history) > e.watchHistory {
+			drop := len(e.history) - e.watchHistory
+			if lastDropped := e.history[drop-1].Revision; lastDropped > e.historyFloor {
+				e.historyFloor = lastDropped
+			}
+			remain := copy(e.history, e.history[drop:])
+			clear(e.history[remain:])
+			e.history = e.history[:remain]
+		}
+	}
 	for id, w := range e.watchers {
+		if batch.Revision <= w.minRevision {
+			continue
+		}
 		filtered := objstore.FilterRevision(batch, w.ranges)
 		if len(filtered.Events) == 0 {
 			continue
@@ -588,6 +692,10 @@ func (e *Engine) closeWatchLocked(id uint64) {
 }
 
 func (e *Engine) invalidateWatchesLocked() {
+	if e.version > e.historyFloor {
+		e.historyFloor = e.version
+	}
+	e.history = nil
 	for id := range e.watchers {
 		e.closeWatchLocked(id)
 	}

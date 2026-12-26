@@ -14,24 +14,44 @@ const watchBuffer = 256
 // Watch implements objstore.Store, pushing single-range Kind/Scope/NamePrefix
 // filters into etcd's watch prefix while filtering multi-range watches cleanly.
 func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
-	out := make(chan objstore.RevisionBatch, watchBuffer)
-	prefix := s.objectsRoot()
-	if len(ranges) == 1 && ranges[0].Kind != "" {
-		prefix = s.objectListPrefix(ranges[0])
-	}
+	prefix := s.watchPrefix(ranges)
 	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
 	if err != nil {
+		out := make(chan objstore.RevisionBatch)
 		close(out)
 		return out, err
 	}
+	return s.WatchFrom(ctx, resp.Header.Revision, ranges...)
+}
+
+// WatchFrom implements objstore.ResumeWatcher using native etcd WithRev so
+// callers can resume without gaps after a View snapshot. If afterRevision has
+// been compacted on the etcd server, the returned channel closes cleanly.
+func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...objstore.Range) (<-chan objstore.RevisionBatch, error) {
+	if afterRevision < 0 {
+		return nil, objstore.ErrInvalidRevision
+	}
+	out := make(chan objstore.RevisionBatch, watchBuffer)
+	if ctx.Err() != nil {
+		close(out)
+		return out, nil
+	}
+	prefix := s.watchPrefix(ranges)
 	watchCtx, cancel := context.WithCancel(ctx)
-	watch := s.client.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(resp.Header.Revision+1))
+	watch := s.client.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(afterRevision+1))
 	filter := slices.Clone(ranges)
 	go func() {
 		defer cancel()
-		s.streamBatches(watchCtx, watch, out, resp.Header.Revision, filter)
+		s.streamBatches(watchCtx, watch, out, afterRevision, filter)
 	}()
 	return out, nil
+}
+
+func (s *Store) watchPrefix(ranges []objstore.Range) string {
+	if len(ranges) == 1 && ranges[0].Kind != "" {
+		return s.objectListPrefix(ranges[0])
+	}
+	return s.objectsRoot()
 }
 
 func (s *Store) streamBatches(

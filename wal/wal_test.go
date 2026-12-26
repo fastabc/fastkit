@@ -360,6 +360,77 @@ func TestWALConcurrentGroupCommit(t *testing.T) {
 	}
 }
 
+func TestWALRotateAndTruncateBefore(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "rotate-wal")
+	var sealed []SegmentMeta
+	l, err := Open(dir, Options{
+		OnSegmentSealed: func(m SegmentMeta) error {
+			sealed = append(sealed, m)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotating an empty log is a safe no-op.
+	if err := l.Rotate(); err != nil || len(sealed) != 0 {
+		t.Fatalf("empty Rotate = %v, sealed=%d", err, len(sealed))
+	}
+
+	first, last, err := l.AppendBatch(ctx, []Record{
+		{Flags: 1, Payload: []byte("e1")},
+		{Flags: 1, Payload: []byte("e2")},
+		{Flags: 1, Payload: []byte("e3")},
+	})
+	if err != nil || first != 1 || last != 3 {
+		t.Fatalf("AppendBatch = (%d, %d, %v)", first, last, err)
+	}
+	// Active unsealed segment is protected from TruncateBefore.
+	if n, err := l.TruncateBefore(4); err != nil || n != 0 {
+		t.Fatalf("TruncateBefore on active segment = (%d, %v), want 0", n, err)
+	}
+	// Rotate seals the active segment and invokes OnSegmentSealed once.
+	if err := l.Rotate(); err != nil || len(sealed) != 1 || sealed[0].LastSeq != 3 {
+		t.Fatalf("Rotate = %v, sealed=%+v", err, sealed)
+	}
+	if err := l.Rotate(); err != nil || len(sealed) != 1 {
+		t.Fatalf("idempotent Rotate = %v, sealed=%d", err, len(sealed))
+	}
+	// Now TruncateBefore reclaims the rotated segment cleanly.
+	if n, err := l.TruncateBefore(4); err != nil || n != 1 {
+		t.Fatalf("TruncateBefore after Rotate = (%d, %v), want 1", n, err)
+	}
+	if segs := l.Segments(); len(segs) != 0 {
+		t.Fatalf("Segments after TruncateBefore = %+v, want empty", segs)
+	}
+	// Next write creates a fresh segment continuing strictly at seq 4.
+	seq4, err := l.Append(ctx, []byte("e4"), 1, 1)
+	if err != nil || seq4 != 4 {
+		t.Fatalf("Append after Rotate+TruncateBefore = (%d, %v), want 4", seq4, err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen confirms only seq 4 survives and LastSeq == 4.
+	l2, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if l2.LastSeq() != 4 {
+		t.Fatalf("reopened LastSeq = %d, want 4", l2.LastSeq())
+	}
+	var got []uint64
+	if err := l2.Replay(1, func(r Record) error {
+		got = append(got, r.Seq)
+		return nil
+	}); err != nil || len(got) != 1 || got[0] != 4 {
+		t.Fatalf("reopened Replay = (%v, %v), want [4]", got, err)
+	}
+}
+
 func BenchmarkWALAppendParallelGroupCommit(b *testing.B) {
 	dir := filepath.Join(b.TempDir(), "bench-wal")
 	l, err := Open(dir, Options{SegmentMaxBytes: 32 << 20})

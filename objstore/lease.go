@@ -49,6 +49,37 @@ type LeaseStore interface {
 	ReleaseLease(ctx context.Context, req LeaseRequest) error
 }
 
+// Unwrapper is implemented by Store wrappers (such as encrypted.Store) that
+// delegate to an underlying Store.
+type Unwrapper interface {
+	Unwrap() Store
+}
+
+const maxUnwrapDepth = 32
+
+// LeaseStoreOf inspects st and any wrapped Store chain via Unwrapper to find
+// an underlying LeaseStore implementation.
+func LeaseStoreOf(st Store) (LeaseStore, bool) {
+	for range maxUnwrapDepth {
+		if st == nil {
+			return nil, false
+		}
+		if ls, ok := st.(LeaseStore); ok {
+			return ls, true
+		}
+		u, ok := st.(Unwrapper)
+		if !ok {
+			return nil, false
+		}
+		next := u.Unwrap()
+		if next == st {
+			return nil, false
+		}
+		st = next
+	}
+	return nil, false
+}
+
 // FenceToken identifies a lease term required to authorize fenced writes.
 type FenceToken struct {
 	Name   string

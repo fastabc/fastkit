@@ -259,3 +259,104 @@ func TestEncryptedAllowPlaintextMigrationAndWatchFailClosed(t *testing.T) {
 		t.Fatal("watch did not close on undecryptable event")
 	}
 }
+
+func TestEncryptedScopePolicyProtectAllLeaseStoreOfAndWatchFrom(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.New()
+	defer mem.Close()
+	keys := newTestKeyRing(t)
+
+	// Invalid scopes and conflicting/empty Policies fail closed.
+	for _, pol := range []encrypted.Policy{
+		{Scope: "", ProtectAll: true, Keys: keys},
+		{Scope: " leading-space", ProtectAll: true, Keys: keys},
+		{Scope: "has\x00nul", ProtectAll: true, Keys: keys},
+		{Scope: "has\nnewline", ProtectAll: true, Keys: keys},
+		{Scope: "valid:scope", Keys: keys}, // neither Kinds nor ProtectAll
+		{Scope: "valid:scope", ProtectAll: true, Kinds: map[string]bool{"a": true}, Keys: keys},
+	} {
+		if _, err := encrypted.Wrap(mem, pol); !errors.Is(err, encrypted.ErrInvalidPolicy) {
+			t.Fatalf("Wrap(%+v) = %v, want ErrInvalidPolicy", pol, err)
+		}
+	}
+
+	// Host-realistic scopes with ':' and '/' (e.g. TrustDomain:ControllerID, SPIFFE URI) are accepted.
+	enc, err := encrypted.Wrap(mem, encrypted.Policy{
+		Scope:      "spiffe://fastmesh.local/prod:ctrl-1",
+		ProtectAll: true,
+		Keys:       keys,
+	})
+	if err != nil {
+		t.Fatalf("Wrap(ProtectAll, rich scope): %v", err)
+	}
+
+	// LeaseStoreOf unwraps through encrypted.Store and encrypted.Fenced.
+	ls, ok := objstore.LeaseStoreOf(enc)
+	if !ok || ls != mem {
+		t.Fatalf("LeaseStoreOf(enc) = (%v, %v), want mem", ls, ok)
+	}
+	lease, acquired, err := ls.AcquireLease(ctx, objstore.LeaseRequest{
+		Name: "ctrl", Holder: "r1", Metadata: "meta-1", TTL: 30 * time.Second,
+	})
+	if err != nil || !acquired {
+		t.Fatalf("AcquireLease = (%+v, %v, %v)", lease, acquired, err)
+	}
+	fenced := enc.Fenced(objstore.StaticFence("ctrl", "r1", lease.Token))
+	if ls2, ok := objstore.LeaseStoreOf(fenced); !ok || ls2 == nil {
+		t.Fatalf("LeaseStoreOf(enc.Fenced) = (%v, %v)", ls2, ok)
+	}
+
+	// ProtectAll encrypts arbitrary kinds (including fenced writes).
+	k1 := objstore.Key{Scope: "default", Kind: "fastcert.account", Name: "acme"}
+	k2 := objstore.Key{Scope: "default", Kind: "iam.KVEntry", Name: "session/1"}
+	snap, err := enc.View(ctx, []objstore.Range{{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fenced.Create(ctx, objstore.Object{Key: k1, Data: []byte("acme-key-secret")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Create(ctx, objstore.Object{Key: k2, Data: []byte("session-token-secret")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key    objstore.Key
+		needle string
+	}{
+		{k1, "acme-key-secret"},
+		{k2, "session-token-secret"},
+	} {
+		raw, err := mem.Get(ctx, tc.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw.Data, []byte(tc.needle)) {
+			t.Fatalf("ProtectAll leaked plaintext for %+v", tc.key)
+		}
+	}
+
+	// WatchFrom replays encrypted gap events decrypted transparently.
+	wCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := objstore.WatchFrom(wCtx, enc, snap.Revision, objstore.Range{Kind: "iam.KVEntry"})
+	if err != nil {
+		t.Fatalf("WatchFrom(enc): %v", err)
+	}
+	select {
+	case batch, open := <-ch:
+		if !open || len(batch.Events) != 1 || string(batch.Events[0].Object.Data) != "session-token-secret" {
+			t.Fatalf("unexpected WatchFrom(enc) batch: open=%v batch=%+v", open, batch)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WatchFrom(enc)")
+	}
+
+	// Rekey rotates all kinds under ProtectAll.
+	keys.mu.Lock()
+	keys.active = "k2"
+	keys.mu.Unlock()
+	n, err := enc.Rekey(ctx, objstore.Range{})
+	if err != nil || n != 2 {
+		t.Fatalf("ProtectAll Rekey = (%d, %v), want 2", n, err)
+	}
+}

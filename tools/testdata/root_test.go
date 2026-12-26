@@ -159,6 +159,10 @@ func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
 	if seq != 1 {
 		t.Fatalf("unexpected WAL seq %d", seq)
 	}
+	check(t, log.Rotate())
+	if removed, err := log.TruncateBefore(2); err != nil || removed != 1 {
+		t.Fatalf("TruncateBefore after Rotate = (%d, %v)", removed, err)
+	}
 
 	raw, err := file.Open(filepath.Join(t.TempDir(), "store"), file.Options{})
 	check(t, err)
@@ -175,11 +179,14 @@ func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
 	check(t, err)
 
 	enc, err := encrypted.Wrap(raw, encrypted.Policy{
-		Scope: "consumer",
-		Kinds: map[string]bool{"secret": true},
-		Keys:  derived,
+		Scope:      "spiffe://consumer.local/prod:1",
+		ProtectAll: true,
+		Keys:       derived,
 	})
 	check(t, err)
+	if _, ok := objstore.LeaseStoreOf(enc); !ok {
+		t.Fatal("LeaseStoreOf(enc) returned false")
+	}
 	key := objstore.Key{Scope: "default", Kind: "secret", Name: "tls"}
 	_, err = enc.Create(ctx, objstore.Object{Key: key, Data: []byte("private-key-material")})
 	check(t, err)

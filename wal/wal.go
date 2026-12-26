@@ -519,8 +519,36 @@ func (l *Log) Replay(fromSeq uint64, fn func(Record) error) error {
 	return nil
 }
 
+// Rotate seals the current non-empty active segment (invoking OnSegmentSealed
+// when configured) so subsequent TruncateBefore calls can reclaim it after a
+// checkpoint without waiting for SegmentMaxBytes. Safe to call when idle or
+// already rotated (no-op).
+func (l *Log) Rotate() error {
+	l.qMu.Lock()
+	closed := l.closed
+	l.qMu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+
+	l.ioMu.Lock()
+	defer l.ioMu.Unlock()
+
+	if l.activeFile == nil || l.activeSize <= segmentHeaderBytes {
+		return nil
+	}
+	if !l.dirSynced && l.opts.SyncMode == SyncAlways {
+		if syncErr := l.syncDir(l.dir); syncErr != nil {
+			return errors.Join(ErrCommitUncertain, syncErr)
+		}
+		l.dirSynced = true
+	}
+	return l.sealActiveLocked()
+}
+
 // TruncateBefore deletes sealed segments whose LastSeq < minKeepSeq and syncs
-// the directory. The active tail segment is never removed by TruncateBefore.
+// the directory. An open active tail segment is never removed until sealed via
+// SegmentMaxBytes rotation or Rotate().
 func (l *Log) TruncateBefore(minKeepSeq uint64) (int, error) {
 	l.qMu.Lock()
 	closed := l.closed
@@ -532,10 +560,13 @@ func (l *Log) TruncateBefore(minKeepSeq uint64) (int, error) {
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
 
-	if len(l.segments) <= 1 {
+	limit := len(l.segments)
+	if l.activeFile != nil {
+		limit-- // keep the currently open active tail segment
+	}
+	if limit <= 0 {
 		return 0, nil
 	}
-	limit := len(l.segments) - 1 // keep the active tail segment
 	removed := 0
 	for removed < limit && l.segments[removed].LastSeq < minKeepSeq {
 		if err := l.root.Remove(l.segments[removed].FileName); err != nil && !errors.Is(err, fs.ErrNotExist) {

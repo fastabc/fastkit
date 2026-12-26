@@ -16,6 +16,7 @@ func TestOptionalEtcdSubmoduleConsumer(t *testing.T) {
 		_ objstore.MetaLister         = (*etcd.Store)(nil)
 		_ objstore.LeaseStore         = (*etcd.Store)(nil)
 		_ objstore.TransactionLimiter = (*etcd.Store)(nil)
+		_ objstore.ResumeWatcher      = (*etcd.Store)(nil)
 	)
 	if _, err := etcd.Open(t.Context(), etcd.Config{}); err == nil {
 		t.Fatal("expected error for missing endpoints")
@@ -39,11 +40,15 @@ func TestOptionalEtcdSubmoduleConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ring.Close()
-	if _, err := encrypted.Wrap(st, encrypted.Policy{
-		Scope: "consumer",
-		Kinds: map[string]bool{"secret": true},
-		Keys:  ring,
-	}); err != nil {
+	enc, err := encrypted.Wrap(st, encrypted.Policy{
+		Scope:      "spiffe://consumer.local/etcd:1",
+		ProtectAll: true,
+		Keys:       ring,
+	})
+	if err != nil {
 		t.Fatalf("encrypted.Wrap(etcd.Store): %v", err)
+	}
+	if ls, ok := objstore.LeaseStoreOf(enc); !ok || ls != st {
+		t.Fatalf("LeaseStoreOf(enc) = (%v, %v), want st", ls, ok)
 	}
 }
