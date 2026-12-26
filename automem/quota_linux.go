@@ -4,6 +4,11 @@ package automem
 
 import "os"
 
+const (
+	defaultProcRoot   = "/proc"
+	defaultCgroupRoot = "/sys/fs/cgroup"
+)
+
 func detectPlatformQuota() Quota {
 	q := DetectQuotaFromRoots(defaultProcRoot, defaultCgroupRoot)
 	if q.Source != SourceNone {

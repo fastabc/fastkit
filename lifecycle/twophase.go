@@ -8,18 +8,6 @@ import (
 	"time"
 )
 
-// Lifecycle is the minimum surface every connection-stateful resource exposes.
-type Lifecycle interface {
-	Drain(ctx context.Context) error
-	Close() error
-}
-
-// Drainable extends Lifecycle with a closed-when-drained channel.
-type Drainable interface {
-	Lifecycle
-	Drained() <-chan struct{}
-}
-
 // PreparedChange is fallible work staged before an atomic publication.
 type PreparedChange interface {
 	Commit(ctx context.Context) error
@@ -67,9 +55,11 @@ func (NopRecorder) Record(string, time.Duration, time.Duration) {}
 
 // TwoPhase swaps state atomically after prepare succeeds, then drains the old
 // state asynchronously. Logger is optional (nil keeps TwoPhase silent).
+// Configure Metrics and Logger before calling Swap/Publish.
 type TwoPhase[T any] struct {
 	current atomic.Pointer[T]
 	swapMu  sync.Mutex
+	wg      sync.WaitGroup
 	prepare PrepareFn[T]
 	drain   DrainFn[T]
 	close   CloseFn[T]
@@ -92,9 +82,10 @@ func (t *TwoPhase[T]) Swap(ctx context.Context, next *T, drainTimeout time.Durat
 	defer t.swapMu.Unlock()
 
 	start := time.Now()
+	metricsSink := t.Metrics
 	if t.prepare != nil {
 		if err := t.prepare(ctx, next); err != nil {
-			t.recordResult("prepare_failed", time.Since(start), 0)
+			recordTwoPhaseResult(metricsSink, "prepare_failed", time.Since(start), 0)
 			return err
 		}
 	}
@@ -109,52 +100,85 @@ func (t *TwoPhase[T]) Publish(next *T, drainTimeout time.Duration) {
 	t.publishLocked(next, drainTimeout, time.Now())
 }
 
+// Close uninstalls the currently active value, drains and closes it under ctx,
+// and waits for any previously retired background drains to finish or until ctx
+// is canceled.
+func (t *TwoPhase[T]) Close(ctx context.Context) error {
+	t.swapMu.Lock()
+	old := t.current.Swap(nil)
+	metricsSink, logger := t.Metrics, t.Logger
+	t.swapMu.Unlock()
+
+	if old != nil {
+		t.drainOldContext(ctx, old, metricsSink, logger)
+	}
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration, start time.Time) {
+	metricsSink, logger := t.Metrics, t.Logger
 	old := t.current.Swap(next)
 	if old == nil {
-		t.recordResult("ok_initial", time.Since(start), 0)
+		recordTwoPhaseResult(metricsSink, "ok_initial", time.Since(start), 0)
 		return
 	}
 	if old != next {
-		go t.drainOld(old, drainTimeout)
+		t.wg.Add(1)
+		go func() {
+			defer t.wg.Done()
+			t.drainOld(old, drainTimeout, metricsSink, logger)
+		}()
 	}
-	t.recordResult("ok", time.Since(start), 0)
+	recordTwoPhaseResult(metricsSink, "ok", time.Since(start), 0)
 }
 
-func (t *TwoPhase[T]) drainOld(old *T, drainTimeout time.Duration) {
+func (t *TwoPhase[T]) drainOld(old *T, drainTimeout time.Duration, metricsSink Recorder, logger *slog.Logger) {
 	if drainTimeout <= 0 {
 		drainTimeout = 30 * time.Second
 	}
 	dctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 	defer cancel()
+	t.drainOldContext(dctx, old, metricsSink, logger)
+}
 
+func (t *TwoPhase[T]) drainOldContext(dctx context.Context, old *T, metricsSink Recorder, logger *slog.Logger) {
 	start := time.Now()
 	var drainErr error
 	if t.drain != nil {
 		drainErr = t.drain(dctx, old)
 	}
 	drainDur := time.Since(start)
-	if drainErr != nil && t.Logger != nil {
-		t.Logger.Warn("lifecycle: drain old resource", "error", drainErr, "elapsed", drainDur)
+	if drainErr != nil && logger != nil {
+		logger.Warn("lifecycle: drain old resource", "error", drainErr, "elapsed", drainDur)
 	}
 	if t.close != nil {
-		if err := t.close(old); err != nil && t.Logger != nil {
-			t.Logger.Warn("lifecycle: close old resource", "error", err)
+		if err := t.close(old); err != nil && logger != nil {
+			logger.Warn("lifecycle: close old resource", "error", err)
 		}
 	}
 
 	switch {
 	case drainErr != nil && dctx.Err() != nil:
-		t.recordResult("drain_timeout", 0, drainDur)
+		recordTwoPhaseResult(metricsSink, "drain_timeout", 0, drainDur)
 	case drainErr != nil:
-		t.recordResult("drain_error", 0, drainDur)
+		recordTwoPhaseResult(metricsSink, "drain_error", 0, drainDur)
 	default:
-		t.recordResult("drained", 0, drainDur)
+		recordTwoPhaseResult(metricsSink, "drained", 0, drainDur)
 	}
 }
 
-func (t *TwoPhase[T]) recordResult(result string, swapDur, drainDur time.Duration) {
-	if t.Metrics != nil {
-		t.Metrics.Record(result, swapDur, drainDur)
+func recordTwoPhaseResult(metricsSink Recorder, result string, swapDur, drainDur time.Duration) {
+	if metricsSink != nil {
+		metricsSink.Record(result, swapDur, drainDur)
 	}
 }

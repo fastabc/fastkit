@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/fastabc/fastkit/jsonx"
 )
 
 func TestDecodeJSONStrictAndOptional(t *testing.T) {
@@ -30,6 +32,28 @@ func TestDecodeJSONStrictAndOptional(t *testing.T) {
 	dst.A = 7
 	if err := DecodeOptionalJSON(w, r4, 1024, &dst); err != nil || dst.A != 7 {
 		t.Fatalf("DecodeOptionalJSON empty = (%v, %d)", err, dst.A)
+	}
+
+	// Unified jsonx engine rejects duplicate keys and unpaired surrogates by default.
+	rDup := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1,"a":2}`))
+	if err := DecodeJSON(w, rDup, 1024, &dst); !errors.Is(err, ErrInvalidJSON) || !errors.Is(err, jsonx.ErrDuplicateKey) {
+		t.Fatalf("duplicate key err = %v, want ErrInvalidJSON+jsonx.ErrDuplicateKey", err)
+	}
+	rSurr := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":"\uD800"}`))
+	if err := DecodeJSON(w, rSurr, 1024, &dst); !errors.Is(err, ErrInvalidJSON) || !errors.Is(err, jsonx.ErrInvalidUTF8) {
+		t.Fatalf("surrogate err = %v, want ErrInvalidJSON+jsonx.ErrInvalidUTF8", err)
+	}
+	// WithAllowUnknownFields and WithJSONOptions customize policy cleanly.
+	rExtra := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":9,"extra":1}`))
+	if err := DecodeJSON(w, rExtra, 1024, &dst, WithAllowUnknownFields()); err != nil || dst.A != 9 {
+		t.Fatalf("WithAllowUnknownFields = (%v, %d)", err, dst.A)
+	}
+	rFold := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1,"A":2}`))
+	if err := DecodeJSON(w, rFold, 1024, &dst, WithJSONOptions(jsonx.Options{
+		RequireObject: true,
+		DuplicateKeys: jsonx.StructFold,
+	})); !errors.Is(err, jsonx.ErrDuplicateKey) {
+		t.Fatalf("StructFold err = %v, want jsonx.ErrDuplicateKey", err)
 	}
 }
 

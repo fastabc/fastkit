@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func randomKey32(t *testing.T) [32]byte {
@@ -193,15 +195,15 @@ func TestDeriveSubKeyAndDomainKeyRing(t *testing.T) {
 	}
 	defer master.Close()
 
-	appRing, err := NewDomainKeyRing(master, "cluster-a", "fastmesh.appconfig.v1")
+	appRing, err := NewDomainKeyRing(master, "cluster-a", "example.appconfig.v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	certRing, err := NewDomainKeyRing(master, "cluster-a", "fastmesh.certdist.v1")
+	certRing, err := NewDomainKeyRing(master, "cluster-a", "example.certdist.v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherCluster, err := NewDomainKeyRing(master, "cluster-b", "fastmesh.appconfig.v1")
+	otherCluster, err := NewDomainKeyRing(master, "cluster-b", "example.appconfig.v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,5 +241,93 @@ func TestDeriveSubKeyAndDomainKeyRing(t *testing.T) {
 	}
 	if _, err := NewDomainKeyRing(nil, "s", "d"); !errors.Is(err, ErrInvalidKeyConfig) {
 		t.Fatalf("nil master err = %v", err)
+	}
+}
+
+type countingRing struct {
+	inner         KeyRing
+	activeLookups atomic.Int64
+	idLookups     atomic.Int64
+}
+
+func (c *countingRing) Active(ctx context.Context) (string, [32]byte, error) {
+	c.activeLookups.Add(1)
+	return c.inner.Active(ctx)
+}
+
+func (c *countingRing) Lookup(ctx context.Context, id string) ([32]byte, error) {
+	c.idLookups.Add(1)
+	return c.inner.Lookup(ctx, id)
+}
+
+func (c *countingRing) Unwrap() KeyRing { return c.inner }
+
+func TestFileKeyRingOfAndCachedKeyRing(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "kr")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawKey := randomKey32(t)
+	if err := os.WriteFile(filepath.Join(dir, "k1.key"), rawKey[:], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "active"), []byte("k1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fr, err := OpenFileKeyRing(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fr.Close()
+
+	dom, err := NewDomainKeyRing(fr, "cluster-x", "example.domain.v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := FileKeyRingOf(dom); !ok || got != fr {
+		t.Fatalf("FileKeyRingOf(dom) = (%v, %v), want %v", got, ok, fr)
+	}
+	if _, ok := FileKeyRingOf(nil); ok {
+		t.Fatal("FileKeyRingOf(nil) = true")
+	}
+
+	cnt := &countingRing{inner: dom}
+	cached, err := NewCachedKeyRing(cnt, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := FileKeyRingOf(cached); !ok || got != fr {
+		t.Fatalf("FileKeyRingOf(cached) = (%v, %v), want %v", got, ok, fr)
+	}
+
+	id1, k1, err := cached.Active(ctx)
+	if err != nil || id1 == "" {
+		t.Fatalf("cached.Active 1: (%q, %v)", id1, err)
+	}
+	id2, k2, err := cached.Active(ctx)
+	if err != nil || id2 != id1 || k2 != k1 {
+		t.Fatalf("cached.Active 2 mismatch: (%q, %v)", id2, err)
+	}
+	if cnt.activeLookups.Load() != 1 {
+		t.Fatalf("activeLookups = %d, want 1 (cache hit)", cnt.activeLookups.Load())
+	}
+	lk1, err := cached.Lookup(ctx, id1)
+	if err != nil || lk1 != k1 {
+		t.Fatalf("cached.Lookup 1 = %v", err)
+	}
+	if cnt.idLookups.Load() != 0 {
+		t.Fatalf("idLookups = %d, want 0 (warmed by Active)", cnt.idLookups.Load())
+	}
+	cached.Invalidate()
+	if _, err := cached.Lookup(ctx, id1); err != nil {
+		t.Fatal(err)
+	}
+	if cnt.idLookups.Load() != 1 {
+		t.Fatalf("idLookups after Invalidate = %d, want 1", cnt.idLookups.Load())
+	}
+	cached.Close()
+	if _, _, err := cached.Active(ctx); !errors.Is(err, ErrKeyRingClosed) {
+		t.Fatalf("Active after Close = %v, want ErrKeyRingClosed", err)
 	}
 }

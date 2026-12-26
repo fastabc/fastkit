@@ -371,3 +371,19 @@ func TestDialCancellationClosesSingleWinnerAndKeepsContextError(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateURLRejectsAmbiguousNumericHostsAndLeadingZeroPorts(t *testing.T) {
+	p := Policy{AllowLoopback: true, AllowPrivateIPs: true}
+	for _, raw := range []string{
+		"https://127.1/",
+		"https://0x7f000001/",
+		"https://0177.0.0.1/",
+		"https://2130706433/",
+		"https://example.com:0443/",
+		"https://example.com:00/",
+	} {
+		if err := ValidateURL(raw, p); !errors.Is(err, ErrInvalidURL) {
+			t.Errorf("ValidateURL(%q) = %v, want ErrInvalidURL", raw, err)
+		}
+	}
+}

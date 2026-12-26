@@ -3,6 +3,8 @@ package syncx
 import (
 	"context"
 	"sync"
+
+	"github.com/fastabc/fastkit/errx"
 )
 
 // Singleflight suppresses duplicate concurrent work per key while allowing
@@ -48,6 +50,9 @@ func (g *Singleflight[K, V]) Do(ctx context.Context, key K, fn func(context.Cont
 
 	go func() {
 		defer func() {
+			if r := recover(); r != nil {
+				c.err = errx.RecoverPanic(r)
+			}
 			g.mu.Lock()
 			if g.calls[key] == c {
 				delete(g.calls, key)

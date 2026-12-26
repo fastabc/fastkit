@@ -225,3 +225,39 @@ func TestOpenRootDescendant(t *testing.T) {
 		t.Fatal("opened parent")
 	}
 }
+
+func TestOpenPrivateRootSyncDirAndWriteResultDurable(t *testing.T) {
+	base := t.TempDir()
+	priv := filepath.Join(base, "private")
+	root, resolved, err := OpenPrivateRoot(priv, PrivateRootOptions{Create: true})
+	if err != nil {
+		t.Fatalf("OpenPrivateRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+	if resolved == "" {
+		t.Fatal("empty resolved path")
+	}
+	if err := SyncDir(resolved); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SyncDir: %v", err)
+	}
+	if err := SyncRootDir(root); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SyncRootDir: %v", err)
+	}
+
+	dst := filepath.Join(resolved, "durable.txt")
+	res, err := WriteFileAtomicWithOptions(dst, []byte("ok"), WriteOptions{
+		Perm:     0o600,
+		SyncFile: true,
+		SyncDir:  true,
+	})
+	if !errors.Is(err, wantSyncDirErr) {
+		t.Fatalf("WriteFileAtomicWithOptions err = %v", err)
+	}
+	if wantSyncDirErr == nil && !res.Durable {
+		t.Fatalf("expected WriteResult.Durable=true when SyncFile+SyncDir succeed: %+v", res)
+	}
+	resNoSync, err := WriteFileAtomicWithOptions(dst, []byte("ok2"), WriteOptions{Perm: 0o600})
+	if err != nil || resNoSync.Durable {
+		t.Fatalf("expected Durable=false without sync: (%+v, %v)", resNoSync, err)
+	}
+}

@@ -9,23 +9,26 @@ import (
 // WriteOptions controls durability guarantees for atomic file writes.
 type WriteOptions struct {
 	Perm     os.FileMode // defaults to 0o644 when zero
-	SyncFile bool        // fsync temporary file before rename (required for fastconf/fastmesh durability)
-	SyncDir  bool        // fsync parent directory after rename (required for fastmesh state journals)
+	SyncFile bool        // fsync temporary file before rename
+	SyncDir  bool        // fsync parent directory after rename
 }
 
 // WriteResult reports whether os.Rename committed the new file before any
-// subsequent error (such as parent directory Sync failure).
+// subsequent error (such as parent directory Sync failure) and whether
+// full file+directory durability was confirmed.
 type WriteResult struct {
 	Renamed bool
+	Durable bool
 }
 
 // StagedFile owns a closed temporary file next to its target destination for
 // two-step validation and Commit (or Discard on failure). The caller must
 // serialize access and keep the parent path trusted and stable.
 type StagedFile struct {
-	tmp     string
-	path    string
-	syncDir bool
+	tmp      string
+	path     string
+	syncFile bool
+	syncDir  bool
 }
 
 // WriteFileAtomic writes data to a unique temporary file in path's directory
@@ -69,9 +72,10 @@ func StageFileAtomic(path string, data []byte, opts WriteOptions) (*StagedFile, 
 		return nil, err
 	}
 	staged := &StagedFile{
-		tmp:     tmp.Name(),
-		path:    path,
-		syncDir: opts.SyncDir,
+		tmp:      tmp.Name(),
+		path:     path,
+		syncFile: opts.SyncFile,
+		syncDir:  opts.SyncDir,
 	}
 	if _, err = tmp.Write(data); err == nil {
 		err = tmp.Chmod(perm)
@@ -114,9 +118,9 @@ func (s *StagedFile) Commit() (WriteResult, error) {
 		return WriteResult{Renamed: true}, nil
 	}
 	if err := syncDir(filepath.Dir(s.path)); err != nil {
-		return WriteResult{Renamed: true}, fmt.Errorf("fsx: sync dir %s: %w", filepath.Dir(s.path), err)
+		return WriteResult{Renamed: true, Durable: false}, fmt.Errorf("fsx: sync dir %s: %w", filepath.Dir(s.path), err)
 	}
-	return WriteResult{Renamed: true}, nil
+	return WriteResult{Renamed: true, Durable: s.syncFile}, nil
 }
 
 // Discard removes an uncommitted temporary file; it is safe after Commit or on nil.

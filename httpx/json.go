@@ -3,8 +3,11 @@ package httpx
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/fastabc/fastkit/jsonx"
 )
 
 // DefaultMaxJSONBytes caps JSON request bodies when maxBytes <= 0.
@@ -18,7 +21,7 @@ var (
 )
 
 type decodeConfig struct {
-	allowUnknownFields bool
+	jsonxOpts jsonx.Options
 }
 
 // DecodeOption customizes DecodeJSON and DecodeOptionalJSON.
@@ -26,11 +29,37 @@ type DecodeOption func(*decodeConfig)
 
 // WithAllowUnknownFields disables strict DisallowUnknownFields checking.
 func WithAllowUnknownFields() DecodeOption {
-	return func(c *decodeConfig) { c.allowUnknownFields = true }
+	return func(c *decodeConfig) { c.jsonxOpts.DisallowUnknownFields = false }
 }
 
-// DecodeJSON decodes a single JSON value with bounded body size, unknown-field
-// rejection by default, and trailing EOF verification.
+// WithJSONOptions replaces the jsonx.Options policy used by DecodeJSON and
+// DecodeOptionalJSON (duplicate-key mode, nesting depth, top-level object/null
+// rules, and unknown-field enforcement).
+func WithJSONOptions(opts jsonx.Options) DecodeOption {
+	return func(c *decodeConfig) {
+		c.jsonxOpts = opts
+	}
+}
+
+type maxBytesTracker struct {
+	r        io.Reader
+	exceeded bool
+}
+
+func (m *maxBytesTracker) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			m.exceeded = true
+		}
+	}
+	return n, err
+}
+
+// DecodeJSON decodes a single JSON value via jsonx.DecodeOne with bounded body
+// size, exact duplicate-key rejection, valid UTF-8/surrogate checks,
+// unknown-field rejection by default, and trailing EOF verification.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, opts ...DecodeOption) error {
 	return decodeJSON(w, r, maxBytes, dst, false, opts...)
 }
@@ -51,8 +80,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any,
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxJSONBytes
 	}
-	// Reject a known oversized body even if its malformed prefix would
-	// otherwise make encoding/json stop before the streaming limit.
+	// Reject a known oversized body before reading from r.Body.
 	if r.ContentLength > maxBytes {
 		return ErrBodyTooLarge
 	}
@@ -62,34 +90,28 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any,
 		}
 		return ErrInvalidJSON
 	}
-	var cfg decodeConfig
+	cfg := decodeConfig{
+		jsonxOpts: jsonx.Options{
+			DisallowUnknownFields: true,
+		},
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
-	if !cfg.allowUnknownFields {
-		dec.DisallowUnknownFields()
+	tracker := &maxBytesTracker{r: http.MaxBytesReader(w, r.Body, maxBytes)}
+	err := jsonx.DecodeOne(tracker, maxBytes, dst, cfg.jsonxOpts)
+	if err == nil {
+		return nil
 	}
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) && allowEmpty {
-			return nil
-		}
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return ErrBodyTooLarge
-		}
-		return ErrInvalidJSON
+	if tracker.exceeded || errors.Is(err, jsonx.ErrTooLarge) {
+		return ErrBodyTooLarge
 	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return ErrBodyTooLarge
-		}
-		return ErrInvalidJSON
+	if errors.Is(err, jsonx.ErrEmpty) && allowEmpty {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
 }
 
 // WriteJSON marshals v completely before writing status and headers so

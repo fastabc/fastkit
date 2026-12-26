@@ -188,3 +188,44 @@ func TestRunPeriodicCanceledContextDoesNotConsumeWake(t *testing.T) {
 		}
 	}
 }
+
+func TestTwoPhaseCloseDrainsActiveAndPending(t *testing.T) {
+	gate := make(chan struct{})
+	var drained, closed atomic.Int32
+	tp := NewTwoPhase[int](nil,
+		func(ctx context.Context, v *int) error {
+			if *v == 1 {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			drained.Add(1)
+			return nil
+		},
+		func(*int) error {
+			closed.Add(1)
+			return nil
+		},
+	)
+	v1, v2 := 1, 2
+	tp.Publish(&v1, time.Second)
+	tp.Publish(&v2, time.Second) // starts background drain for v1 blocked on gate
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- tp.Close(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(gate)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if tp.Current() != nil {
+		t.Fatal("Current non-nil after Close")
+	}
+	if drained.Load() != 2 || closed.Load() != 2 {
+		t.Fatalf("drained=%d closed=%d, want 2/2", drained.Load(), closed.Load())
+	}
+}

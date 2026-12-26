@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -16,6 +15,7 @@ import (
 const (
 	activeKeyFileName = "active"
 	maxKeyIDLen       = 128
+	maxKeyRingUnwrap  = 32
 )
 
 var (
@@ -168,35 +168,41 @@ type FileKeyRing struct {
 
 var _ KeyRing = (*FileKeyRing)(nil)
 
+// KeyRingUnwrapper is implemented by KeyRing wrappers (such as domain or
+// caching rings) that delegate to an underlying KeyRing.
+type KeyRingUnwrapper interface {
+	Unwrap() KeyRing
+}
+
+// FileKeyRingOf walks kr and any KeyRingUnwrapper chain to locate an underlying
+// *FileKeyRing (for example to verify key directories do not overlap state dirs).
+func FileKeyRingOf(kr KeyRing) (*FileKeyRing, bool) {
+	for range maxKeyRingUnwrap {
+		if kr == nil {
+			return nil, false
+		}
+		if fkr, ok := kr.(*FileKeyRing); ok {
+			return fkr, true
+		}
+		u, ok := kr.(KeyRingUnwrapper)
+		if !ok {
+			return nil, false
+		}
+		next := u.Unwrap()
+		if next == kr {
+			return nil, false
+		}
+		kr = next
+	}
+	return nil, false
+}
+
 // OpenFileKeyRing pins an existing private (0700 on Unix), non-symlink key
-// directory via os.OpenRoot.
+// directory via fsx.OpenPrivateRoot.
 func OpenFileKeyRing(dir string) (*FileKeyRing, error) {
-	if !filepath.IsAbs(dir) {
-		return nil, errors.New("cryptox: absolute private key directory required")
-	}
-	cleaned := filepath.Clean(dir)
-	if cleaned == filepath.Dir(cleaned) {
-		return nil, errors.New("cryptox: filesystem root cannot be used as key directory")
-	}
-	st, err := os.Lstat(cleaned)
+	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{Create: false})
 	if err != nil {
 		return nil, err
-	}
-	if st.Mode()&os.ModeSymlink != 0 || !privateKeyDirModeOK(st.Mode()) {
-		return nil, errors.New("cryptox: key directory must not be a symlink and must have mode 0700")
-	}
-	resolved, err := filepath.EvalSymlinks(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(resolved)
-	if err != nil {
-		return nil, err
-	}
-	info, err := root.Stat(".")
-	if err != nil || !os.SameFile(st, info) || !privateKeyDirModeOK(info.Mode()) {
-		_ = root.Close()
-		return nil, errors.New("cryptox: key directory changed during open")
 	}
 	return &FileKeyRing{dir: resolved, root: root}, nil
 }
@@ -306,7 +312,7 @@ func (k *FileKeyRing) readFile(ctx context.Context, name string, maxBytes int64)
 
 // DeriveSubKey derives a domain-separated 32-byte subkey from master using
 // HKDF-SHA256 (RFC 5869). Both salt (e.g. cluster scope) and domainInfo
-// (e.g. "fastmesh.appconfig.v1") must be non-empty.
+// (e.g. "app.config.v1") must be non-empty.
 func DeriveSubKey(master [32]byte, salt, domainInfo string) ([32]byte, error) {
 	defer clear(master[:])
 	if master == ([32]byte{}) {

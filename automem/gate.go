@@ -137,30 +137,19 @@ type pressureHolder struct {
 type Gate struct {
 	inflight       atomic.Int64
 	limit          atomic.Int64
-	monitor        atomic.Pointer[Monitor]
 	pressure       atomic.Pointer[pressureHolder]
 	rejectedDanger atomic.Uint64
 	rejectedLimit  atomic.Uint64
 }
 
 // NewGate constructs a lock-free Gate with maxInflight capacity (<=0 means
-// unlimited concurrency while still enforcing Monitor StateDanger fast-fail).
-func NewGate(maxInflight int64, monitor *Monitor) *Gate {
+// unlimited concurrency while still enforcing pressure StateDanger fast-fail).
+// Callers may pass *Monitor, any PressureSource implementation, or nil.
+func NewGate(maxInflight int64, pressure PressureSource) *Gate {
 	g := &Gate{}
 	g.limit.Store(maxInflight)
-	if monitor != nil {
-		g.monitor.Store(monitor)
-	}
-	return g
-}
-
-// NewGateWithPressure constructs a lock-free Gate backed by any PressureSource
-// interface (such as core.MemoryPressure) without requiring *Monitor.
-func NewGateWithPressure(maxInflight int64, src PressureSource) *Gate {
-	g := &Gate{}
-	g.limit.Store(maxInflight)
-	if src != nil {
-		g.pressure.Store(&pressureHolder{src: src})
+	if pressure != nil {
+		g.SetPressure(pressure)
 	}
 	return g
 }
@@ -174,6 +163,10 @@ func (g *Gate) SetPressure(src PressureSource) {
 		g.pressure.Store(nil)
 		return
 	}
+	if mon, ok := src.(*Monitor); ok && mon == nil {
+		g.pressure.Store(nil)
+		return
+	}
 	g.pressure.Store(&pressureHolder{src: src})
 }
 
@@ -183,10 +176,6 @@ func (g *Gate) SetPressure(src PressureSource) {
 func (g *Gate) Admit() error {
 	if g == nil {
 		return nil
-	}
-	if mon := g.monitor.Load(); mon != nil && mon.IsDanger() {
-		g.rejectedDanger.Add(1)
-		return ErrMemoryDanger
 	}
 	if ph := g.pressure.Load(); ph != nil && ph.src != nil && ph.src.IsDanger() {
 		g.rejectedDanger.Add(1)
@@ -239,7 +228,12 @@ func (g *Gate) Monitor() *Monitor {
 	if g == nil {
 		return nil
 	}
-	return g.monitor.Load()
+	if ph := g.pressure.Load(); ph != nil {
+		if mon, ok := ph.src.(*Monitor); ok {
+			return mon
+		}
+	}
+	return nil
 }
 
 // RejectedDanger returns total admissions fast-failed due to StateDanger (>85%).
@@ -258,12 +252,21 @@ func (g *Gate) RejectedLimit() uint64 {
 	return g.rejectedLimit.Load()
 }
 
-// Release frees one slot previously acquired via Admit or AdmitBypassDanger.
+// Release frees one slot previously acquired via Admit or AdmitBypassDanger,
+// clamping at 0 to prevent underflow on unbalanced releases.
 func (g *Gate) Release() {
 	if g == nil {
 		return
 	}
-	g.inflight.Add(-1)
+	for {
+		cur := g.inflight.Load()
+		if cur <= 0 {
+			return
+		}
+		if g.inflight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 // SetLimit dynamically updates the maximum inflight concurrency cap.
@@ -279,7 +282,11 @@ func (g *Gate) SetMonitor(m *Monitor) {
 	if g == nil {
 		return
 	}
-	g.monitor.Store(m)
+	if m == nil {
+		g.SetPressure(nil)
+		return
+	}
+	g.SetPressure(m)
 }
 
 // Semaphore bounds concurrent worker execution with context-aware backpressure

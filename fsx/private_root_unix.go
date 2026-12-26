@@ -1,19 +1,8 @@
 //go:build unix
 
-package wal
+package fsx
 
-import (
-	"errors"
-	"os"
-)
-
-func syncDirPath(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
-}
+import "os"
 
 func privateDirModeOK(mode os.FileMode) bool {
 	return mode.IsDir() && mode.Perm() == 0o700

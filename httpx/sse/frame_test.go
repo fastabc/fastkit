@@ -47,8 +47,11 @@ func TestRejectInvalidBeforeWrite(t *testing.T) {
 	if err := sse.WriteJSON(io.Discard, "", "", data); err != nil {
 		t.Fatal(err)
 	}
-	if err := sse.WriteJSON(io.Discard, "", "", append(data, ' ')); err == nil {
-		t.Fatal("accepted frame above limit")
+	if err := sse.WriteJSON(io.Discard, "", "", append(data, ' ')); !errors.Is(err, sse.ErrFrameTooLarge) {
+		t.Fatalf("oversized frame err = %v, want sse.ErrFrameTooLarge", err)
+	}
+	if err := sse.WriteJSON(io.Discard, "bad\nid", "", []byte("1")); !errors.Is(err, sse.ErrInvalidFrame) {
+		t.Fatalf("invalid id err = %v, want sse.ErrInvalidFrame", err)
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fastabc/fastkit/netx"
 )
 
 // NetworkStack selects IPv4/IPv6 ordering for SafeDialer.
@@ -205,40 +207,39 @@ func ValidateURL(raw string, policy Policy) error {
 		}
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+	if err != nil || u.Opaque != "" || u.Host == "" || u.User != nil || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return fmt.Errorf("%w: malformed URL", ErrInvalidURL)
 	}
 
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	explicitLoopback := policy.AllowLoopback && IsExplicitLoopbackHost(host)
-
+	var defaultPort uint16
 	switch scheme {
 	case "https":
+		defaultPort = 443
 	case "http":
-		if !policy.AllowPlainHTTP && !explicitLoopback {
-			return fmt.Errorf("%w: plain HTTP is not allowed for %q", ErrBlockedDestination, host)
-		}
+		defaultPort = 80
 	default:
 		return fmt.Errorf("%w: unsupported scheme %q", ErrInvalidURL, u.Scheme)
 	}
 
-	port := u.Port()
-	if port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("%w: invalid port %q", ErrInvalidURL, port)
-		}
-	} else if scheme == "https" {
-		port = "443"
-	} else {
-		port = "80"
+	auth, err := netx.ParseAuthority(u.Host, netx.AuthorityOptions{
+		DefaultPort: defaultPort,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: invalid authority", ErrInvalidURL)
+	}
+	host := auth.Host
+	port := strconv.FormatUint(uint64(auth.Port), 10)
+	explicitLoopback := policy.AllowLoopback && IsExplicitLoopbackHost(host)
+
+	if scheme == "http" && !policy.AllowPlainHTTP && !explicitLoopback {
+		return fmt.Errorf("%w: plain HTTP is not allowed for %q", ErrBlockedDestination, host)
 	}
 	if len(policy.AllowedPorts) > 0 && !slices.Contains(policy.AllowedPorts, port) {
 		return fmt.Errorf("%w: port %q is not allowed", ErrBlockedDestination, port)
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return ValidateAddr(addr, policy, explicitLoopback)
+	if auth.IP.IsValid() {
+		return ValidateAddr(auth.IP, policy, explicitLoopback)
 	}
 	if !policy.AllowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("%w: loopback hostname %q is not allowed", ErrBlockedDestination, host)

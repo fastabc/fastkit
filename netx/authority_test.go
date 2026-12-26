@@ -77,10 +77,10 @@ func TestAuthorityStrictSyntax(t *testing.T) {
 	}
 }
 
-// Golden syntax vectors taken from the existing FastCert and FastIAM
-// consumers. These are not imports or calls into those modules: they prove
-// the shared primitive can express the intended formatting differences
-// without weakening its strict default or silently changing existing helpers.
+// Golden syntax vectors covering distinct consumer profiles (strict TLS/cert
+// parsing vs tolerant identity/request parsing). These prove the shared
+// primitive can express formatting differences without weakening its strict
+// default or silently changing existing helpers.
 func TestAuthorityConsumerProfiles(t *testing.T) {
 	certRequest := netx.AuthorityOptions{DefaultPort: 443, AllowLeadingZeroPort: true}
 	certConfig := certRequest

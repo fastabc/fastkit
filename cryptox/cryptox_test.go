@@ -6,10 +6,11 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func TestSecretBoxRotationAndLegacyAAD(t *testing.T) {
+func TestSecretBoxRotationAndHeaderAAD(t *testing.T) {
 	k1 := bytes.Repeat([]byte{1}, 32)
 	k2 := bytes.Repeat([]byte{2}, 32)
 	b1, err := NewSecretBox("k1", map[string][]byte{"k1": k1})
@@ -38,26 +39,19 @@ func TestSecretBoxRotationAndLegacyAAD(t *testing.T) {
 	if id, err := b2.AuthenticateKeyID(env, []byte("ctx:1")); err != nil || id != "k1" {
 		t.Fatalf("AuthenticateKeyID = (%q, %v)", id, err)
 	}
-	if _, err := b2.Open(env, []byte("ctx:wrong")); err == nil {
-		t.Fatal("AAD tamper must fail")
+	if _, err := b2.Open(env, []byte("ctx:wrong")); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("AAD tamper = %v, want ErrInvalidCiphertext", err)
 	}
 
-	// Legacy raw AAD mode matches exact caller AAD bytes.
-	leg, err := NewSecretBox("k1", map[string][]byte{"k1": k1}, WithLegacyRawAAD())
+	// Prefix is authenticated in AAD: re-labeling prefix must fail decryption.
+	bPrefixed, err := NewSecretBox("k1", map[string][]byte{"k1": k1}, WithPrefix("custom:v2"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer leg.Close()
-	legacyEnv, err := leg.Seal([]byte("acme-key"), []byte("fd_mod_acme_ledger/8:accounts/a1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b1.Open(legacyEnv, []byte("fd_mod_acme_ledger/8:accounts/a1")); err == nil {
-		t.Fatal("modern and legacy AAD modes must not cross-decrypt")
-	}
-	got, err := leg.Open(legacyEnv, []byte("fd_mod_acme_ledger/8:accounts/a1"))
-	if err != nil || string(got) != "acme-key" {
-		t.Fatalf("legacy Open = (%q, %v)", got, err)
+	defer bPrefixed.Close()
+	tamperedPrefix := strings.Replace(env, "enc:v1:", "custom:v2:", 1)
+	if _, err := bPrefixed.Open(tamperedPrefix, []byte("ctx:1")); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("prefix swap = %v, want ErrInvalidCiphertext", err)
 	}
 }
 
@@ -190,5 +184,46 @@ func TestRandomBase64URL(t *testing.T) {
 	}
 	if first == second {
 		t.Fatal("repeated 256-bit random token")
+	}
+}
+
+func TestSecretBoxSentinelsAndConcurrentClose(t *testing.T) {
+	k1 := bytes.Repeat([]byte{9}, 32)
+	box, err := NewSecretBox("k1", map[string][]byte{"k1": k1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := box.Open("wrong:prefix:k1:abc", nil); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("bad prefix err = %v, want ErrInvalidEnvelope", err)
+	}
+	env, err := box.Seal([]byte("payload"), []byte("aad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = box.Seal([]byte("x"), nil)
+				_, _ = box.Open(env, []byte("aad"))
+				_ = box.ActiveKeyID()
+			}
+		}()
+	}
+	box.Close()
+	box.Close()
+	wg.Wait()
+
+	if _, err := box.Seal([]byte("x"), nil); !errors.Is(err, ErrSecretBoxClosed) {
+		t.Fatalf("Seal after Close = %v, want ErrSecretBoxClosed", err)
+	}
+	if _, err := box.Open(env, []byte("aad")); !errors.Is(err, ErrSecretBoxClosed) {
+		t.Fatalf("Open after Close = %v, want ErrSecretBoxClosed", err)
+	}
+	if box.ActiveKeyID() != "" {
+		t.Fatalf("ActiveKeyID after Close = %q, want empty", box.ActiveKeyID())
 	}
 }

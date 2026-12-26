@@ -32,6 +32,9 @@ func TestPageAndQueryValidation(t *testing.T) {
 	if _, err := ParseQuery(rBad, Policy{Modes: ModeOffset | ModeNumber}); !errors.Is(err, ErrInvalidPageQuery) {
 		t.Fatalf("expected conflict error, got %v", err)
 	}
+	if _, err := ParseValues(url.Values{}, Policy{DefaultLimit: 50, MaxLimit: 10}); !errors.Is(err, ErrInvalidPolicy) {
+		t.Fatalf("invalid policy err = %v, want ErrInvalidPolicy", err)
+	}
 }
 
 func TestSignedCursorCodec(t *testing.T) {

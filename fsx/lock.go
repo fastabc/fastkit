@@ -36,9 +36,9 @@ func AcquireLock(path string) (*Lock, error) {
 }
 
 // AcquireDirLock acquires a non-blocking exclusive lock on dir. On Unix it
-// locks the directory inode directly (matching fastgate/userregistry); on
-// Windows, where LockFileEx cannot lock directory handles, it locks a stable
-// ".lock" file inside dir that is never unlinked.
+// locks the directory inode directly; on Windows, where LockFileEx cannot
+// lock directory handles, it locks a stable ".lock" file inside dir that is
+// never unlinked.
 func AcquireDirLock(dir string) (*Lock, error) {
 	f, err := openDirLockFile(dir)
 	if err != nil {

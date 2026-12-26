@@ -17,7 +17,7 @@ func TestResolveBuildInfo(t *testing.T) {
 		t.Fatalf("unexpected meta: %+v", m)
 	}
 	dep := &debug.BuildInfo{
-		Main: debug.Module{Path: "github.com/fastabc/fastdash"},
+		Main: debug.Module{Path: "github.com/example/consumer"},
 		Deps: []*debug.Module{{Path: "github.com/fastabc/fastkit", Version: "v0.2.0"}},
 	}
 	dm := resolveFromBuildInfo(dep, "github.com/fastabc/fastkit", "", "", "")

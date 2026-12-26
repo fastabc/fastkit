@@ -5,6 +5,6 @@
 // generic HTML IndexRewriter hooks, dynamic module bundle hosting, and
 // loopback-only development proxying.
 //
-// Product-specific shell contracts (such as fastui/go/shell) wrap this package
-// without reimplementing HTTP static transport.
+// Application-specific shell contracts wrap this package without reimplementing
+// HTTP static transport.
 package spa

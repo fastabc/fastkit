@@ -15,6 +15,13 @@ import (
 // delimiters. Insignificant JSON whitespace counts towards this limit.
 const MaxFrameBytes = 1 << 20
 
+var (
+	// ErrFrameTooLarge reports an SSE frame whose encoded input exceeds MaxFrameBytes.
+	ErrFrameTooLarge = errors.New("sse: frame exceeds size limit")
+	// ErrInvalidFrame reports invalid UTF-8 or forbidden CR/LF/NUL field delimiters.
+	ErrInvalidFrame = errors.New("sse: invalid UTF-8 or field delimiter")
+)
+
 // WriteJSON writes one UTF-8 SSE frame with compact, single-line JSON data.
 // Empty id or event omits its field; an omitted id does not clear a client's
 // last event ID. CR, LF, NUL and invalid UTF-8 are not permitted in fields.
@@ -22,7 +29,7 @@ const MaxFrameBytes = 1 << 20
 // frame on the wire; stop streaming rather than retrying it.
 func WriteJSON(w io.Writer, id, event string, payload json.RawMessage) error {
 	if len(payload) > MaxFrameBytes || len(id) > MaxFrameBytes || len(event) > MaxFrameBytes {
-		return errFrameTooLarge
+		return ErrFrameTooLarge
 	}
 	size := len("data: \n\n") + len(payload)
 	if id != "" {
@@ -32,11 +39,11 @@ func WriteJSON(w io.Writer, id, event string, payload json.RawMessage) error {
 		size += len("event: \n") + len(event)
 	}
 	if size > MaxFrameBytes {
-		return errFrameTooLarge
+		return ErrFrameTooLarge
 	}
 	if strings.ContainsAny(id, "\r\n\x00") || strings.ContainsAny(event, "\r\n\x00") ||
 		!utf8.ValidString(id) || !utf8.ValidString(event) || !utf8.Valid(payload) {
-		return errors.New("sse: invalid UTF-8 or field delimiter")
+		return ErrInvalidFrame
 	}
 	var frame bytes.Buffer
 	frame.Grow(size)
@@ -61,5 +68,3 @@ func WriteJSON(w io.Writer, id, event string, payload json.RawMessage) error {
 	}
 	return err
 }
-
-var errFrameTooLarge = errors.New("sse: frame exceeds size limit")

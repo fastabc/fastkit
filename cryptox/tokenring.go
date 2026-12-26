@@ -29,7 +29,7 @@ const (
 )
 
 var (
-	ErrInvalidKeyConfig = errors.New("cryptox: invalid token ring key configuration")
+	ErrInvalidKeyConfig = errors.New("cryptox: invalid key configuration")
 	ErrInvalidToken     = errors.New("cryptox: invalid token")
 	ErrUnknownKeyID     = errors.New("cryptox: unknown signing key ID")
 

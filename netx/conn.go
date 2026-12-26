@@ -5,11 +5,25 @@ import (
 	"net"
 )
 
+type (
+	connNetConner interface{ NetConn() net.Conn }
+	connUnwrapper interface{ Unwrap() net.Conn }
+)
+
+func unwrapConnStep(conn net.Conn) net.Conn {
+	switch u := conn.(type) {
+	case connNetConner:
+		return u.NetConn()
+	case connUnwrapper:
+		return u.Unwrap()
+	default:
+		return nil
+	}
+}
+
 // UnwrapTCPConn walks up to 16 wrapper layers supporting either NetConn()
 // (*tls.Conn, PeekConn, etc.) or Unwrap() to locate the underlying *net.TCPConn.
 func UnwrapTCPConn(conn net.Conn) *net.TCPConn {
-	type netConner interface{ NetConn() net.Conn }
-	type unwrapper interface{ Unwrap() net.Conn }
 	for range 16 {
 		if conn == nil {
 			return nil
@@ -17,15 +31,7 @@ func UnwrapTCPConn(conn net.Conn) *net.TCPConn {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			return tc
 		}
-		var next net.Conn
-		switch u := conn.(type) {
-		case netConner:
-			next = u.NetConn()
-		case unwrapper:
-			next = u.Unwrap()
-		default:
-			return nil
-		}
+		next := unwrapConnStep(conn)
 		if next == nil || next == conn {
 			return nil
 		}
@@ -39,8 +45,6 @@ func UnwrapTCPConn(conn net.Conn) *net.TCPConn {
 // implement CloseWrite directly.
 func CloseWrite(conn net.Conn) error {
 	type closeWriter interface{ CloseWrite() error }
-	type netConner interface{ NetConn() net.Conn }
-	type unwrapper interface{ Unwrap() net.Conn }
 	for range 16 {
 		if conn == nil {
 			return errors.ErrUnsupported
@@ -48,15 +52,7 @@ func CloseWrite(conn net.Conn) error {
 		if cw, ok := conn.(closeWriter); ok {
 			return cw.CloseWrite()
 		}
-		var next net.Conn
-		switch u := conn.(type) {
-		case netConner:
-			next = u.NetConn()
-		case unwrapper:
-			next = u.Unwrap()
-		default:
-			return errors.ErrUnsupported
-		}
+		next := unwrapConnStep(conn)
 		if next == nil || next == conn {
 			return errors.ErrUnsupported
 		}

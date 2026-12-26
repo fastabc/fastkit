@@ -6,17 +6,27 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 )
 
 const defaultEnvelopePrefix = "enc:v1"
+
+var (
+	// ErrSecretBoxClosed reports operations on a nil or closed SecretBox.
+	ErrSecretBoxClosed = errors.New("cryptox: secretbox closed or uninitialized")
+	// ErrInvalidEnvelope reports a malformed SecretBox envelope prefix or structure.
+	ErrInvalidEnvelope = errors.New("cryptox: invalid secretbox envelope")
+	// ErrInvalidCiphertext reports malformed or unauthenticated SecretBox ciphertext.
+	ErrInvalidCiphertext = errors.New("cryptox: invalid ciphertext")
+)
 
 // SecretBoxOption customizes SecretBox envelope encoding and AAD binding.
 type SecretBoxOption func(*secretBoxConfig)
 
 type secretBoxConfig struct {
-	prefix       string
-	legacyRawAAD bool
+	prefix string
 }
 
 // WithPrefix overrides the envelope prefix (default "enc:v1").
@@ -29,25 +39,15 @@ func WithPrefix(prefix string) SecretBoxOption {
 	}
 }
 
-// WithLegacyRawAAD passes caller-supplied aad directly into GCM without
-// prepending the envelope header (for byte-exact compatibility with legacy
-// ledgers such as fastdash fd_mod_acme_ledger). New callers should keep the
-// default (false).
-func WithLegacyRawAAD() SecretBoxOption {
-	return func(c *secretBoxConfig) {
-		c.legacyRawAAD = true
-	}
-}
-
 // SecretBox encrypts and authenticates payloads using versioned AES-256-GCM
 // envelopes with explicit keyID selection and zero-downtime rotation.
 type SecretBox struct {
-	active       string
-	prefix       string
-	prefixParts  []string
-	legacyRawAAD bool
-	rawKeys      map[string][]byte
-	keys         map[string]cipher.AEAD
+	mu      sync.RWMutex
+	closed  bool
+	active  string
+	prefix  string
+	rawKeys map[string][]byte
+	keys    map[string]cipher.AEAD
 }
 
 // NewSecretBox constructs a SecretBox holding internal copies of all 32-byte keys.
@@ -59,25 +59,22 @@ func NewSecretBox(activeKeyID string, keys map[string][]byte, opts ...SecretBoxO
 			opt(&cfg)
 		}
 	}
-	parts := strings.Split(cfg.prefix, ":")
-	for _, p := range parts {
+	for _, p := range strings.Split(cfg.prefix, ":") {
 		if p == "" {
-			return nil, errors.New("cryptox: invalid envelope prefix")
+			return nil, fmt.Errorf("%w: invalid envelope prefix", ErrInvalidKeyConfig)
 		}
 	}
 
 	b := &SecretBox{
-		active:       activeKeyID,
-		prefix:       cfg.prefix,
-		prefixParts:  parts,
-		legacyRawAAD: cfg.legacyRawAAD,
-		rawKeys:      make(map[string][]byte, len(keys)),
-		keys:         make(map[string]cipher.AEAD, len(keys)),
+		active:  activeKeyID,
+		prefix:  cfg.prefix,
+		rawKeys: make(map[string][]byte, len(keys)),
+		keys:    make(map[string]cipher.AEAD, len(keys)),
 	}
 	for id, key := range keys {
 		if id == "" || strings.Contains(id, ":") || len(id) > 64 || len(key) != 32 {
 			b.Close()
-			return nil, errors.New("cryptox: invalid secretbox key")
+			return nil, fmt.Errorf("%w: invalid secretbox key", ErrInvalidKeyConfig)
 		}
 		dup := make([]byte, 32)
 		copy(dup, key)
@@ -98,7 +95,7 @@ func NewSecretBox(activeKeyID string, keys map[string][]byte, opts ...SecretBoxO
 	}
 	if b.keys[activeKeyID] == nil {
 		b.Close()
-		return nil, errors.New("cryptox: missing active secretbox key")
+		return nil, fmt.Errorf("%w: missing active secretbox key", ErrInvalidKeyConfig)
 	}
 	return b, nil
 }
@@ -108,27 +105,36 @@ func (b *SecretBox) ActiveKeyID() string {
 	if b == nil {
 		return ""
 	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return ""
+	}
 	return b.active
 }
 
 // Close clears internal raw key copies and releases cipher references. The
 // standard library does not expose a way to zeroize expanded cipher state.
-// Call only after concurrent users of the box have drained.
+// Safe for concurrent calls and idempotent.
 func (b *SecretBox) Close() {
 	if b == nil {
 		return
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
 	for id, k := range b.rawKeys {
 		clear(k)
 		delete(b.rawKeys, id)
 	}
 	clear(b.keys)
+	b.active = ""
 }
 
 func (b *SecretBox) effectiveAAD(header string, aad []byte) []byte {
-	if b.legacyRawAAD {
-		return aad
-	}
 	out := make([]byte, len(header)+len(aad))
 	copy(out, header)
 	copy(out[len(header):], aad)
@@ -137,8 +143,13 @@ func (b *SecretBox) effectiveAAD(header string, aad []byte) []byte {
 
 // Seal encrypts plaintext under the active key and returns the encoded envelope.
 func (b *SecretBox) Seal(plaintext, aad []byte) (string, error) {
-	if b == nil || b.keys[b.active] == nil {
-		return "", errors.New("cryptox: secretbox closed or uninitialized")
+	if b == nil {
+		return "", ErrSecretBoxClosed
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.keys[b.active] == nil {
+		return "", ErrSecretBoxClosed
 	}
 	header := b.prefix + ":" + b.active + ":"
 	gcm := b.keys[b.active]
@@ -153,24 +164,33 @@ func (b *SecretBox) Seal(plaintext, aad []byte) (string, error) {
 // Open authenticates and decrypts envelope using the exact keyID encoded in it.
 func (b *SecretBox) Open(envelope string, aad []byte) ([]byte, error) {
 	if b == nil {
-		return nil, errors.New("cryptox: secretbox closed or uninitialized")
+		return nil, ErrSecretBoxClosed
 	}
-	keyID, header, encoded, err := b.parseEnvelope(envelope)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.openLocked(envelope, aad)
+}
+
+func (b *SecretBox) openLocked(envelope string, aad []byte) ([]byte, error) {
+	if b.closed || len(b.keys) == 0 {
+		return nil, ErrSecretBoxClosed
+	}
+	keyID, header, encoded, err := b.parseEnvelopeLocked(envelope)
 	if err != nil {
 		return nil, err
 	}
 	gcm := b.keys[keyID]
 	if gcm == nil {
-		return nil, errors.New("cryptox: unknown secretbox key")
+		return nil, ErrUnknownKeyID
 	}
 	buf, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
 	if err != nil || len(buf) < gcm.NonceSize()+gcm.Overhead() || strings.ContainsAny(encoded, "\r\n") {
-		return nil, errors.New("cryptox: invalid ciphertext")
+		return nil, ErrInvalidCiphertext
 	}
 	plain, err := gcm.Open(nil, buf[:gcm.NonceSize()], buf[gcm.NonceSize():], b.effectiveAAD(header, aad))
 	if err != nil {
 		clear(plain)
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidCiphertext, err)
 	}
 	return plain, nil
 }
@@ -178,11 +198,16 @@ func (b *SecretBox) Open(envelope string, aad []byte) ([]byte, error) {
 // AuthenticateKeyID verifies the envelope's GCM tag under aad and returns its
 // authenticated keyID without exposing plaintext.
 func (b *SecretBox) AuthenticateKeyID(envelope string, aad []byte) (string, error) {
-	keyID, _, _, err := b.parseEnvelope(envelope)
+	if b == nil {
+		return "", ErrSecretBoxClosed
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	keyID, _, _, err := b.parseEnvelopeLocked(envelope)
 	if err != nil {
 		return "", err
 	}
-	plain, err := b.Open(envelope, aad)
+	plain, err := b.openLocked(envelope, aad)
 	if err != nil {
 		return "", err
 	}
@@ -190,17 +215,17 @@ func (b *SecretBox) AuthenticateKeyID(envelope string, aad []byte) (string, erro
 	return keyID, nil
 }
 
-func (b *SecretBox) parseEnvelope(envelope string) (keyID, header, encoded string, err error) {
-	if b == nil || len(b.keys) == 0 {
-		return "", "", "", errors.New("cryptox: secretbox closed or uninitialized")
+func (b *SecretBox) parseEnvelopeLocked(envelope string) (keyID, header, encoded string, err error) {
+	if b.closed || len(b.keys) == 0 {
+		return "", "", "", ErrSecretBoxClosed
 	}
 	rest, ok := strings.CutPrefix(envelope, b.prefix+":")
 	if !ok {
-		return "", "", "", errors.New("cryptox: invalid envelope prefix")
+		return "", "", "", ErrInvalidEnvelope
 	}
 	keyID, encoded, ok = strings.Cut(rest, ":")
 	if !ok || keyID == "" || encoded == "" {
-		return "", "", "", errors.New("cryptox: invalid envelope format")
+		return "", "", "", ErrInvalidEnvelope
 	}
 	return keyID, b.prefix + ":" + keyID + ":", encoded, nil
 }

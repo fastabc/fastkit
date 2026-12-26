@@ -237,7 +237,7 @@ func WithDefaultGOGC(gogc int) Option {
 }
 
 // WithEnvPrefix overrides the prefix used for <prefix>MEMLIMIT_RATIO and
-// <prefix>OFFHEAP_RESERVE_MB (default "FASTKIT_"; e.g. "FASTWAN_" for compatibility).
+// <prefix>OFFHEAP_RESERVE_MB (default "FASTKIT_"; e.g. "APP_" for custom deployments).
 func WithEnvPrefix(prefix string) Option {
 	return func(c *tuneConfig) {
 		c.envPrefix = prefix

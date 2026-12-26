@@ -12,8 +12,12 @@ import (
 	"unicode/utf8"
 )
 
-// ErrInvalidPageQuery identifies malformed, conflicting, or out-of-range paging inputs.
-var ErrInvalidPageQuery = errors.New("pagex: invalid pagination parameters")
+var (
+	// ErrInvalidPageQuery identifies malformed, conflicting, or out-of-range paging inputs.
+	ErrInvalidPageQuery = errors.New("pagex: invalid pagination parameters")
+	// ErrInvalidPolicy identifies a misconfigured pagination Policy.
+	ErrInvalidPolicy = errors.New("pagex: invalid page policy")
+)
 
 // Page is a generic pagination response envelope whose Items slice is never nil
 // when created with NewPage.
@@ -99,7 +103,7 @@ func ParseValues(q url.Values, policy Policy) (Query, error) {
 		modes & ^(ModeOffset|ModeNumber|ModeCursor) != 0 ||
 		limitParam == cursorParam || limitParam == "cursor" || cursorParam == "limit" ||
 		limitParam == "offset" || limitParam == "page" || cursorParam == "offset" || cursorParam == "page" {
-		return Query{}, errors.New("pagex: invalid page policy")
+		return Query{}, ErrInvalidPolicy
 	}
 	if limitParam != "limit" && q.Has("limit") || cursorParam != "cursor" && q.Has("cursor") {
 		return Query{}, ErrInvalidPageQuery
