@@ -6,7 +6,7 @@
 
 [English](README.md)
 
-FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分级持久化的文件原子操作、有界 I/O 与缓冲池、并发控制、生命周期编排、内存治理、SSRF 安全外呼、版本化信封加密、严格 HTTP 基础设施以及嵌入式 SPA 托管等通用原语。
+FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分级持久化的文件原子操作、有界 I/O 与缓冲池、并发控制、生命周期编排、内存治理、SSRF 安全外呼、版本化信封加密、严格 TLS 证书托管与校验、严格 HTTP 基础设施以及嵌入式 SPA 托管等通用原语。
 
 ## 设计保证
 
@@ -52,6 +52,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `netx` | 严格 `ParseAuthority`、`ParseExplicitBind` 语法，IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes`、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、TCP 辅助及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
 | `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、复用 `netx.ParseAuthority` 拦截数字别名与前导零端口、已知 /96 NAT64 解包、拒绝未知 local-use NAT64 布局、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
 | `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`AuthenticateKeyID`、并发安全 `Close()` 及导出错误哨兵）、外部 `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing`（`FileKeyRingOf`、`KeyRingUnwrapper`）与 HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing` 域子密钥派生、受保护 32 字节密钥解析与加载（`DecodeKey32`、`ParseKey32String`、`ReadKey32File`）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`/`RandomBase64URL`、`ConstantTimeEqual` 与 `RedactSecret`。 |
+| `tlsstore` | 无锁不可变 SNI 证书路由（`Store`）、带 `TrustRoots`/单调 `NotBefore` 与条件回滚的原子校验 `Slot`（`SwapVerified`）、严格 PEM/X.509 密钥对与完整链校验（`ParseKeyPairStrict`、`ParseCertificatePEM`、`ParseTrustRoots`、`CanonicalPEMChain`、支持 `AllowAnyServerName` 的 `VerifyPair`、`VerifyServerCertificate`、`PresentedValidity`）、锚定根目录热重载证书源（支持 `AllowAnyServerName` 与可选 `fsx.OwnerPolicy` 的 `OpenServingFileSource`、`FileWatcher`）、回环 TLS 采纳探针（`ProbeServing`）、受保护且支持取消的轮换 `TicketKeySource`（`NewFileTicketKeySource`、`NewContextTicketKeySource`）及 mTLS 隔离的 RFC 8737 `InstallACMEHandshake`。 |
 | `wal` | 崩溃安全、排他锁保护的滚动分段 CRC32C 预写日志（16B 段头 + 24B 记录帧），内置无人工睡眠 leader-follower Group Commit、`Sync`/`Stats`/`NextSeq`、缓冲恢复与回放、无锁只读探测与活尾容错回放（`HasSegments`、`ReplayReadOnly`）、`Rotate`/`TruncateBefore`/`Reset` 整段回收、尾残写安全截断与中部损坏 fail-closed。 |
 | `objstore` | 领域中立的版本化 `Store` 与 `LeaseStore` 契约（`Key.Validate`、`LeaseRequest.Validate`、`Range{NamePrefix}`、`MetaLister`、`ResumeWatcher`/`WatchFrom`/`SupportsResumeWatch`、`Follow`、`NewReadOnly`/`ErrReadOnly`/`IsReadOnly`、`LeaseStoreOf`、`Apply`/`CheckOnly` 原子事务、`View`/`Watch`、TTL 对象租约与 `FenceError`），内置零依赖 `memory`（`NewWithOptions`）、`file`（严格二进制 `FKM1`/`FKS1` `snapshot.fks`、无锁后台 `Rotate+TruncateBefore` 压缩、并发写 Group Commit 流水线、无锁 `HasState`/`OpenReadOnly`）、`encrypted`（严格二进制 `FKE2`、AEAD 缓存、`ProtectAll`/`Kinds`、零解密 `ListMeta`、`RekeyWithReport`、`Close`）与 `conformance` 一致性测试套件。 |
 | `httpx` | 精确 `ParseOrigin`、可指定时钟的 `ParseRetryAfter`，统一由 `jsonx.DecodeOne` 驱动的严格 `DecodeJSON`/`DecodeOptionalJSON`（支持 `WithJSONOptions`、`WithAllowUnknownFields`）、先编码后写响应、请求体限制、CORS/安全头、Bearer 提取、被动内容及健康 Handler。 |

@@ -1,8 +1,8 @@
-# FastKit v0.3.1 release qualification
+# FastKit v0.3.2 release qualification
 
 [简体中文](releasing.zh.md)
 
-The source module, the optional platform probe and consumer projects have independent version boundaries. The current root release is `v0.3.1` (Git tag, **not a tracked version constant**). Local preparation and passing tests do not create new tags or releases in a remote registry.
+The source module, the optional platform probe and consumer projects have independent version boundaries. The current root release is `v0.3.2` (Git tag, **not a tracked version constant**). Local preparation and passing tests do not create new tags or releases in a remote registry.
 
 | Module | Minimum Go | Dependency contract |
 | --- | --- | --- |

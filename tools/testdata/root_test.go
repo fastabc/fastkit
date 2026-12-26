@@ -4,8 +4,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +35,7 @@ import (
 	"github.com/fastabc/fastkit/objstore"
 	"github.com/fastabc/fastkit/objstore/encrypted"
 	"github.com/fastabc/fastkit/objstore/file"
+	"github.com/fastabc/fastkit/tlsstore"
 	"github.com/fastabc/fastkit/wal"
 )
 
@@ -298,6 +307,128 @@ func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
 	v := 1
 	tp.Publish(&v, time.Second)
 	check(t, tp.Close(ctx))
+}
+
+func TestTLSStoreConsumer(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "consumer ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	check(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	check(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "svc.example.test"},
+		DNSNames:              []string{"svc.example.test"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(12 * time.Hour),
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	check(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	check(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	roots, err := tlsstore.ParseTrustRoots(caPEM)
+	check(t, err)
+	pair, err := tlsstore.ParseKeyPairStrict(certPEM, keyPEM)
+	check(t, err)
+	verified, err := tlsstore.VerifyPair(&pair, tlsstore.VerifyPolicy{
+		ServerName:            "svc.example.test",
+		TrustRoots:            roots,
+		Now:                   now,
+		RequirePresentedChain: true,
+	})
+	check(t, err)
+	if verified.SHA256Fingerprint == "" {
+		t.Fatal("empty leaf fingerprint")
+	}
+
+	slot, err := tlsstore.NewSlot(&pair, tlsstore.SlotOptions{StrictVerify: true, TrustRoots: roots})
+	check(t, err)
+	store := tlsstore.NewStore()
+	store.Replace([]tlsstore.Entry{{DNSNames: []string{"svc.example.test"}, Slot: slot}}, nil)
+	got, err := store.GetCertificate(&tls.ClientHelloInfo{ServerName: "svc.example.test"})
+	check(t, err)
+	if got == nil {
+		t.Fatal("missing certificate from tlsstore.Store")
+	}
+
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	check(t, os.WriteFile(certPath, certPEM, 0644))
+	check(t, os.WriteFile(keyPath, keyPEM, 0600))
+	src, err := tlsstore.OpenServingFileSource(t.Context(), tlsstore.ServingFileOptions{
+		CertPath:      certPath,
+		KeyPath:       keyPath,
+		ServerName:    "svc.example.test",
+		TrustRoots:    roots,
+		Owner:         fsx.OwnerCurrentUser,
+		DisableReload: true,
+	})
+	check(t, err)
+	defer src.Stop()
+	if !src.Ready() {
+		t.Fatal("ServingFileSource not ready")
+	}
+	anySrc, err := tlsstore.OpenServingFileSource(t.Context(), tlsstore.ServingFileOptions{
+		CertPath:           certPath,
+		KeyPath:            keyPath,
+		AllowAnyServerName: true,
+		TrustRoots:         roots,
+		Owner:              fsx.OwnerCurrentUser,
+		DisableReload:      true,
+	})
+	check(t, err)
+	defer anySrc.Stop()
+	if !anySrc.Ready() {
+		t.Fatal("AllowAnyServerName ServingFileSource not ready")
+	}
+
+	var tk [32]byte
+	for i := range tk {
+		tk[i] = byte(i + 1)
+	}
+	tkSrc, err := tlsstore.NewContextTicketKeySource(t.Context(), func(context.Context) ([]byte, error) {
+		return bytes.Clone(tk[:]), nil
+	})
+	check(t, err)
+	check(t, tkSrc.Reload(t.Context()))
+	if rawKeys := tlsstore.TicketKeysAsBytes(tkSrc.Load()); len(rawKeys) != 1 || rawKeys[0] != tk {
+		t.Fatal("ticket key round-trip mismatch")
+	}
+
+	wrapped := tlsstore.InstallACMEHandshake(&tls.Config{GetCertificate: store.GetCertificate}, func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return &pair, nil
+	})
+	chalCfg, err := wrapped.GetConfigForClient(&tls.ClientHelloInfo{
+		ServerName:      "svc.example.test",
+		SupportedProtos: []string{tlsstore.ACMEALPNProtocol},
+	})
+	check(t, err)
+	if chalCfg == nil || chalCfg.ClientAuth != tls.NoClientCert {
+		t.Fatalf("unexpected ACME challenge config: %+v", chalCfg)
+	}
 }
 
 func check(t *testing.T, err error) {
