@@ -11,7 +11,7 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 ## Design Guarantees
 
 - **Zero external dependencies in the root module**: `github.com/fastabc/fastkit` targets Go `1.25.0` and uses the Go standard library exclusively — zero `require` entries (not even `golang.org/x/sys`).
-- **Isolated optional submodule**: platform syscall probes that require `golang.org/x/sys` live in the standalone `automem/sysprobe` submodule and are enabled explicitly via `sysprobe.Enable()`.
+- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
 - **Zero-allocation hot paths**: normalized lookups in `domainmatch`, `ruleset`, and `netx.TrustedProxyMatcher` perform `0 allocs/op`.
 - **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees, HTTP JSON helpers reject unknown fields, trailing values and oversized requests; `jsonx` rejects exact duplicate keys by default and offers explicit struct-fold, null and object policies. Denied CORS preflights grant no CORS permission; CORS is not authorization/CSRF. SSRF remains fail-closed and rule-set importers never conflate source and destination CIDRs.
 
@@ -27,6 +27,12 @@ Optional cross-platform memory probe submodule (needed only for `darwin`/`ios`/`
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
+```
+
+Optional etcd v3 `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for multi-node HA etcd storage):
+
+```bash
+go get github.com/fastabc/fastkit/objstore/etcd
 ```
 
 ## Packages
@@ -55,11 +61,12 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 | `buildinfo` | Module version, VCS revision, and Go pseudo-version metadata resolver (`Resolve`). |
 | `errx` | Secret-safe error wrapper (`SafeError`, preserves `errors.Is`/`As`) and non-sensitive `RecoverPanic` frame capture. |
 
-### Optional Submodule
+### Optional Submodules
 
-| Submodule | Dependencies | Summary |
-| --- | --- | --- |
-| `automem/sysprobe` | `fastkit v0.2.0`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| Submodule | Minimum Go | Dependencies | Summary |
+| --- | --- | --- | --- |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.2.0`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `objstore/etcd` | 1.26.0 | `fastkit v0.3.0`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 
 ## Usage notes
 

@@ -48,6 +48,7 @@ check-root-deps:
 
 check-submodule-deps:
 	GO="$(GO)" ./tools/check-deps.sh sysprobe
+	@if [ -f objstore/etcd/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh etcd; fi
 
 deps-check:
 	GO="$(GO)" python3 -B tools/fk.py repo deps
@@ -61,9 +62,8 @@ test-root: check-root-deps
 	"$(GO)" test -mod=readonly -race -count=1 ./...
 
 test-submodules: check-submodule-deps
-	@for mod in $(SUBMODULES); do \
-		(cd "$$mod" && "$(GO)" vet -mod=readonly ./... && "$(GO)" test -mod=readonly -race -count=1 ./...) || exit 1; \
-	done
+	GO="$(GO)" python3 -B tools/fk.py modules vet $(SUBMODULES)
+	GO="$(GO)" python3 -B tools/fk.py modules test $(SUBMODULES)
 
 test-all: test-root test-submodules
 

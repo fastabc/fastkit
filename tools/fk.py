@@ -8,10 +8,12 @@ qualification, and API compatibility checks are owned by fastrelease
 
 import argparse
 from decimal import Decimal
+import difflib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import sys
@@ -108,6 +110,125 @@ def module_records(root):
     return mods
 
 
+def parse_go_floor(text):
+    m = re.search(r"(?m)^\s*go\s+(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if not m:
+        return (1, 0, 0), ""
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    raw = f"{ver[0]}.{ver[1]}.{ver[2]}"
+    return ver, raw
+
+
+def parse_module_meta(path):
+    text = path.read_text(encoding="utf-8")
+    mod_match = re.search(r"(?m)^\s*module\s+(\S+)", text)
+    mod_path = mod_match.group(1) if mod_match else ""
+    floor, floor_str = parse_go_floor(text)
+    requires = {}
+    for line in text.splitlines():
+        stripped = line.split("//", 1)[0].strip()
+        req = re.match(r"^(?:require\s+)?(\S+)\s+(v\S+)$", stripped)
+        if req:
+            requires[req.group(1)] = req.group(2)
+    return mod_path, floor, floor_str, requires
+
+
+def active_go_version(go):
+    raw = subprocess.check_output([go, "env", "GOVERSION"], text=True).strip()
+    m = re.match(r"^go(\d+)\.(\d+)(?:\.(\d+))?", raw)
+    if not m:
+        return None, raw
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)), raw
+
+
+def has_git_tag(root, tag):
+    res = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def needs_local_root_override(root, directory, root_mod_path):
+    if directory == "." or not root_mod_path:
+        return False
+    _, _, _, requires = parse_module_meta(root / directory / "go.mod")
+    pin = requires.get(root_mod_path)
+    if not pin:
+        return False
+    return not has_git_tag(root, pin)
+
+
+def run_modfile_action(root, mod_dir, root_mod_path, go, action):
+    mod_path = root / mod_dir
+    with TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        tmp_mod = tmp_dir / "go.mod"
+        tmp_sum = tmp_dir / "go.sum"
+        shutil.copy2(mod_path / "go.mod", tmp_mod)
+        has_sum = (mod_path / "go.sum").is_file()
+        if has_sum:
+            shutil.copy2(mod_path / "go.sum", tmp_sum)
+        edit = subprocess.run(
+            [go, "mod", "edit", f"-modfile={tmp_mod}", f"-replace={root_mod_path}={root}"],
+            cwd=mod_path,
+        )
+        if edit.returncode:
+            return edit.returncode
+        if action == "vet":
+            return subprocess.run(
+                [go, "vet", "-mod=readonly", f"-modfile={tmp_mod}", "./..."],
+                cwd=mod_path,
+            ).returncode
+        if action == "test":
+            return subprocess.run(
+                [go, "test", "-mod=readonly", f"-modfile={tmp_mod}", "-race", "-count=1", "-timeout=5m", "./..."],
+                cwd=mod_path,
+            ).returncode
+        if action in ("tidy", "tidy-check"):
+            rc = subprocess.run([go, "mod", "tidy", f"-modfile={tmp_mod}"], cwd=mod_path).returncode
+            if rc:
+                return rc
+            drop = subprocess.run(
+                [go, "mod", "edit", f"-modfile={tmp_mod}", f"-dropreplace={root_mod_path}"],
+                cwd=mod_path,
+            )
+            if drop.returncode:
+                return drop.returncode
+            if action == "tidy":
+                shutil.copy2(tmp_mod, mod_path / "go.mod")
+                if tmp_sum.is_file():
+                    shutil.copy2(tmp_sum, mod_path / "go.sum")
+                elif has_sum:
+                    (mod_path / "go.sum").unlink()
+                return 0
+            orig_mod = (mod_path / "go.mod").read_text(encoding="utf-8").splitlines(keepends=True)
+            next_mod = tmp_mod.read_text(encoding="utf-8").splitlines(keepends=True)
+            orig_sum = (mod_path / "go.sum").read_text(encoding="utf-8").splitlines(keepends=True) if has_sum else []
+            next_sum = tmp_sum.read_text(encoding="utf-8").splitlines(keepends=True) if tmp_sum.is_file() else []
+            diff_mod = "".join(difflib.unified_diff(orig_mod, next_mod, fromfile="go.mod", tofile="go.mod (tidied)"))
+            diff_sum = "".join(difflib.unified_diff(orig_sum, next_sum, fromfile="go.sum", tofile="go.sum (tidied)"))
+            if diff_mod or diff_sum:
+                sys.stdout.write(diff_mod + diff_sum)
+                return 1
+            return 0
+    raise ValueError(f"unsupported modfile action: {action}")
+
+
+def run_workspace_command(root, mod_dir, floor_str, command, **kwargs):
+    with TemporaryDirectory() as tmp:
+        work_file = Path(tmp) / "go.work"
+        work_file.write_text(
+            f"go {floor_str or '1.26.0'}\n\nuse (\n\t{root}\n\t{root / mod_dir}\n)\n",
+            encoding="utf-8",
+        )
+        env = dict(kwargs.pop("env", os.environ))
+        env["GOWORK"] = str(work_file)
+        return subprocess.run(command, cwd=root / mod_dir, env=env, **kwargs)
+
+
 def modules(action="test", *args):
     root = Path.cwd()
     dirs = discover(root)
@@ -132,10 +253,30 @@ def modules(action="test", *args):
         if name not in dirs:
             raise ValueError(f"unknown module: {name}")
     selected = args or dirs
+    root_mod_path, _, _, _ = parse_module_meta(root / "go.mod")
+    active_ver = None
+    active_raw = ""
     failed = False
     for name in selected:
+        _, floor, floor_str, _ = parse_module_meta(root / name / "go.mod")
+        if floor > (1, 25, 0):
+            if active_ver is None:
+                active_ver, active_raw = active_go_version(go)
+            if active_ver is not None and active_ver < floor:
+                print(
+                    f"modules: {action} / {name} (skipped: requires go {floor_str}, active {active_raw})",
+                    flush=True,
+                )
+                continue
         print(f"modules: {action} / {name}", flush=True)
-        if subprocess.run(command, cwd=name).returncode:
+        if needs_local_root_override(root, name, root_mod_path):
+            if action == "lint":
+                rc = run_workspace_command(root, name, floor_str, command).returncode
+            else:
+                rc = run_modfile_action(root, name, root_mod_path, go, action)
+        else:
+            rc = subprocess.run(command, cwd=name).returncode
+        if rc:
             failed = True
     if failed:
         if action == "tidy-check":
@@ -165,6 +306,8 @@ def repo(action, *args):
         env = dict(os.environ, GO=go_bin())
         run("sh", str(ROOT / "tools/check-deps.sh"), "root", env=env)
         run("sh", str(ROOT / "tools/check-deps.sh"), "sysprobe", env=env)
+        if (ROOT / "objstore/etcd/go.mod").is_file():
+            run("sh", str(ROOT / "tools/check-deps.sh"), "etcd", env=env)
     else:
         raise ValueError("expected repo deps|fmt")
 
@@ -236,16 +379,29 @@ def vuln():
             run(go, "install", GOVULNCHECK, env=dict(os.environ, GOBIN=tmp))
             scanner = str(Path(tmp) / "govulncheck")
         run(scanner, "-version")
+        root_mod_path, _, _, _ = parse_module_meta(Path.cwd() / "go.mod")
         failed = False
         for name in dirs:
             print(f"check-vulnerabilities: independent / {name}", flush=True)
-            result = subprocess.run(
-                [scanner, "-show", "verbose", "./..."],
-                cwd=name,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
+            if needs_local_root_override(Path.cwd(), name, root_mod_path):
+                _, _, floor_str, _ = parse_module_meta(Path.cwd() / name / "go.mod")
+                result = run_workspace_command(
+                    Path.cwd(),
+                    name,
+                    floor_str,
+                    [scanner, "-show", "verbose", "./..."],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            else:
+                result = subprocess.run(
+                    [scanner, "-show", "verbose", "./..."],
+                    cwd=name,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
             print(result.stdout, end="", flush=True)
             if result.returncode:
                 failed = True

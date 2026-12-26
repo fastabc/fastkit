@@ -11,7 +11,7 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 ## 设计保证
 
 - **根模块绝对零第三方依赖**：`github.com/fastabc/fastkit` 固定 `go 1.25.0` 基线，仅使用 Go 标准库——根 `go.mod` 不包含任何 `require`（连 `golang.org/x/sys` 也不进入根模块）。
-- **系统调用依赖隔离**：需要 `golang.org/x/sys` 的跨平台内存探针被隔离在独立可选子模块 `automem/sysprobe` 中，通过 `sysprobe.Enable()` 显式注册，无 `init()` 副作用。
+- **重依赖与系统调用严格隔离**：需要 `golang.org/x/sys` 的跨平台内存探针隔离在独立子模块 `automem/sysprobe`（经 `sysprobe.Enable()` 显式注册，无 `init()` 副作用）；需要 `go.etcd.io/etcd/client/v3` 的高可用 etcd 存储驱动隔离在独立子模块 `objstore/etcd`（Go `1.26.0+`），绝不反向污染根模块。
 - **热路径零分配**：`domainmatch`、`ruleset` 与 `netx.TrustedProxyMatcher` 的规范化查询路径均保持 `0 allocs/op`。
 - **显式持久化与默认 fail-closed**：原子写显式区分无 `fsync` 与 `SyncFile`/`SyncDir` 保证；HTTP JSON 拒绝未知字段、多值和超限请求，`jsonx` 默认拒绝精确重复键，并可显式启用结构体折叠、null 和 object 策略。拒绝的 CORS 预检不会授予跨域访问权限，但 CORS 不等于鉴权或 CSRF；SSRF 保持 fail-closed，规则集不混淆来源与目标 CIDR。
 
@@ -27,6 +27,12 @@ go get github.com/fastabc/fastkit
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
+```
+
+可选 etcd v3 存储驱动子模块（需 Go `1.26.0+`，仅在多实例 HA 接入 etcd 时引入）：
+
+```bash
+go get github.com/fastabc/fastkit/objstore/etcd
 ```
 
 ## 包一览
@@ -57,9 +63,10 @@ go get github.com/fastabc/fastkit/automem/sysprobe
 
 ### 可选独立子模块
 
-| 子模块 | 依赖 | 职责说明 |
-| --- | --- | --- |
-| `automem/sysprobe` | `fastkit v0.2.0`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| 子模块 | 最低 Go | 依赖 | 职责说明 |
+| --- | --- | --- | --- |
+| `automem/sysprobe` | 1.25.0 | `fastkit v0.2.0`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `objstore/etcd` | 1.26.0 | `fastkit v0.3.0`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
 
 ## 调用约定
 

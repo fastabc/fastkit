@@ -8,8 +8,9 @@
 | --- | --- | --- |
 | `github.com/fastabc/fastkit` | 1.25.0 | 标准库和自身包，真正零外部依赖 |
 | `github.com/fastabc/fastkit/automem/sysprobe` | 1.25.0 | FastKit 根及固定 `golang.org/x/sys`，显式调用 `sysprobe.Enable()` 才启用 |
+| `github.com/fastabc/fastkit/objstore/etcd` | 1.26.0 | FastKit 根（`v0.3.0+`）及固定 `go.etcd.io/etcd/client/v3`，可选高可用 etcd 后端（禁用 SQLite/bbolt） |
 
-当前受控 sysprobe manifest 已固定至可达根版本 `v0.2.0`。后续发版时不要仅为准备根发版就改成尚不可解析的版本；如需发布配套 sysprobe，先确保新根版本可解析，再更新并校验可选模块的实际依赖，然后独立打带目录前缀的标签（如 `automem/sysprobe/v0.2.0`）。FastKit 采用分阶段发布（未声明 `same_commit`，不套用 `prepare-checksums`），不会自动修改其他项目。
+受控 `automem/sysprobe` manifest 仍固定至当前可达根版本 `v0.2.0`；新增的 `objstore/etcd` 因依赖 `v0.2.0` 之后新增的 `objstore` 与 `cryptox` 密钥环接口，在无 `replace` 前提下固定指向即将发布的根版本 `v0.3.0`（本地与 CI 通过临时 `-modfile` 针对候选根验证）。分阶段发布时必须先发布并验证根版本可解析，再更新各可选子模块的实际依赖校验和并独立打带目录前缀的标签（如 `automem/sysprobe/v0.3.0`、`objstore/etcd/v0.3.0`）。FastKit 采用分阶段发布（未声明 `same_commit`，不套用 `prepare-checksums`），不会自动修改其他项目。
 
 ## 本地门禁
 

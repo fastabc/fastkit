@@ -2,23 +2,38 @@
   "module": "github.com/fastabc/fastkit",
   "roles": {
     ".": "sdk",
-    "automem/sysprobe": "sdk"
+    "automem/sysprobe": "sdk",
+    "objstore/etcd": "sdk"
   },
   "root_requires": [],
   "exact_dependencies": {
     ".": [],
     "automem/sysprobe": [
       "."
+    ],
+    "objstore/etcd": [
+      "."
+    ]
+  },
+  "forbid_requires": {
+    "objstore/etcd": [
+      "modernc.org/sqlite",
+      "go.etcd.io/bbolt"
     ]
   },
   "fixtures": {
     ".": "tools/testdata/root_test.go",
-    "automem/sysprobe": "tools/testdata/sysprobe_test.go"
+    "automem/sysprobe": "tools/testdata/sysprobe_test.go",
+    "objstore/etcd": "tools/testdata/etcd_test.go"
   },
   "fixture_direct_requires": {
     "automem/sysprobe": [
       ".",
       "automem/sysprobe"
+    ],
+    "objstore/etcd": [
+      ".",
+      "objstore/etcd"
     ]
   }
 }

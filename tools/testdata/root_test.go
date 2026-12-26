@@ -21,6 +21,10 @@ import (
 	"github.com/fastabc/fastkit/httpx/spa"
 	"github.com/fastabc/fastkit/jsonx"
 	"github.com/fastabc/fastkit/netx"
+	"github.com/fastabc/fastkit/objstore"
+	"github.com/fastabc/fastkit/objstore/encrypted"
+	"github.com/fastabc/fastkit/objstore/file"
+	"github.com/fastabc/fastkit/wal"
 )
 
 func TestStrictConfigurationConsumer(t *testing.T) {
@@ -142,6 +146,52 @@ func TestBoundedAssetConsumer(t *testing.T) {
 	limits.MaxDecompressedBytes = 2
 	if _, err := spa.NewHandler(dist, spa.Options{Precompressed: true, Limits: limits}); err == nil {
 		t.Fatal("over-budget compressed distribution accepted")
+	}
+}
+
+func TestWALAndEncryptedObjectStoreConsumer(t *testing.T) {
+	ctx := t.Context()
+	log, err := wal.Open(filepath.Join(t.TempDir(), "wal"), wal.Options{SyncMode: wal.SyncNone})
+	check(t, err)
+	defer log.Close()
+	seq, err := log.Append(ctx, []byte("delta-1"), 0, 1)
+	check(t, err)
+	if seq != 1 {
+		t.Fatalf("unexpected WAL seq %d", seq)
+	}
+
+	raw, err := file.Open(filepath.Join(t.TempDir(), "store"), file.Options{})
+	check(t, err)
+	defer raw.Close()
+
+	var master [32]byte
+	for i := range master {
+		master[i] = byte(i + 1)
+	}
+	ring, err := cryptox.NewStaticKeyRing("k1", map[string][32]byte{"k1": master})
+	check(t, err)
+	defer ring.Close()
+	derived, err := cryptox.NewDomainKeyRing(ring, "consumer", "secret-v1")
+	check(t, err)
+
+	enc, err := encrypted.Wrap(raw, encrypted.Policy{
+		Scope: "consumer",
+		Kinds: map[string]bool{"secret": true},
+		Keys:  derived,
+	})
+	check(t, err)
+	key := objstore.Key{Scope: "default", Kind: "secret", Name: "tls"}
+	_, err = enc.Create(ctx, objstore.Object{Key: key, Data: []byte("private-key-material")})
+	check(t, err)
+	got, err := enc.Get(ctx, key)
+	check(t, err)
+	if string(got.Data) != "private-key-material" {
+		t.Fatalf("unexpected decrypted payload: %q", string(got.Data))
+	}
+	stored, err := raw.Get(ctx, key)
+	check(t, err)
+	if bytes.Contains(stored.Data, []byte("private-key-material")) {
+		t.Fatal("plaintext leaked into raw file store")
 	}
 }
 

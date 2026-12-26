@@ -8,8 +8,9 @@ The source module, the optional platform probe and consumer projects have indepe
 | --- | --- | --- |
 | `github.com/fastabc/fastkit` | 1.25.0 | standard library and its own packages only |
 | `github.com/fastabc/fastkit/automem/sysprobe` | 1.25.0 | FastKit root and pinned `golang.org/x/sys`; independently opted into with `sysprobe.Enable()` |
+| `github.com/fastabc/fastkit/objstore/etcd` | 1.26.0 | FastKit root (`v0.3.0+`) and pinned `go.etcd.io/etcd/client/v3`; optional HA etcd backend (forbids SQLite/bbolt) |
 
-The checked-in sysprobe manifest pins the reachable root release (`v0.2.0`). For future releases, do not replace this pin with an unpublished version before the root tag is reachable; once a new root release is reachable, update and verify the optional module's actual dependency version and publish its directory-prefixed tag (for example, `automem/sysprobe/v0.2.0`). FastKit uses staged releases (no `same_commit` policy and no `prepare-checksums` step). No other project is automatically updated.
+The checked-in sysprobe manifest pins the reachable root release (`v0.2.0`), while the new `objstore/etcd` manifest targets the upcoming root release (`v0.3.0`, without any `replace` directive) because it depends on `objstore` and `cryptox` keyring APIs introduced after `v0.2.0`. For staged releases, publish and verify the root tag first; once the new root release is reachable, update and verify each optional module's actual checksums and publish its directory-prefixed tag (for example, `automem/sysprobe/v0.3.0` or `objstore/etcd/v0.3.0`). FastKit uses staged releases (no `same_commit` policy and no `prepare-checksums` step). No other project is automatically updated.
 
 ## Local gates
 

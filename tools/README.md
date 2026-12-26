@@ -23,7 +23,7 @@ when verifying offline gates against a warmed module cache.
 | Command | Scope |
 | --- | --- |
 | `make test-root` | Dependency boundary check, `go vet`, and race tests for the root module |
-| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`) |
+| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`, `objstore/etcd`) |
 | `make test-all` | Run both `test-root` and `test-submodules` |
 | `make vet-all` | Run `go vet` across the root module and every submodule |
 | `make check-root-deps` / `make check-submodule-deps` | Verify exact module and package/test import graphs via `tools/check-deps.sh` |
@@ -46,9 +46,11 @@ when verifying offline gates against a warmed module cache.
 | `make api-check` | Compare committed SDK public APIs against `BASE` via `fastrelease api-check` |
 | `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
 
-Use `MODULES=". automem/sysprobe"` (or a single module directory) with `lint`,
+Use `MODULES=". automem/sysprobe objstore/etcd"` (or a single module directory) with `lint`,
 `tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
-exercise a specific installed Go toolchain (for example Go `1.25.0`).
+exercise a specific installed Go toolchain (for example Go `1.25.0`; modules declaring
+a higher Go floor such as `objstore/etcd` at Go `1.26.0` are skipped automatically on
+older toolchains).
 
 ## Dependency and platform scripts
 
@@ -71,8 +73,9 @@ exercise a specific installed Go toolchain (for example Go `1.25.0`).
 
 [release-policy.json](release-policy.json) declares the committed SDK roles
 (`.`: zero external dependencies; `automem/sysprobe`: depends on `.` and pinned
-`golang.org/x/sys`) and committed consumer fixtures under `tools/testdata/`.
-FastKit uses **staged** releases (root SDK first, optional `automem/sysprobe`
+`golang.org/x/sys`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
+`go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
+FastKit uses **staged** releases (root SDK first, optional submodules
 independently after the root tag is reachable); it does **not** set `same_commit`
 or use `prepare-checksums`, and has no tag-triggered binary release workflow.
 
