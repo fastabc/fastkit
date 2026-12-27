@@ -11,7 +11,7 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 ## Design Guarantees
 
 - **Zero external dependencies in the root module**: `github.com/fastabc/fastkit` targets Go `1.25.0` and uses the Go standard library exclusively — zero `require` entries (not even `golang.org/x/sys`).
-- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
+- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), the single-file bbolt `objstore` backend (`go.etcd.io/bbolt`, Go `1.26.0+`) lives in standalone `objstore/bbolt`, and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
 - **Zero-allocation hot paths**: normalized lookups in `domainmatch`, `ruleset`, and `netx.TrustedProxyMatcher` perform `0 allocs/op`.
 - **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees (`WriteResult.Durable`), HTTP JSON helpers (`httpx.DecodeJSON`/`DecodeOptionalJSON`) run on `jsonx.DecodeOne` to reject duplicate keys, invalid UTF-8/surrogates, unknown fields, trailing values and oversized requests by default; `jsonx` offers explicit struct-fold, null and object policies. Denied CORS preflights grant no CORS permission; CORS is not authorization/CSRF. SSRF remains fail-closed and rule-set importers never conflate source and destination CIDRs.
 
@@ -27,6 +27,12 @@ Optional cross-platform memory probe submodule (needed only for `darwin`/`ios`/`
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
+```
+
+Optional embedded bbolt `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for large single-node mmap B+Tree storage):
+
+```bash
+go get github.com/fastabc/fastkit/objstore/bbolt
 ```
 
 Optional etcd v3 `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for multi-node HA etcd storage):
@@ -67,6 +73,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
 | `automem/sysprobe` | 1.25.0 | `fastkit v0.3.3`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `objstore/bbolt` | 1.26.0 | `fastkit v0.3.3`, `go.etcd.io/bbolt` | Embedded single-file bbolt B+Tree implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.ResumeWatcher` with pinned private-root locking, zero-payload `ListMeta`, atomic lease fencing, `OpenReadOnly`, and `CompactTo`. |
 | `objstore/etcd` | 1.26.0 | `fastkit v0.3.3`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 
 ## Usage notes
@@ -86,7 +93,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 ### Bounded object queries and fenced writes
 
-`objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` returns the first matching keys and revisions in decoded scope/kind/name order; it does not expose payload, labels, logical timestamps or lease IDs. `ListMeta` without `KeysOnly` retains full metadata. `View` uses one revision; `Watch`/`Follow` reject truncated or projected ranges. `Apply` supports leased create/update and ordinary `CheckOnly` preconditions in the same atomic transaction. A rejected fence or expired lease changes no objects. Existing WAL records remain readable. For private file replacement, use `fsx.WriteFileAtomicAt` on the root returned by `OpenPrivateRoot` and inspect both `Renamed` and `Durable`.
+`objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` returns the first matching keys and revisions in decoded scope/kind/name order; it does not expose payload, labels, logical timestamps or lease IDs. `ListMeta` without `KeysOnly` retains full metadata. `View` uses one revision; `Watch`/`Follow` reject truncated or projected ranges. `Apply` supports leased create/update and ordinary `CheckOnly` preconditions in the same atomic transaction. A rejected fence or expired lease changes no objects. Check `objstore.IsFenceRejected(err)` before retrying a conflict: a `*objstore.FenceError` matches both `objstore.ErrFenceRejected` and `objstore.ErrConflict`, and the rejected token must not be retried. Existing WAL records remain readable. For private file replacement, use `fsx.WriteFileAtomicAt` on the root returned by `OpenPrivateRoot` and inspect both `Renamed` and `Durable`.
 
 ## Quick Examples
 

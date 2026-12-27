@@ -47,8 +47,8 @@ func RunTransactionConformance(t *testing.T, open func(*testing.T) Backend) {
 		{Object: objstore.Object{Key: kBundle, Revision: rev1 + 100}, CheckOnly: true},
 		{Object: objstore.Object{Key: kReceipt, Revision: rev1, Data: []byte("should-not-commit")}},
 	})
-	if !errors.Is(err, objstore.ErrConflict) {
-		t.Fatalf("stale Apply = %v, want ErrConflict", err)
+	if !errors.Is(err, objstore.ErrConflict) || objstore.IsFenceRejected(err) {
+		t.Fatalf("stale Apply = %v, want a revision conflict, not a fence rejection", err)
 	}
 	gotRec, err := b.Get(ctx, kReceipt)
 	if err != nil || string(gotRec.Data) != "served-v1" {
@@ -74,11 +74,25 @@ func RunTransactionConformance(t *testing.T, open func(*testing.T) Backend) {
 	_, err = fencedStale.Apply(ctx, []objstore.Change{
 		{Object: objstore.Object{Key: kOther}, Unconditional: true, Delete: true},
 	})
-	if !objstore.IsNotFenced(err) || !errors.Is(err, objstore.ErrConflict) {
+	if !objstore.IsFenceRejected(err) || !errors.Is(err, objstore.ErrConflict) {
 		t.Fatalf("stale fenced Apply = %v, want FenceError", err)
 	}
 	if meta, ok := objstore.FenceMetadata(err); !ok || meta != `{"replica":"node-a"}` {
 		t.Fatalf("FenceMetadata = (%q, %v)", meta, ok)
+	}
+
+	// A rejected fence is also a conflict, but must never trigger a CAS retry.
+	attempts := 0
+	_, err = objstore.UpdateJSON[int](ctx, fencedStale, objstore.Key{Scope: "s1", Kind: "receipt", Name: "rejected"}, 3, func(*int, bool) error {
+		attempts++
+		return nil
+	})
+	if !objstore.IsFenceRejected(err) || attempts != 1 {
+		t.Fatalf("UpdateJSON with stale fence = %v after %d attempts, want one fence rejection", err, attempts)
+	}
+	remaining, err := b.Get(ctx, kOther)
+	if err != nil || string(remaining.Data) != "served-v1" {
+		t.Fatalf("rejected fenced delete affected existing record: %+v, %v", remaining, err)
 	}
 
 	// Empty Apply returns non-negative current revision without error.
@@ -92,16 +106,16 @@ func RunTransactionConformance(t *testing.T, open func(*testing.T) Backend) {
 		t.Fatalf("fencedA.GrantLease: %v", err)
 	}
 	t.Cleanup(func() { _ = b.RevokeLease(ctx, leaseID) })
-	if err := fencedStale.KeepAlive(ctx, leaseID); !objstore.IsNotFenced(err) {
+	if err := fencedStale.KeepAlive(ctx, leaseID); !objstore.IsFenceRejected(err) {
 		t.Fatalf("stale fenced KeepAlive = %v, want FenceError", err)
 	}
-	if _, err := fencedStale.GrantLease(ctx, time.Second); !objstore.IsNotFenced(err) {
+	if _, err := fencedStale.GrantLease(ctx, time.Second); !objstore.IsFenceRejected(err) {
 		t.Fatalf("stale fenced GrantLease = %v, want FenceError", err)
 	}
-	if err := fencedStale.RevokeLease(ctx, leaseID); !objstore.IsNotFenced(err) {
+	if err := fencedStale.RevokeLease(ctx, leaseID); !objstore.IsFenceRejected(err) {
 		t.Fatalf("stale fenced RevokeLease = %v, want FenceError", err)
 	}
-	if _, err := fencedStale.DeleteBatch(ctx, nil); !objstore.IsNotFenced(err) {
+	if _, err := fencedStale.DeleteBatch(ctx, nil); !objstore.IsFenceRejected(err) {
 		t.Fatalf("stale fenced empty DeleteBatch = %v, want FenceError", err)
 	}
 
@@ -136,7 +150,7 @@ func runLeasedApplyConformance(t *testing.T, b Backend, live, stale objstore.Sto
 	x, y, z, permanent := makeObj("x", one), makeObj("y", two), makeObj("z", one), makeObj("permanent", 0)
 	check := objstore.Change{Object: objstore.Object{Key: anchor.Key, Revision: anchor.Revision}, CheckOnly: true}
 	batch := []objstore.Change{check, {Object: x}, {Object: y}, {Object: z}, {Object: permanent}}
-	if _, err := stale.Apply(ctx, batch); !objstore.IsNotFenced(err) {
+	if _, err := stale.Apply(ctx, batch); !objstore.IsFenceRejected(err) {
 		t.Fatalf("stale lease transaction: %v", err)
 	}
 	badCheck := check

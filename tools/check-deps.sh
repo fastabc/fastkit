@@ -37,6 +37,36 @@ NF && $0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ && !(mode=="sysprob
 END { exit bad }'
 }
 
+check_bbolt() {
+    ver="$(go_version)"
+    minor="$(go_minor "$ver")"
+    if [ "$minor" -gt 0 ] && [ "$minor" -lt 26 ]; then
+        printf 'check-deps: skipping objstore/bbolt (requires go 1.26.0, active %s)\n' "$ver"
+        return 0
+    fi
+    if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/objstore/bbolt/go.mod"; then
+        printf 'objstore/bbolt/go.mod must not contain replace directives\n' >&2
+        exit 1
+    fi
+    if grep -Eq 'modernc[.]org/sqlite|go[.]etcd[.]io/etcd|google[.]golang[.]org/grpc|github[.]com/fastabc/fast(mesh|cert|iam|gate)' "$repo/objstore/bbolt/go.mod"; then
+        printf 'objstore/bbolt/go.mod contains forbidden dependency\n' >&2
+        exit 1
+    fi
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/fastkit-deps.XXXXXXXX")"
+    trap 'rm -rf "$scratch"' EXIT
+    bboltMod="$scratch/bbolt.mod"
+    cp "$repo/objstore/bbolt/go.mod" "$bboltMod"
+    cp "$repo/objstore/bbolt/go.sum" "$scratch/bbolt.sum"
+    "$GO" -C "$repo/objstore/bbolt" mod edit -modfile="$bboltMod" "-replace=github.com/fastabc/fastkit=$repo"
+    deps="$("$GO" -C "$repo/objstore/bbolt" list -mod=readonly -modfile="$bboltMod" -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./...)"
+    printf '%s\n' "$deps" | awk '
+NF &&
+$0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ &&
+$0 !~ /^go[.]etcd[.]io\/bbolt(\/|$)/ &&
+$0 !~ /^golang[.]org\/x\/sys(\/|$)/ { print; bad=1 }
+END { exit bad }'
+}
+
 check_etcd() {
     ver="$(go_version)"
     minor="$(go_minor "$ver")"
@@ -78,8 +108,11 @@ case "${1:-root}" in
         cd automem/sysprobe
         check_graph "$(printf '%s\n' github.com/fastabc/fastkit github.com/fastabc/fastkit/automem/sysprobe golang.org/x/sys)" sysprobe
         ;;
+    bbolt)
+        check_bbolt
+        ;;
     etcd)
         check_etcd
         ;;
-    *) echo 'usage: check-deps.sh root|sysprobe|etcd' >&2; exit 2 ;;
+    *) echo 'usage: check-deps.sh root|sysprobe|bbolt|etcd' >&2; exit 2 ;;
 esac

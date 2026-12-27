@@ -50,6 +50,7 @@ check-root-deps:
 
 check-submodule-deps:
 	GO="$(GO)" ./tools/check-deps.sh sysprobe
+	@if [ -f objstore/bbolt/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh bbolt; fi
 	@if [ -f objstore/etcd/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh etcd; fi
 
 deps-check:

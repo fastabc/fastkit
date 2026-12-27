@@ -96,7 +96,7 @@ func (s *Store) rekeyKey(ctx context.Context, key objstore.Key, activeID string)
 		if err == nil {
 			return true, nil
 		}
-		if errors.Is(err, objstore.ErrConflict) && !objstore.IsNotFenced(err) {
+		if errors.Is(err, objstore.ErrConflict) && !objstore.IsFenceRejected(err) {
 			continue
 		}
 		return false, err

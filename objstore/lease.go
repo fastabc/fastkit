@@ -136,23 +136,23 @@ func StaticFence(name, holder string, token int64) FenceTokenSource {
 }
 
 // FenceError reports a fencing rejection while carrying the current holder's
-// opaque Metadata. It unwraps to both ErrConflict and ErrNotFenced.
+// opaque Metadata. It unwraps to both ErrConflict and ErrFenceRejected.
 type FenceError struct {
 	Metadata string
 }
 
 func (e *FenceError) Error() string {
 	if e == nil || e.Metadata == "" {
-		return ErrNotFenced.Error()
+		return ErrFenceRejected.Error()
 	}
-	return fmt.Sprintf("%s: holder metadata %s", ErrNotFenced, e.Metadata)
+	return fmt.Sprintf("%s: holder metadata %s", ErrFenceRejected, e.Metadata)
 }
 
-func (*FenceError) Unwrap() []error { return []error{ErrConflict, ErrNotFenced} }
+func (*FenceError) Unwrap() []error { return []error{ErrConflict, ErrFenceRejected} }
 
-// IsNotFenced reports whether err represents a fencing rejection.
-func IsNotFenced(err error) bool {
-	return errors.Is(err, ErrNotFenced)
+// IsFenceRejected reports whether err represents a fencing rejection.
+func IsFenceRejected(err error) bool {
+	return errors.Is(err, ErrFenceRejected)
 }
 
 // FenceMetadata extracts the current holder's Metadata from a FenceError.

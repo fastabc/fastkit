@@ -19,6 +19,7 @@ cp "$repo/automem/sysprobe/go.sum" "$scratch/sysprobe.sum"
 "$GO" -C "$repo/automem/sysprobe" mod edit -modfile="$probeMod" "-replace=github.com/fastabc/fastkit=$repo"
 
 subs=". automem/sysprobe"
+bboltMod=""
 etcdMod=""
 goversion="$("$GO" env GOVERSION 2>/dev/null || true)"
 gominor=0
@@ -28,6 +29,17 @@ case "$goversion" in
         gominor="$(printf '%s\n' "${rest%%.*}" | sed 's/[^0-9].*$//')"
         ;;
 esac
+if [ -f "$repo/objstore/bbolt/go.mod" ]; then
+    if [ "$gominor" -eq 0 ] || [ "$gominor" -ge 26 ]; then
+        bboltMod="$scratch/bbolt.mod"
+        cp "$repo/objstore/bbolt/go.mod" "$bboltMod"
+        cp "$repo/objstore/bbolt/go.sum" "$scratch/bbolt.sum"
+        "$GO" -C "$repo/objstore/bbolt" mod edit -modfile="$bboltMod" "-replace=github.com/fastabc/fastkit=$repo"
+        subs="$subs objstore/bbolt"
+    else
+        printf 'check-platforms: skipping objstore/bbolt (requires go 1.26.0, active %s)\n' "$goversion"
+    fi
+fi
 if [ -f "$repo/objstore/etcd/go.mod" ]; then
     if [ "$gominor" -eq 0 ] || [ "$gominor" -ge 26 ]; then
         etcdMod="$scratch/etcd.mod"
@@ -54,6 +66,9 @@ for target do
         if [ "$sub" = automem/sysprobe ]; then
             "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$probeMod" ./...
             "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$probeMod" -c -o "$out/" ./...
+        elif [ "$sub" = objstore/bbolt ]; then
+            "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$bboltMod" ./...
+            "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$bboltMod" -c -o "$out/" ./...
         elif [ "$sub" = objstore/etcd ]; then
             "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$etcdMod" ./...
             "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$etcdMod" -c -o "$out/" ./...

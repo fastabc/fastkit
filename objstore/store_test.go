@@ -49,7 +49,7 @@ func TestKeyRangeAndValidateChanges(t *testing.T) {
 
 func TestFenceErrorAndFilterRevision(t *testing.T) {
 	fe := &FenceError{Metadata: `{"replica_id":"r1"}`}
-	if !errors.Is(fe, ErrConflict) || !errors.Is(fe, ErrNotFenced) || !IsNotFenced(fe) {
+	if !errors.Is(fe, ErrConflict) || !errors.Is(fe, ErrFenceRejected) || !IsFenceRejected(fe) {
 		t.Fatalf("FenceError unwrap mismatch: %v", fe)
 	}
 	if meta, ok := FenceMetadata(fe); !ok || meta != `{"replica_id":"r1"}` {

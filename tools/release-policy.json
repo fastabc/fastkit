@@ -3,6 +3,7 @@
   "roles": {
     ".": "sdk",
     "automem/sysprobe": "sdk",
+    "objstore/bbolt": "sdk",
     "objstore/etcd": "sdk"
   },
   "root_requires": [],
@@ -11,11 +12,19 @@
     "automem/sysprobe": [
       "."
     ],
+    "objstore/bbolt": [
+      "."
+    ],
     "objstore/etcd": [
       "."
     ]
   },
   "forbid_requires": {
+    "objstore/bbolt": [
+      "modernc.org/sqlite",
+      "go.etcd.io/etcd/client/v3",
+      "google.golang.org/grpc"
+    ],
     "objstore/etcd": [
       "modernc.org/sqlite",
       "go.etcd.io/bbolt"
@@ -24,12 +33,17 @@
   "fixtures": {
     ".": "tools/testdata/root_test.go",
     "automem/sysprobe": "tools/testdata/sysprobe_test.go",
+    "objstore/bbolt": "tools/testdata/bbolt_test.go",
     "objstore/etcd": "tools/testdata/etcd_test.go"
   },
   "fixture_direct_requires": {
     "automem/sysprobe": [
       ".",
       "automem/sysprobe"
+    ],
+    "objstore/bbolt": [
+      ".",
+      "objstore/bbolt"
     ],
     "objstore/etcd": [
       ".",

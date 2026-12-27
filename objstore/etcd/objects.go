@@ -317,7 +317,7 @@ func (s *Store) deleteIfRevisionCore(ctx context.Context, key objstore.Key, rev 
 	}
 	if !txn.Succeeded {
 		if token != nil {
-			if err := s.conflictError(ctx, *token); objstore.IsNotFenced(err) {
+			if err := s.conflictError(ctx, *token); objstore.IsFenceRejected(err) {
 				return err
 			}
 		}

@@ -43,8 +43,8 @@ var (
 	// ErrTransactionTooLarge indicates Apply exceeded the backend's atomic limit.
 	ErrTransactionTooLarge = errors.New("objstore: transaction exceeds backend limit")
 
-	// ErrNotFenced indicates a write was rejected by lease fencing.
-	ErrNotFenced = errors.New("objstore: fence rejected")
+	// ErrFenceRejected indicates a write was rejected by lease fencing.
+	ErrFenceRejected = errors.New("objstore: fence rejected")
 )
 
 const maxKeyComponentBytes = 512
@@ -351,7 +351,7 @@ func UpdateJSON[T any](ctx context.Context, st Store, key Key, attempts int, fn 
 		} else {
 			saved, err = st.Create(ctx, obj)
 		}
-		if errors.Is(err, ErrConflict) && !IsNotFenced(err) {
+		if errors.Is(err, ErrConflict) && !IsFenceRejected(err) {
 			continue
 		}
 		return saved, err

@@ -553,7 +553,7 @@ func TestKeepAliveDoesNotWaitBehindUnrelatedSync(t *testing.T) {
 		backend objstore.Store
 		want    error
 	}{
-		{s, nil}, {live, nil}, {stale, objstore.ErrNotFenced},
+		{s, nil}, {live, nil}, {stale, objstore.ErrFenceRejected},
 	} {
 		done := make(chan error, 1)
 		go func() { done <- step.backend.KeepAlive(ctx, id) }()
