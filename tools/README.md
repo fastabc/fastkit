@@ -84,6 +84,8 @@ for a pin with neither an archive checksum nor a local tag is not release eviden
 `golang.org/x/sys`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/bbolt`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
+Use this single repository policy for new releases; historical policy snapshots remain in their immutable Git tags.
+
 FastKit uses **staged** releases (root SDK first, optional submodules
 independently after the root tag is reachable); it does **not** set `same_commit`
 or use `prepare-checksums`, and has no tag-triggered binary release workflow.
