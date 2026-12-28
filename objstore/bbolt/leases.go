@@ -226,7 +226,7 @@ func (f fencedStore) GrantLease(ctx context.Context, ttl time.Duration) (objstor
 	if err != nil {
 		return 0, err
 	}
-	return f.Store.grantLeaseCore(ctx, ttl, &tok)
+	return f.grantLeaseCore(ctx, ttl, &tok)
 }
 
 func (f fencedStore) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
@@ -234,7 +234,7 @@ func (f fencedStore) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
 	if err != nil {
 		return err
 	}
-	return f.Store.keepAliveCore(ctx, id, &tok)
+	return f.keepAliveCore(ctx, id, &tok)
 }
 
 func (f fencedStore) RevokeLease(ctx context.Context, id objstore.LeaseID) error {
@@ -242,7 +242,7 @@ func (f fencedStore) RevokeLease(ctx context.Context, id objstore.LeaseID) error
 	if err != nil {
 		return err
 	}
-	return f.Store.revokeLeaseCore(ctx, id, &tok)
+	return f.revokeLeaseCore(ctx, id, &tok)
 }
 
 func (s *Store) grantLeaseCore(ctx context.Context, ttl time.Duration, token *objstore.FenceToken) (objstore.LeaseID, error) {

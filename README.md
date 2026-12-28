@@ -17,19 +17,19 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 
 ## Requirements & Installation
 
-- Go `1.25.0` or newer
+- Root SDK: Go `1.25.0` or newer. The three optional modules in this source tree require Go `1.26.0` or newer.
 
 ```bash
 go get github.com/fastabc/fastkit
 ```
 
-Optional cross-platform memory probe submodule (needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
+Optional cross-platform memory probe submodule (Go 1.26+ for the new candidate; needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
 ```
 
-Optional embedded bbolt `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for large single-node mmap B+Tree storage):
+Optional embedded bbolt backend for single-node storage (Go `1.26.0+`). Run this after the first bbolt module tag is available:
 
 ```bash
 go get github.com/fastabc/fastkit/objstore/bbolt
@@ -72,9 +72,9 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.3`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
-| `objstore/bbolt` | 1.26.0 | `fastkit v0.3.3`, `go.etcd.io/bbolt` | Embedded single-file bbolt B+Tree implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.ResumeWatcher` with pinned private-root locking, zero-payload `ListMeta`, atomic lease fencing, `OpenReadOnly`, and `CompactTo`. |
-| `objstore/etcd` | 1.26.0 | `fastkit v0.3.3`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
+| `automem/sysprobe` | 1.26.0 | `fastkit`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| `objstore/bbolt` | 1.26.0 | `fastkit`, `go.etcd.io/bbolt` | Embedded single-file bbolt B+Tree implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.ResumeWatcher` with pinned private-root locking, zero-payload `ListMeta`, atomic lease fencing, `OpenReadOnly`, and `CompactTo`. |
+| `objstore/etcd` | 1.26.0 | `fastkit`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 
 ## Usage notes
 
@@ -97,7 +97,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 ## Quick Examples
 
-### Serve a rotating certificate (`tlsstore`, v0.3.3 candidate)
+### Serve a rotating certificate (`tlsstore`)
 
 Use this when another process already issues the certificate. Pass an absolute, operator-controlled directory containing `current/fullchain.pem` and `current/privkey.pem`; `current` may point to an immutable generation **inside** that directory. Set `roots` to your CA pool, or use `nil` for system trust. Imports: `context`, `crypto/tls`, `crypto/x509`, `path/filepath`, and `github.com/fastabc/fastkit/tlsstore`.
 
@@ -262,10 +262,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.3 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.5 RELEASE_CHECK=1
 ```
 
-During development, v0.3.3 qualifies the current public contracts through consumer tests; compatibility with earlier releases is not a release gate.
+The v0.3.5 root candidate renames `objstore.ErrNotFenced` / `IsNotFenced` to `ErrFenceRejected` / `IsFenceRejected` without aliases. If you use the published etcd adapter v0.3.4, keep root v0.3.3 until the matching adapter is available, then upgrade both together.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

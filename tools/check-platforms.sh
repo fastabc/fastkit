@@ -13,44 +13,21 @@ trap 'exit 130' INT TERM
 [ "$#" -gt 0 ] || set -- linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64
 # Keep published submodule dependency pins unchanged. Compile optional
 # adapters against the candidate root using only ephemeral alternate modfiles.
-probeMod="$scratch/sysprobe.mod"
-cp "$repo/automem/sysprobe/go.mod" "$probeMod"
-cp "$repo/automem/sysprobe/go.sum" "$scratch/sysprobe.sum"
-"$GO" -C "$repo/automem/sysprobe" mod edit -modfile="$probeMod" "-replace=github.com/fastabc/fastkit=$repo"
-
-subs=". automem/sysprobe"
-bboltMod=""
-etcdMod=""
-goversion="$("$GO" env GOVERSION 2>/dev/null || true)"
-gominor=0
-case "$goversion" in
-    go1.*)
-        rest="${goversion#go1.}"
-        gominor="$(printf '%s\n' "${rest%%.*}" | sed 's/[^0-9].*$//')"
-        ;;
-esac
-if [ -f "$repo/objstore/bbolt/go.mod" ]; then
-    if [ "$gominor" -eq 0 ] || [ "$gominor" -ge 26 ]; then
-        bboltMod="$scratch/bbolt.mod"
-        cp "$repo/objstore/bbolt/go.mod" "$bboltMod"
-        cp "$repo/objstore/bbolt/go.sum" "$scratch/bbolt.sum"
-        "$GO" -C "$repo/objstore/bbolt" mod edit -modfile="$bboltMod" "-replace=github.com/fastabc/fastkit=$repo"
-        subs="$subs objstore/bbolt"
-    else
-        printf 'check-platforms: skipping objstore/bbolt (requires go 1.26.0, active %s)\n' "$goversion"
-    fi
-fi
-if [ -f "$repo/objstore/etcd/go.mod" ]; then
-    if [ "$gominor" -eq 0 ] || [ "$gominor" -ge 26 ]; then
-        etcdMod="$scratch/etcd.mod"
-        cp "$repo/objstore/etcd/go.mod" "$etcdMod"
-        cp "$repo/objstore/etcd/go.sum" "$scratch/etcd.sum"
-        "$GO" -C "$repo/objstore/etcd" mod edit -modfile="$etcdMod" "-replace=github.com/fastabc/fastkit=$repo"
-        subs="$subs objstore/etcd"
-    else
-        printf 'check-platforms: skipping objstore/etcd (requires go 1.26.0, active %s)\n' "$goversion"
-    fi
-fi
+# Load from the root: a toolchain below an optional module's floor must
+# never enter that module (even for "go mod edit").
+. "$repo/tools/go-floor.sh"
+active_go="$("$GO" env GOVERSION)"
+subs="."
+for sub in automem/sysprobe objstore/bbolt objstore/etcd; do
+    [ -f "$repo/$sub/go.mod" ] || { printf 'missing module: %s\n' "$sub" >&2; exit 1; }
+    optional_go_supported "$sub" "$active_go" || continue
+    mkdir -p "$scratch/$sub"
+    modfile="$scratch/$sub/go.mod"
+    cp "$repo/$sub/go.mod" "$modfile"
+    cp "$repo/$sub/go.sum" "${modfile%.mod}.sum"
+    "$GO" -C "$repo/$sub" mod edit -modfile="$modfile" "-replace=github.com/fastabc/fastkit=$repo"
+    subs="$subs $sub"
+done
 
 for target do
     goos="${target%/*}"
@@ -63,19 +40,13 @@ for target do
     for sub in $subs; do
         printf '\n==> compile-only %s %s\n' "$target" "$sub"
         out="$(mktemp -d "$scratch/target.XXXXXXXX")"
-        if [ "$sub" = automem/sysprobe ]; then
-            "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$probeMod" ./...
-            "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$probeMod" -c -o "$out/" ./...
-        elif [ "$sub" = objstore/bbolt ]; then
-            "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$bboltMod" ./...
-            "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$bboltMod" -c -o "$out/" ./...
-        elif [ "$sub" = objstore/etcd ]; then
-            "$GO" -C "$repo/$sub" build -mod=readonly -modfile="$etcdMod" ./...
-            "$GO" -C "$repo/$sub" test -mod=readonly -modfile="$etcdMod" -c -o "$out/" ./...
-        else
-            "$GO" -C "$repo/$sub" build -mod=readonly ./...
-            "$GO" -C "$repo/$sub" test -mod=readonly -c -o "$out/" ./...
+        # The outer for loop has already captured its target list.
+        set -- -mod=readonly
+        if [ "$sub" != . ]; then
+            set -- "$@" "-modfile=$scratch/$sub/go.mod"
         fi
+        "$GO" -C "$repo/$sub" build "$@" ./...
+        "$GO" -C "$repo/$sub" test "$@" -c -o "$out/" ./...
         rm -rf "$out"
     done
 done

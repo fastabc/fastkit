@@ -174,6 +174,24 @@ def needs_local_root_override(root, directory, root_mod_path):
     return not has_git_tag(root, pin)
 
 
+def use_source_root(root, directory, root_mod_path, action):
+    """Source qualification and published dependency checks are distinct.
+
+    A source change may intentionally require a new root API before the root
+    is published. Do not rewrite real pins/checksums to simulate publication.
+    Tidy always checks tracked metadata independently of source qualification.
+    """
+    if action in ("tidy", "tidy-check"):
+        return needs_local_root_override(root, directory, root_mod_path)
+    mode = os.environ.get("FASTKIT_ROOT_MODE", "source")
+    if mode not in ("source", "pinned"):
+        raise ValueError("FASTKIT_ROOT_MODE must be source or pinned")
+    if mode == "pinned" or directory == ".":
+        return False
+    _, _, _, requires = parse_module_meta(root / directory / "go.mod")
+    return root_mod_path in requires
+
+
 def run_modfile_action(root, mod_dir, root_mod_path, go, action):
     mod_path = root / mod_dir
     with TemporaryDirectory() as tmp:
@@ -285,7 +303,8 @@ def modules(action="test", *args):
                 )
                 continue
         print(f"modules: {action} / {name}", flush=True)
-        if needs_local_root_override(root, name, root_mod_path):
+        if use_source_root(root, name, root_mod_path, action):
+            print(f"modules: {name} uses a temporary candidate-root binding", flush=True)
             if action == "lint":
                 rc = run_workspace_command(root, name, root_mod_path, floor_str, command).returncode
             else:
@@ -420,8 +439,10 @@ def vuln():
         root_mod_path, _, _, _ = parse_module_meta(Path.cwd() / "go.mod")
         failed = False
         for name in dirs:
-            print(f"check-vulnerabilities: independent / {name}", flush=True)
-            if needs_local_root_override(Path.cwd(), name, root_mod_path):
+            check_source = use_source_root(Path.cwd(), name, root_mod_path, "vuln")
+            label = "candidate root" if check_source else "independent"
+            print(f"check-vulnerabilities: {label} / {name}", flush=True)
+            if check_source:
                 _, _, floor_str, _ = parse_module_meta(Path.cwd() / name / "go.mod")
                 result = run_workspace_command(
                     Path.cwd(),

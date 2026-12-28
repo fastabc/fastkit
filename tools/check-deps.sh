@@ -6,20 +6,7 @@ cd "$(dirname "$0")/.."
 repo="$(pwd)"
 export GOWORK=off GOTOOLCHAIN=local
 
-go_version() {
-    "$GO" env GOVERSION 2>/dev/null || true
-}
-
-go_minor() {
-    ver="$1"
-    case "$ver" in
-        go1.*)
-            rest="${ver#go1.}"
-            printf '%s\n' "${rest%%.*}" | sed 's/[^0-9].*$//'
-            ;;
-        *) printf '0\n' ;;
-    esac
-}
+. "$repo/tools/go-floor.sh"
 
 check_graph() {
     expected="$1"
@@ -38,12 +25,6 @@ END { exit bad }'
 }
 
 check_bbolt() {
-    ver="$(go_version)"
-    minor="$(go_minor "$ver")"
-    if [ "$minor" -gt 0 ] && [ "$minor" -lt 26 ]; then
-        printf 'check-deps: skipping objstore/bbolt (requires go 1.26.0, active %s)\n' "$ver"
-        return 0
-    fi
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/objstore/bbolt/go.mod"; then
         printf 'objstore/bbolt/go.mod must not contain replace directives\n' >&2
         exit 1
@@ -68,12 +49,6 @@ END { exit bad }'
 }
 
 check_etcd() {
-    ver="$(go_version)"
-    minor="$(go_minor "$ver")"
-    if [ "$minor" -gt 0 ] && [ "$minor" -lt 26 ]; then
-        printf 'check-deps: skipping objstore/etcd (requires go 1.26.0, active %s)\n' "$ver"
-        return 0
-    fi
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/objstore/etcd/go.mod"; then
         printf 'objstore/etcd/go.mod must not contain replace directives\n' >&2
         exit 1
@@ -99,6 +74,18 @@ $0 !~ /^go[.]uber[.]org\/(zap|multierr)(\/|$)/ &&
 $0 !~ /^golang[.]org\/x\/(net|sys|text)(\/|$)/ { print; bad=1 }
 END { exit bad }'
 }
+
+# The root always runs. Only a known lower Go version can skip an optional
+# module; malformed manifests, unavailable tools and graph failures are errors.
+case "${1:-root}" in
+    sysprobe) module=automem/sysprobe ;;
+    bbolt|etcd) module=objstore/$1 ;;
+    *) module= ;;
+esac
+if [ -n "$module" ]; then
+    active_go="$("$GO" env GOVERSION)"
+    optional_go_supported "$module" "$active_go" || exit 0
+fi
 
 case "${1:-root}" in
     root)

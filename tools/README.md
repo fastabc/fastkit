@@ -51,8 +51,14 @@ target with its exact Go floor and the intended candidate version as described b
 Use `MODULES=". automem/sysprobe objstore/bbolt objstore/etcd"` (or a single module directory) with `lint`,
 `tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
 exercise a specific installed Go toolchain (for example Go `1.25.0`; modules declaring
-a higher Go floor such as `objstore/etcd` at Go `1.26.0` are skipped automatically on
+a higher Go floor (currently all three optional adapters at Go `1.26.0`) are skipped on
 older toolchains).
+
+By default the optional modules are vetted, tested and linted against root source
+without changing tracked files. After updating an adapter to a published root, set
+`FASTKIT_ROOT_MODE=pinned` for an additional test with its real dependency pin.
+Tidy and tidy-check inspect the tracked published pins. The legacy local fallback
+for a pin with neither an archive checksum nor a local tag is not release evidence.
 
 ## Dependency and platform scripts
 
@@ -61,7 +67,7 @@ older toolchains).
   closures directly.
 - `tools/check-platforms.sh`: Cross-compiles both production and test packages
   for `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and
-  `windows/arm64` (`CROSS_TARGETS` overrides). Compiles `automem/sysprobe`
+  `windows/arm64` (`CROSS_TARGETS` overrides). Compiles supported adapters
   against the candidate root using an ephemeral alternate modfile without
   mutating checked-in pins.
 - `tools/doc_links.py`: Checks local file paths and GitHub-style heading anchors
@@ -74,7 +80,7 @@ older toolchains).
 ## Read-only release gates via `fastrelease`
 
 [release-policy.json](release-policy.json) declares the committed SDK roles
-(`.`: zero external dependencies; `automem/sysprobe`: depends on `.` and pinned
+(`.`: zero external dependencies; `automem/sysprobe`: Go `1.26.0+`, depends on `.` and pinned
 `golang.org/x/sys`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/bbolt`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
@@ -101,11 +107,11 @@ The default `make api-check` (`BASE=none`) reports **skipped**, not compatible, 
 does not invoke FastRelease or download anything. To inspect committed APIs manually:
 
 ```sh
-make api-check BASE=v0.3.2 API_VERSION=v0.3.3 API_TARGET=. API_PREFETCH=1
+make api-check BASE=v0.3.3 API_VERSION=v0.3.5 API_TARGET=. API_PREFETCH=1
 ```
 
-This opt-in comparison uses FastRelease's unchanged semver policy: adding a
-public package (such as `tlsstore`) is rejected for a patch. Failures remain
+This opt-in comparison uses FastRelease's unchanged semver policy: renaming a
+public error is a breaking change and is rejected for a patch. Failures remain
 visible to the caller; this diagnostic is not used to block FastKit development
 CI. Dependency boundaries, strict manifest checks and consumer qualification
 are separate from this choice.

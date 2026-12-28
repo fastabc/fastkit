@@ -17,19 +17,19 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 
 ## 环境要求与安装
 
-- Go `1.25.0` 及以上
+- 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的三个可选子模块均需要 Go `1.26.0` 及以上。
 
 ```bash
 go get github.com/fastabc/fastkit
 ```
 
-可选子模块（仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
+可选内存探针（新候选需 Go 1.26+；仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
 ```
 
-可选嵌入式 bbolt 存储驱动子模块（需 Go `1.26.0+`，适用于单机大容量 mmap B+Tree 持久化）：
+可选的单机 bbolt 存储驱动需要 Go `1.26.0+`，请在首个 bbolt 子模块标签发布后执行：
 
 ```bash
 go get github.com/fastabc/fastkit/objstore/bbolt
@@ -72,9 +72,9 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | 子模块 | 最低 Go | 依赖 | 职责说明 |
 | --- | --- | --- | --- |
-| `automem/sysprobe` | 1.25.0 | `fastkit v0.3.3`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
-| `objstore/bbolt` | 1.26.0 | `fastkit v0.3.3`、`go.etcd.io/bbolt` | 嵌入式单文件 bbolt B+Tree 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.ResumeWatcher`），具备私有根锚定排他锁、零载荷 `ListMeta`、同事务原子租约围栏、`OpenReadOnly` 与 `CompactTo`。 |
-| `objstore/etcd` | 1.26.0 | `fastkit v0.3.3`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
+| `automem/sysprobe` | 1.26.0 | `fastkit`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| `objstore/bbolt` | 1.26.0 | `fastkit`、`go.etcd.io/bbolt` | 嵌入式单文件 bbolt B+Tree 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.ResumeWatcher`），具备私有根锚定排他锁、零载荷 `ListMeta`、同事务原子租约围栏、`OpenReadOnly` 与 `CompactTo`。 |
+| `objstore/etcd` | 1.26.0 | `fastkit`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
 
 ## 调用约定
 
@@ -99,7 +99,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 ## 快速示例
 
-### 热加载已签发的证书（`tlsstore`，v0.3.3 候选版本）
+### 热加载已签发的证书（`tlsstore`）
 
 适用于已有其他进程签发证书的宿主。传入运维方控制的绝对目录，内含 `current/fullchain.pem` 和 `current/privkey.pem`；`current` 可链接到**同一目录内**的不可变版本目录。私有 CA 请传入 `roots`，使用系统信任库则传 `nil`。示例需导入 `context`、`crypto/tls`、`crypto/x509`、`path/filepath` 和 `github.com/fastabc/fastkit/tlsstore`。
 
@@ -263,10 +263,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.3 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.5 RELEASE_CHECK=1
 ```
 
-开发阶段的 v0.3.3 通过消费端测试验收当前公开契约；与旧版的 API 兼容性不作为发布门禁。
+根 SDK v0.3.5 候选将 `objstore.ErrNotFenced` / `IsNotFenced` 更名为 `ErrFenceRejected` / `IsFenceRejected`，不保留旧别名。使用已发布 etcd 适配器 v0.3.4 的宿主，请先保留根 v0.3.3；待新适配器可用后，再同时升级。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

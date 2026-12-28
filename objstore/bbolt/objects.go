@@ -263,7 +263,7 @@ func (f fencedStore) Put(ctx context.Context, obj objstore.Object) (objstore.Obj
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Store.putCore(ctx, obj, false, 0, &tok)
+	return f.putCore(ctx, obj, false, 0, &tok)
 }
 
 func (f fencedStore) Create(ctx context.Context, obj objstore.Object) (objstore.Object, error) {
@@ -271,7 +271,7 @@ func (f fencedStore) Create(ctx context.Context, obj objstore.Object) (objstore.
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Store.putCore(ctx, obj, true, 0, &tok)
+	return f.putCore(ctx, obj, true, 0, &tok)
 }
 
 func (f fencedStore) PutWithLease(ctx context.Context, obj objstore.Object, lease objstore.LeaseID) (objstore.Object, error) {
@@ -282,7 +282,7 @@ func (f fencedStore) PutWithLease(ctx context.Context, obj objstore.Object, leas
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Store.putCore(ctx, obj, false, lease, &tok)
+	return f.putCore(ctx, obj, false, lease, &tok)
 }
 
 func (f fencedStore) CreateWithLease(ctx context.Context, obj objstore.Object, lease objstore.LeaseID) (objstore.Object, error) {
@@ -293,7 +293,7 @@ func (f fencedStore) CreateWithLease(ctx context.Context, obj objstore.Object, l
 	if err != nil {
 		return objstore.Object{}, err
 	}
-	return f.Store.putCore(ctx, obj, true, lease, &tok)
+	return f.putCore(ctx, obj, true, lease, &tok)
 }
 
 func (f fencedStore) Delete(ctx context.Context, key objstore.Key) error {
@@ -301,7 +301,7 @@ func (f fencedStore) Delete(ctx context.Context, key objstore.Key) error {
 	if err != nil {
 		return err
 	}
-	return f.Store.deleteCore(ctx, key, 0, false, &tok)
+	return f.deleteCore(ctx, key, 0, false, &tok)
 }
 
 func (f fencedStore) DeleteIfRevision(ctx context.Context, key objstore.Key, rev int64) error {
@@ -312,7 +312,7 @@ func (f fencedStore) DeleteIfRevision(ctx context.Context, key objstore.Key, rev
 	if err != nil {
 		return err
 	}
-	return f.Store.deleteCore(ctx, key, rev, true, &tok)
+	return f.deleteCore(ctx, key, rev, true, &tok)
 }
 
 func (f fencedStore) DeleteBatch(ctx context.Context, keys []objstore.Key) (int, error) {
@@ -320,7 +320,7 @@ func (f fencedStore) DeleteBatch(ctx context.Context, keys []objstore.Key) (int,
 	if err != nil {
 		return 0, err
 	}
-	return f.Store.deleteBatchCore(ctx, keys, &tok)
+	return f.deleteBatchCore(ctx, keys, &tok)
 }
 
 func (f fencedStore) Apply(ctx context.Context, changes []objstore.Change) (int64, error) {
@@ -328,7 +328,7 @@ func (f fencedStore) Apply(ctx context.Context, changes []objstore.Change) (int6
 	if err != nil {
 		return 0, err
 	}
-	return f.Store.applyCore(ctx, changes, &tok)
+	return f.applyCore(ctx, changes, &tok)
 }
 
 func (s *Store) putCore(ctx context.Context, obj objstore.Object, createOnly bool, lease objstore.LeaseID, token *objstore.FenceToken) (objstore.Object, error) {

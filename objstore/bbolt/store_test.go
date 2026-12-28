@@ -99,7 +99,11 @@ func TestPersistenceAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer st2.Close()
+	t.Cleanup(func() {
+		if err := st2.Close(); err != nil {
+			t.Errorf("st2.Close: %v", err)
+		}
+	})
 	got, err := st2.Get(ctx, k)
 	if err != nil || got.Revision != created.Revision || got.Labels["tier"] != "prod" {
 		t.Fatalf("Reopen Get = (%+v, %v)", got, err)
@@ -130,7 +134,11 @@ func TestEncryptedWrapAndZeroPayloadListMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ring.Close()
+	t.Cleanup(func() {
+		if err := ring.Close(); err != nil {
+			t.Errorf("ring.Close: %v", err)
+		}
+	})
 
 	enc, err := encrypted.Wrap(st, encrypted.Policy{
 		Scope:      "scope://test/bbolt:1",
@@ -247,7 +255,11 @@ func TestValidationAndExclusiveLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Open: %v", err)
 	}
-	defer st1.Close()
+	t.Cleanup(func() {
+		if err := st1.Close(); err != nil {
+			t.Errorf("st1.Close: %v", err)
+		}
+	})
 	if _, err := bbolt.Open(dir, bbolt.Options{NoSync: true}); err == nil {
 		t.Fatalf("expected second concurrent Open on same dir to fail lock")
 	}

@@ -97,6 +97,8 @@ class RepoFixture(unittest.TestCase):
             "tools/fk.py",
             "tools/doc_links.py",
             "tools/check-deps.sh",
+            "tools/check-platforms.sh",
+            "tools/go-floor.sh",
             "tools/release-policy.json",
         ):
             shutil.copy2(ROOT / name, self.repo / name)
@@ -114,6 +116,7 @@ class RepoFixture(unittest.TestCase):
         )
         for key in (
             "GO",
+            "FASTKIT_ROOT_MODE",
             "VERSION",
             "BASE",
             "API_VERSION",
@@ -181,6 +184,60 @@ class RepoFixture(unittest.TestCase):
 
 
 class CommandsTest(RepoFixture):
+    def test_optional_module_floors_govern_shell_gates(self):
+        for name in ("automem/sysprobe", "objstore/bbolt", "objstore/etcd"):
+            self.write(f"{name}/go.mod", f"module {MODULE}/{name}\n\ngo 1.26.10\n")
+            self.write(f"{name}/go.sum", "")
+        go = self.stub(
+            self.bin / "go",
+            """
+            args = sys.argv[1:]
+            if args == ["env", "GOVERSION"]:
+                print(os.environ["TEST_GO"])
+            elif args == ["tool", "dist", "list"]:
+                print("linux/amd64")
+            elif args[0] == "-C":
+                print("entered", Path(args[1]).name, args[2])
+            else:
+                sys.exit(90)
+            """,
+        )
+        for ver in ("go1.25.0", "go1.26.9", "go1.26rc1"):
+            for name in ("sysprobe", "bbolt", "etcd"):
+                out = self.invoke("sh", "tools/check-deps.sh", name, GO=str(go), TEST_GO=ver)
+                self.assertIn(f"requires go 1.26.10, active {ver}", out)
+            out = self.invoke("sh", "tools/check-platforms.sh", "linux/amd64", GO=str(go), TEST_GO=ver)
+            self.assertEqual(out.count("compile-only"), 1)
+            self.assertNotIn("entered sysprobe", out)
+        for ver in ("go1.26.10", "go1.27.0"):
+            out = self.invoke("sh", "tools/check-platforms.sh", "linux/amd64", GO=str(go), TEST_GO=ver)
+            self.assertEqual(out.count("compile-only"), 4)
+            self.assertIn("entered sysprobe build", out)
+        self.invoke("sh", "tools/check-deps.sh", "root", GO=str(go), TEST_GO="go1.24.0", code=90)
+        # Unknown toolchains and malformed/missing manifests cannot count as skips.
+        self.invoke("sh", "tools/check-deps.sh", "sysprobe", GO=str(go), TEST_GO="unparseable", code=2)
+        self.write("automem/sysprobe/go.mod", f"module {MODULE}/automem/sysprobe\n")
+        self.invoke("sh", "tools/check-deps.sh", "sysprobe", GO=str(go), TEST_GO="go1.27.0", code=2)
+
+    def test_candidate_root_and_real_pins_are_distinct(self):
+        self.write("automem/sysprobe/go.mod", f"module {MODULE}/automem/sysprobe\n\ngo 1.25.0\nrequire {MODULE} v0.3.3\n")
+        self.write("automem/sysprobe/go.sum", f"{MODULE} v0.3.3 h1:fixture=\n")
+        go = self.stub(
+            self.bin / "go",
+            """
+            print("go-args:", sys.argv[1:])
+            """,
+        )
+        for action in ("vet", "test"):
+            out = self.cli("modules", action, "automem/sysprobe", GO=str(go))
+            self.assertIn("temporary candidate-root binding", out)
+            self.assertIn("-modfile=", out)
+            pinned = self.cli("modules", action, "automem/sysprobe", GO=str(go), FASTKIT_ROOT_MODE="pinned")
+            self.assertNotIn("-modfile=", pinned)
+        self.cli("modules", "test", "automem/sysprobe", GO=str(go), FASTKIT_ROOT_MODE="invalid", code=2)
+        tidy = self.cli("modules", "tidy-check", "automem/sysprobe", GO=str(go))
+        self.assertNotIn("-modfile=", tidy)
+
     def test_fastrelease_targets_and_external_evidence(self):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")
         self.env.update(FASTRELEASE=str(tool))
