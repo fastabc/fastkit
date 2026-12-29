@@ -24,7 +24,7 @@ FASTKIT_ROOT_MODE=pinned make GO="$GO126" test-submodules
 make test-all check-platforms check tools-check lint bench-guard vulnerabilities
 ```
 
-`make bench` 只覆盖根模块。Geo 与 FastWAN 须在同机、同 Go 版本下使用相同的文件内容、筛选条件、命中/未命中样本和大小写分布。分开比较载入、稳态查询及前缀缓存冷/热路径，每项至少十个样本，记录 `ns/op`、`B/op`、`allocs/op`、数据版本及 Go 版本。只跑下方 FastKit 的基准不能证明已追平 FastWAN。
+`make bench` 只覆盖根模块。Geo 同类模块对比须在同机、同 Go 版本下使用相同的文件内容、筛选条件、命中/未命中样本和大小写分布。分开比较载入、稳态查询及前缀缓存冷/热路径，每项至少十个样本，记录 `ns/op`、`B/op`、`allocs/op`、数据版本及 Go 版本。只跑下方 FastKit 的基准不能证明与其它同类模块性能等价。
 
 ```sh
 "$GO126" -C geo test -mod=readonly -run '^$' -bench . -benchmem -count=10 .

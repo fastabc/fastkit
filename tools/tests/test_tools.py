@@ -458,11 +458,13 @@ class CommandsTest(RepoFixture):
         self.assertNotIn("skipped", output)
 
     def test_repo_purity(self):
-        self.write("clean.go", "package example\n// generic library code\n")
+        self.write("clean.go", "package example\n// generic fast path in FastKit (FastABC and FastRelease)\n")
         self.cli("repo", "purity")
         self.write("leaky.go", "package example\n// leaked fastdash host mention\n")
         err = self.cli("repo", "purity", code=1)
         self.assertIn("leaky.go:2:", err)
+        self.write("leaky.go", "package example\n// leaked FastExample host mention\n")
+        self.assertIn("leaky.go:2:", self.cli("repo", "purity", code=1))
 
     def test_bench_guard(self):
         self.stub(

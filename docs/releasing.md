@@ -24,7 +24,7 @@ FASTKIT_ROOT_MODE=pinned make GO="$GO126" test-submodules
 make test-all check-platforms check tools-check lint bench-guard vulnerabilities
 ```
 
-`make bench` only benchmarks the root. Use one host and Go version for the Geo/FastWAN comparison, identical file contents, filters, hit/miss and case mix. Keep build/load, steady-state query, and cold/warm prefix-cache measurements separate. Compare at least ten samples (`ns/op`, `B/op`, `allocs/op`) and report data and Go versions. Do not claim FastWAN parity from the FastKit-only command below.
+`make bench` only benchmarks the root. Use one host and Go version for the equivalent Geo-module comparison, identical file contents, filters, hit/miss and case mix. Keep build/load, steady-state query, and cold/warm prefix-cache measurements separate. Compare at least ten samples (`ns/op`, `B/op`, `allocs/op`) and report data and Go versions. Do not claim inter-module parity from the FastKit-only command below.
 
 ```sh
 "$GO126" -C geo test -mod=readonly -run '^$' -bench . -benchmem -count=10 .

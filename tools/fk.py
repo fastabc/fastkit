@@ -44,8 +44,9 @@ BENCH_PATTERN = "^(" + "|".join(REQUIRED_BENCHMARKS) + ")$"
 BENCH_LINE_RE = re.compile(
     r"^(" + "|".join(REQUIRED_BENCHMARKS) + r")(?:/[^\s]+)?(?:-[0-9]+)?$"
 )
+# Reject host-specific product names without enumerating other repositories.
 HOST_PURITY_RE = re.compile(
-    r"(?i)\b(?:fastmesh|fastcert|fastiam|fastdash|fastgate|fastworkq|fastconf|fastui|fastwan|fastpool|fd_mod_[a-z0-9_]*)\b"
+    r"(?i)\b(?:fast(?!(?:kit|abc|release)\b)[a-z0-9]+|fd_mod_[a-z0-9_]*)\b"
 )
 
 
