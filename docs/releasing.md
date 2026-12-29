@@ -2,14 +2,14 @@
 
 [简体中文](releasing.zh.md) · [Tooling](../tools/README.md) · [Module policy](../tools/release-policy.json) · [Changes](../CHANGELOG.md)
 
-FastKit ships Go SDKs, not a CLI or binary image. The [CI workflow](../.github/workflows/ci.yml) verifies commits and does not publish. The v0.3.7 release has three targets, not five:
+FastKit ships Go SDKs, not a CLI or binary image. The [CI workflow](../.github/workflows/ci.yml) verifies commits and does not publish. The v0.3.7 release has five SDK targets, delivered in three stages with immutable tags:
 
 | Module | Go floor | Target and baseline |
 | --- | --- | --- |
 | Root | 1.25.0 | `v0.3.7`, compare with immutable `v0.3.6`. Zero external requirements. |
 | `geo` | 1.26.0 | First `geo/v0.3.7` tag; no historical public API to compare. |
 | `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7`, compare with `objstore/bbolt/v0.3.5`; no v0.3.6 driver tag. |
-| `automem/sysprobe`, `objstore/etcd` | 1.26.0 | Keep their v0.3.5 tags and pins. |
+| `automem/sysprobe`, `objstore/etcd` | 1.26.0 | Publish each at v0.3.7; API baselines are their respective v0.3.5 tags. |
 
 ## Before freezing
 
@@ -43,16 +43,18 @@ GOPROXY=off make GO="$GO125" release-check FASTRELEASE_TARGET=. FASTRELEASE_VERS
 
 After pushing the authorized **signed** root tag, run `make GO="$GO125" fastrelease-verify FASTRELEASE_TARGET=. VERSION=v0.3.7`. Check the peeled SHA, public proxy/SumDB evidence and direct-origin checksums. Never move v0.3.6 or an existing tag; do not disable checksums to work around proxy delay.
 
-## 2. Geo and bbolt SDKs
+## 2. Optional SDKs: Geo/bbolt, then sysprobe/etcd
 
-Only after root verification, pin **these two** modules to the published root v0.3.7 and record its real checksums. Freeze a new signed commit and check CI for that SHA. The source-mode test and local replacements do not qualify published pins. Geo’s first release establishes the baseline: require strict policy, compile/race, and the independent consumer fixture's matching and nonmatching GeoIP/GeoSite queries. Do not invent an older Geo version or count a skipped comparison. Use the project Go for the bbolt historical API comparison and the module floor for independent candidates:
+Only after root verification, pin each not-yet-published optional module to the published root v0.3.7 and record its real checksums. Freeze a new signed commit per batch and check CI for that SHA: Geo/bbolt first, then sysprobe/etcd. Do not retag any previously published module. The source-mode test and local replacements do not qualify published pins. Geo’s first release establishes the baseline: require strict policy, compile/race, and the independent consumer fixture's matching and nonmatching GeoIP/GeoSite queries. Do not invent an older Geo version or count a skipped comparison. Use the project Go to compare bbolt, sysprobe and etcd historical APIs, and the exact module floor for independent candidates:
 
 ```sh
-make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET=objstore/bbolt API_PREFETCH=1
+for sdk in objstore/bbolt automem/sysprobe objstore/etcd; do
+    make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET="$sdk" API_PREFETCH=1 || exit 1
+done
 export GO="$GO126" FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.3.7
 make test-submodules
 evidence_dir="$(mktemp -d)"
-for sdk in geo objstore/bbolt; do
+for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
     export FASTRELEASE_TARGET="$sdk" FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
     make fastrelease-plan fastrelease-status
     receipt="$evidence_dir/${sdk##*/}.receipt.json"
@@ -63,13 +65,11 @@ for sdk in geo objstore/bbolt; do
 done
 ```
 
-After independently pushing each authorized signed module tag, verify each real consumer:
+After independently pushing each authorized signed module tag, verify each real consumer. Because staged tags resolve to different commits, FastRelease v0.1.5 published verification cannot reuse candidate supplemental evidence bound to a same-commit closure; normal published verification still authenticates the public proxy, SumDB, direct origin, committed checksums and the independent consumer:
 
 ```sh
-for sdk in geo objstore/bbolt; do
-    export FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
-    FASTRELEASE_EVIDENCE_SHA256="$(jq -er '.evidence_sha256' "$evidence_dir/${sdk##*/}.receipt.json")" || exit 1
-    export FASTRELEASE_EVIDENCE_SHA256
+for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
+    unset FASTRELEASE_EVIDENCE FASTRELEASE_EVIDENCE_SHA256
     make GO="$GO126" fastrelease-verify FASTRELEASE_TAG="$sdk/v0.3.7" || exit 1
 done
 ```

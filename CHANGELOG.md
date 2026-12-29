@@ -5,7 +5,7 @@
 - **Root**: stays on Go 1.25.0 with zero external requirements. The Geo package is a separate module: upgrading the root does not pull in its prefix-table dependency.
 - **New optional `geo` SDK** (Go 1.26.0): read GeoIP/GeoSite DAT and MMDB, query domain/IP matches, load selected CIDR groups without building lookup tables, opt into membership-only lookups without a global country index, and reload local databases. This first tag establishes Geo’s public API baseline. Reject malformed or unsupported DAT entries, preserve regex semantics, bound MMDB metadata and file reads, and retain the last good snapshot across failed or canceled updates; recognize atomic replacements with unchanged size and timestamps on Windows.
 - **Optional `objstore/bbolt`**: publish ordered object batches, honor exclusive `WatchFrom`, release canceled registrations and evaluate read-only assertions in one transaction. Track lease expiry conservatively to avoid an unconditional full scan per write. The last driver tag was v0.3.5; its schema is unchanged.
-- No new `automem/sysprobe` or `objstore/etcd` tag: both remain at v0.3.5.
+- **Optional `automem/sysprobe` and `objstore/etcd`**: publish v0.3.7 with the verified root v0.3.7 pin and checksums. No adapter implementation change; `golang.org/x/sys` v0.51.0 and etcd API/client v3.7.5 remain the selected stable dependencies. All four optional modules retain Go 1.26.0.
 
 ## v0.3.6 (root tag only)
 

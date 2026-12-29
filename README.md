@@ -276,7 +276,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-The [v0.3.7 release](CHANGELOG.md) is staged: root first, then independent `geo` and `objstore/bbolt` tags. Upgrading only the root does not install Geo or update the bbolt driver. `automem/sysprobe` and `objstore/etcd` stay at v0.3.5. Check each module’s published tag before upgrading.
+The [v0.3.7 release](CHANGELOG.md) publishes all five SDK modules in three stages: root first, then `geo` and `objstore/bbolt`, then `automem/sysprobe` and `objstore/etcd`. Each optional module independently pins the published root v0.3.7. Upgrading only the root does not install or upgrade optional modules. Check each published tag before upgrading.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

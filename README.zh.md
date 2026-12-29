@@ -277,7 +277,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-本轮 [v0.3.7](CHANGELOG.md) 分阶段交付：先发布根模块，再独立发布 `geo` 和 `objstore/bbolt`。只升级根模块不会安装 Geo 或更新 bbolt 驱动。`automem/sysprobe` 和 `objstore/etcd` 继续使用 v0.3.5。各模块以实际发布的标签为准。
+本轮 [v0.3.7](CHANGELOG.md) 五个 SDK 模块分三阶段交付：根模块先发布，再发布 `geo` 与 `objstore/bbolt`，最后发布 `automem/sysprobe` 与 `objstore/etcd`。四个可选模块分别固定已发布的根 v0.3.7。仅升级根模块不会安装或更新可选模块，各模块以实际发布的标签为准。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

@@ -2,14 +2,14 @@
 
 [English](releasing.md) · [工具说明](../tools/README.md) · [模块策略](../tools/release-policy.json) · [变更记录](../CHANGELOG.md)
 
-FastKit 仅发布 Go SDK，没有 CLI、容器镜像或二进制制品。[CI](../.github/workflows/ci.yml) 只验收，不发版。v0.3.7 有三个发布目标，不是所有模块统一打标签：
+FastKit 仅发布 Go SDK，没有 CLI、容器镜像或二进制制品。[CI](../.github/workflows/ci.yml) 只验收，不发版。v0.3.7 五个 SDK 模块分三阶段发布，标签均不可变：
 
 | 模块 | Go 下限 | 目标与基线 |
 | --- | --- | --- |
 | 根模块 | 1.25.0 | `v0.3.7`，比较已推送、不可变的 `v0.3.6`。保持零外部依赖。 |
 | `geo` | 1.26.0 | 首个标签 `geo/v0.3.7`；无历史公开 API 基线。 |
 | `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7` 对比 `objstore/bbolt/v0.3.5`；驱动未发 v0.3.6。 |
-| `automem/sysprobe`、`objstore/etcd` | 1.26.0 | 保留各自的 v0.3.5 标签和现有根依赖。 |
+| `automem/sysprobe`、`objstore/etcd` | 1.26.0 | 各自发布 v0.3.7，历史 API 基线为对应 v0.3.5。 |
 
 ## 冻结前
 
@@ -43,16 +43,18 @@ GOPROXY=off make GO="$GO125" release-check FASTRELEASE_TARGET=. FASTRELEASE_VERS
 
 推送获授权的根签名标签后，运行 `make GO="$GO125" fastrelease-verify FASTRELEASE_TARGET=. VERSION=v0.3.7`，核对标签实际 SHA、公共代理、SumDB 和直连来源校验和。不得移动 v0.3.6 或任何已有标签，也不因代理延迟关闭校验和。
 
-## 2. Geo 与 bbolt SDK
+## 2. 可选 SDK：Geo/bbolt，然后 sysprobe/etcd
 
-根模块公开验证通过后，**仅在这两个模块**固定真实根 v0.3.7 及其校验和，生成新的签名提交，核查该 SHA 的 CI。源码联测或本地替换不能替代正式依赖的验收。Geo 首发建立 API 基线：必须通过严格依赖检查、编译与 race 测试，且独立消费者要跑 GeoIP/GeoSite 的命中与未命中测试。不能虚构老版本或把跳过的比较算作兼容。bbolt 历史 API 用项目 Go 比较，候选消费者使用模块最低 Go 版本。
+根模块公开验证通过后，按批次在尚未发布的可选模块固定真实根 v0.3.7 及其校验和，生成新的签名提交，核查该 SHA 的 CI。先 Geo/bbolt，再 sysprobe/etcd；已发布模块不重新打标签。源码联测或本地替换不能替代正式依赖的验收。Geo 首发建立 API 基线：必须通过严格依赖检查、编译与 race 测试，且独立消费者要跑 GeoIP/GeoSite 的命中与未命中测试。不能虚构老版本或把跳过的比较算作兼容。bbolt、sysprobe、etcd 历史 API 用项目 Go 比较，候选消费者使用模块最低 Go 版本。
 
 ```sh
-make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET=objstore/bbolt API_PREFETCH=1
+for sdk in objstore/bbolt automem/sysprobe objstore/etcd; do
+    make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET="$sdk" API_PREFETCH=1 || exit 1
+done
 export GO="$GO126" FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.3.7
 make test-submodules
 evidence_dir="$(mktemp -d)"
-for sdk in geo objstore/bbolt; do
+for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
     export FASTRELEASE_TARGET="$sdk" FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
     make fastrelease-plan fastrelease-status
     receipt="$evidence_dir/${sdk##*/}.receipt.json"
@@ -63,13 +65,11 @@ for sdk in geo objstore/bbolt; do
 done
 ```
 
-获授权并分别推送签名标签之后，再逐个验证真实消费者：
+获授权并分别推送签名标签之后，再逐个验证真实消费者。分阶段发布的根标签与后续模块标签位于不同提交；FastRelease v0.1.5 的已发布验证不能复用绑定同一提交闭包的候选补充证据。正常 published verify 仍核对真实 Proxy、SumDB、直连来源、已提交校验和及独立消费者：
 
 ```sh
-for sdk in geo objstore/bbolt; do
-    export FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
-    FASTRELEASE_EVIDENCE_SHA256="$(jq -er '.evidence_sha256' "$evidence_dir/${sdk##*/}.receipt.json")" || exit 1
-    export FASTRELEASE_EVIDENCE_SHA256
+for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
+    unset FASTRELEASE_EVIDENCE FASTRELEASE_EVIDENCE_SHA256
     make GO="$GO126" fastrelease-verify FASTRELEASE_TAG="$sdk/v0.3.7" || exit 1
 done
 ```
