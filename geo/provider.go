@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,7 +59,9 @@ type Provider struct {
 	lastReload time.Time
 	lastUpdate time.Time
 	lastError  string
-	closed     bool
+	lifetime   context.Context
+	stop       context.CancelFunc
+	closeOnce  sync.Once
 }
 
 // NewProvider validates cfg and loads the initial database file when present.
@@ -86,6 +89,7 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 		logger = slog.Default()
 	}
 
+	cfg.WantedCodes = slices.Clone(cfg.WantedCodes)
 	var openOpts []OpenOption
 	if cfg.Format != FormatAuto {
 		openOpts = append(openOpts, WithFormat(cfg.Format))
@@ -107,7 +111,10 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 		}
 	}
 
+	lifetime, stop := context.WithCancel(context.Background())
 	p := &Provider{
+		lifetime: lifetime,
+		stop:     stop,
 		cfg:      cfg,
 		openOpts: openOpts,
 		updater:  upd,
@@ -115,15 +122,12 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 	}
 
 	if cfg.Path != "" {
-		stamp, statErr := statFileStamp(cfg.Path)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) && cfg.AllowMissingInitial {
+		db, stamp, err := openFileWithStamp(cfg.Path, openOpts...)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && cfg.AllowMissingInitial {
 				return p, nil
 			}
-			return nil, fmt.Errorf("geoip: stat %q: %w", cfg.Path, statErr)
-		}
-		db, err := OpenFile(cfg.Path, openOpts...)
-		if err != nil {
+			stop()
 			return nil, fmt.Errorf("geoip: open %q: %w", cfg.Path, err)
 		}
 		p.snap.Store(&snapshot{db: db, stamp: stamp})
@@ -178,16 +182,16 @@ func (p *Provider) Status() ProviderStatus {
 	if p == nil {
 		return ProviderStatus{}
 	}
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
 	st := ProviderStatus{Path: p.cfg.Path}
 	if s := p.snap.Load(); s != nil && s.db != nil {
 		st.Loaded = true
 		st.Metadata = s.db.Metadata()
 	}
-	p.stateMu.Lock()
 	st.LastReload = p.lastReload
 	st.LastUpdate = p.lastUpdate
 	st.LastError = p.lastError
-	p.stateMu.Unlock()
 	return st
 }
 
@@ -197,27 +201,31 @@ func (p *Provider) Reload(ctx context.Context) (bool, error) {
 	if p == nil || p.cfg.Path == "" {
 		return false, nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return false, ctx.Err()
-	}
+	ctx, release := p.whileOpen(ctx)
+	defer release()
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	stamp, err := statFileStamp(p.cfg.Path)
 	if err != nil {
 		p.recordError(err)
 		return false, fmt.Errorf("geoip: stat %q: %w", p.cfg.Path, err)
 	}
-	if cur := p.snap.Load(); cur != nil && cur.stamp == stamp {
+	if cur := p.snap.Load(); cur != nil && cur.stamp.matches(stamp) {
 		return false, nil
 	}
-	db, err := OpenFile(p.cfg.Path, p.openOpts...)
+	db, stamp, err := openFileWithStamp(p.cfg.Path, p.openOpts...)
 	if err != nil {
 		p.recordError(err)
 		return false, fmt.Errorf("geoip: reload %q: %w", p.cfg.Path, err)
 	}
-	p.snap.Store(&snapshot{db: db, stamp: stamp})
-	p.recordReloadSuccess()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	p.recordSuccess(&snapshot{db: db, stamp: stamp}, false)
 	return true, nil
 }
 
@@ -227,31 +235,32 @@ func (p *Provider) UpdateNow(ctx context.Context) (UpdateResult, error) {
 	if p == nil || p.updater == nil {
 		return UpdateResult{}, errors.New("geoip: auto-update is not configured")
 	}
+	ctx, release := p.whileOpen(ctx)
+	defer release()
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return UpdateResult{}, err
+	}
 
-	res, db, err := p.updater.fetchAndCommit(ctx, p.cfg.Path)
+	res, snap, err := p.updater.fetchAndCommit(ctx, p.cfg.Path)
 	if err != nil {
 		p.recordError(err)
 		return res, err
 	}
-	if res.NotModified {
-		p.recordUpdateSuccess()
-		return res, nil
-	}
-	stamp, _ := statFileStamp(p.cfg.Path)
-	p.snap.Store(&snapshot{db: db, stamp: stamp})
-	p.recordUpdateSuccess()
+	p.recordSuccess(snap, true)
 	return res, nil
 }
 
 // Run executes Mode A file watching and/or Mode B scheduled updates until ctx
-// is canceled. Errors during background refreshes are logged while preserving
+// is canceled or Close is called. Refresh errors are logged while preserving
 // the last-known-good snapshot.
 func (p *Provider) Run(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
+	ctx, release := p.whileOpen(ctx)
+	defer release()
 	if p.updater != nil && p.snap.Load() == nil {
 		if res, err := p.UpdateNow(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -260,7 +269,7 @@ func (p *Provider) Run(ctx context.Context) error {
 			p.logger.Warn("geoip: initial download failed", "path", p.cfg.Path, "error", err)
 		} else if !res.NotModified {
 			meta := p.Status().Metadata
-			p.logger.Info("geoip: initial database downloaded", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "url", res.UsedURL, "bytes", res.SizeBytes)
+			p.logger.Info("geoip: initial database downloaded", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "source", sourceOrigin(res.UsedURL), "bytes", res.SizeBytes)
 		}
 	}
 
@@ -313,44 +322,58 @@ func (p *Provider) Run(ctx context.Context) error {
 			}
 			if !res.NotModified {
 				meta := p.Status().Metadata
-				p.logger.Info("geoip: database updated", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "url", res.UsedURL, "bytes", res.SizeBytes)
+				p.logger.Info("geoip: database updated", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "source", sourceOrigin(res.UsedURL), "bytes", res.SizeBytes)
 			}
 		}
 	}
 }
 
-// Close marks the provider closed and releases idle HTTP resources.
+// Close stops scheduled work, signals in-flight operations to cancel, and
+// releases idle connections owned by the Provider. Existing snapshots remain
+// readable. The caller retains ownership of an injected HTTP client.
 func (p *Provider) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.stateMu.Lock()
-	if p.closed {
-		p.stateMu.Unlock()
-		return nil
-	}
-	p.closed = true
-	p.stateMu.Unlock()
-	if p.updater != nil && p.updater.client != nil {
-		p.updater.client.CloseIdleConnections()
-	}
+	p.closeOnce.Do(func() {
+		if p.stop != nil {
+			p.stop()
+		}
+		if p.updater != nil && p.updater.cfg.HTTPClient == nil {
+			p.updater.client.CloseIdleConnections()
+		}
+	})
 	return nil
 }
 
-func (p *Provider) recordReloadSuccess() {
-	p.stateMu.Lock()
-	p.lastReload = time.Now().UTC()
-	p.lastError = ""
-	p.stateMu.Unlock()
+// whileOpen combines the operation's context with the Provider's lifetime.
+func (p *Provider) whileOpen(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.lifetime == nil {
+		return ctx, func() {}
+	}
+	child, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.lifetime, cancel)
+	if p.lifetime.Err() != nil {
+		cancel()
+	}
+	return child, func() { stop(); cancel() }
 }
 
-func (p *Provider) recordUpdateSuccess() {
-	now := time.Now().UTC()
+func (p *Provider) recordSuccess(snap *snapshot, updated bool) {
 	p.stateMu.Lock()
-	p.lastUpdate = now
-	p.lastReload = now
+	defer p.stateMu.Unlock()
+	now := time.Now().UTC()
+	if snap != nil {
+		p.snap.Store(snap)
+		p.lastReload = now
+	}
+	if updated {
+		p.lastUpdate = now
+	}
 	p.lastError = ""
-	p.stateMu.Unlock()
 }
 
 func (p *Provider) recordError(err error) {

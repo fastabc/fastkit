@@ -115,9 +115,8 @@ func LoadSiteFile(path string, wantedTags ...string) (*SiteDB, error) {
 		initCap = 16
 	}
 	db := &SiteDB{sites: make(map[string]*siteMatcher, initCap)}
-	wantedLower := toLowerSet(wantedUpper)
-	if _, err := streamDatFile(path, DefaultMaxBytes, wantedUpper, func(_ string, entryBytes []byte) error {
-		return db.parseEntry(entryBytes, wantedLower)
+	if _, err := streamDatFile(path, DefaultMaxBytes, wantedUpper, func(tag string, entryBytes []byte) error {
+		return db.addEntry(strings.ToLower(tag), entryBytes)
 	}); err != nil {
 		return nil, fmt.Errorf("geo: load geosite %s: %w", path, err)
 	}
@@ -135,6 +134,7 @@ func ParseSite(data []byte, wantedTags ...string) (*SiteDB, error) {
 		initCap = 16
 	}
 	db := &SiteDB{sites: make(map[string]*siteMatcher, initCap)}
+	hasGroup := false
 	for len(data) > 0 {
 		fieldNum, wireType, n, err := consumeTag(data)
 		if err != nil {
@@ -147,8 +147,19 @@ func ParseSite(data []byte, wantedTags ...string) (*SiteDB, error) {
 				return nil, fmt.Errorf("geo: parse geosite entry bytes: %w", err)
 			}
 			data = data[m:]
-			if err := db.parseEntry(entryBytes, wantedLower); err != nil {
+			raw, found, err := findFirstField1Bytes(entryBytes)
+			if err != nil {
 				return nil, err
+			}
+			tag := normalizeCategory(string(raw))
+			if !found || tag == "" {
+				return nil, fmt.Errorf("%w: missing category", errDatCorrupt)
+			}
+			hasGroup = true
+			if _, wanted := wantedLower[tag]; len(wantedLower) == 0 || wanted {
+				if err := db.addEntry(tag, entryBytes); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -157,6 +168,9 @@ func ParseSite(data []byte, wantedTags ...string) (*SiteDB, error) {
 			return nil, err
 		}
 		data = data[m:]
+	}
+	if !hasGroup {
+		return nil, fmt.Errorf("%w: no groups", errDatCorrupt)
 	}
 	for _, m := range db.sites {
 		m.finalize()
@@ -175,49 +189,7 @@ func toLowerSet(upper map[string]struct{}) map[string]struct{} {
 	return out
 }
 
-func (db *SiteDB) parseEntry(b []byte, wanted map[string]struct{}) error {
-	var rawTag, scanBuf []byte
-	if len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return err
-		}
-		if fieldNum == 1 && wireType == wireBytes {
-			raw, m, err := consumeBytes(b[n:])
-			if err != nil {
-				return err
-			}
-			rawTag = raw
-			scanBuf = b[n+m:]
-		}
-	}
-	if rawTag == nil {
-		raw, found, err := findFirstField1Bytes(b)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
-		}
-		rawTag = raw
-		scanBuf = b
-	}
-	if len(rawTag) == 0 {
-		return nil
-	}
-
-	var tagBuf [64]byte
-	transientTag, allocated := lowerBytesInto(tagBuf[:], rawTag)
-	if len(wanted) > 0 {
-		if _, ok := wanted[transientTag]; !ok {
-			return nil
-		}
-	}
-	tag := transientTag
-	if !allocated {
-		tag = string(tagBuf[:len(transientTag)])
-	}
-
+func (db *SiteDB) addEntry(tag string, scanBuf []byte) error {
 	fullCount, suffixCount, arenaBytes, err := countSiteEntry(scanBuf)
 	if err != nil {
 		return err
@@ -259,7 +231,7 @@ func (db *SiteDB) parseEntry(b []byte, wanted map[string]struct{}) error {
 			if len(rawVal) == 0 {
 				continue
 			}
-			switch uint8(typ) {
+			switch typ {
 			case DomainTypeFull:
 				val, nextArena := internLowerDomain(arena, rawVal)
 				arena = nextArena
@@ -273,8 +245,12 @@ func (db *SiteDB) parseEntry(b []byte, wanted map[string]struct{}) error {
 				arena = nextArena
 				m.keywords = append(m.keywords, val)
 			case DomainTypeRegex:
-				expr := strings.ToLower(string(rawVal))
-				if re, rerr := regexp.Compile(expr); rerr == nil {
+				// Match DNS names without case sensitivity, but never fold
+				// regex source: RE2 escapes such as \D and \P are case-sensitive.
+				expr := "(?i)" + string(rawVal)
+				// Only independently valid expressions may enter the union:
+				// otherwise an unbalanced branch can escape its grouping.
+				if re, err := regexp.Compile(expr); err == nil {
 					m.regexes = append(m.regexes, re)
 					m.regexRaw = append(m.regexRaw, expr)
 				}
@@ -312,7 +288,7 @@ func countSiteEntry(scanBuf []byte) (fullCount, suffixCount, arenaBytes int, err
 			if len(rawVal) == 0 {
 				continue
 			}
-			switch uint8(typ) {
+			switch typ {
 			case DomainTypeFull:
 				fullCount++
 				arenaBytes += len(rawVal)
@@ -372,7 +348,21 @@ func (db *SiteDB) CategoryMeta(category string) (fullCount, suffixCount, keyword
 	if m == nil {
 		return 0, 0, 0, nil, nil, false
 	}
-	return len(m.full), len(m.suffixes), len(m.keywords), m.combinedRegex, m.regexes, true
+	combinedRegex, regexes = m.copyRegexes()
+	return len(m.full), len(m.suffixes), len(m.keywords), combinedRegex, regexes, true
+}
+
+func (m *siteMatcher) copyRegexes() (*regexp.Regexp, []*regexp.Regexp) {
+	// Callers may configure a returned Regexp (Longest, UnmarshalText).
+	// The compiled program is shared, not the mutable Regexp or its slice.
+	if m.combinedRegex != nil {
+		return m.combinedRegex.Copy(), nil //nolint:staticcheck // A caller may set Longest on its independent copy.
+	}
+	regexes := slices.Clone(m.regexes)
+	for i, re := range regexes {
+		regexes[i] = re.Copy() //nolint:staticcheck // A caller may set Longest on its independent copy.
+	}
+	return nil, regexes
 }
 
 // ForEachDomain streams domain entries for category without allocating
@@ -450,10 +440,7 @@ func (db *SiteDB) Entry(category string) (SiteEntry, bool) {
 	if len(m.keywords) > 0 {
 		entry.Keywords = append([]string(nil), m.keywords...)
 	}
-	entry.CombinedRegex = m.combinedRegex
-	if len(m.regexes) > 0 {
-		entry.Regexes = append([]*regexp.Regexp(nil), m.regexes...)
-	}
+	entry.CombinedRegex, entry.Regexes = m.copyRegexes()
 	return entry, true
 }
 
@@ -461,7 +448,7 @@ func normalizeCategory(s string) string {
 	if s == "" {
 		return ""
 	}
-	if s[0] <= ' ' || s[len(s)-1] <= ' ' {
+	if s[0] <= ' ' || s[0] >= 0x80 || s[len(s)-1] <= ' ' || s[len(s)-1] >= 0x80 {
 		s = strings.TrimSpace(s)
 	}
 	for i := 0; i < len(s); i++ {

@@ -274,10 +274,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-[v0.3.6 候选](CHANGELOG.md) 以已发布的 v0.3.5 API 与磁盘格式为兼容基线，尚不是可直接升级的发布版本。bbolt 修复随独立驱动交付，待对应标签发布后需单独升级。从 v0.3.5 之前迁移时，围栏错误使用 `ErrFenceRejected` 和 `IsFenceRejected`。etcd 适配器应选 v0.3.5 或经验证兼容的更高版本。
+本轮 [v0.3.7](CHANGELOG.md) 分阶段交付：先发布根模块，再独立发布 `geo` 和 `objstore/bbolt`。只升级根模块不会安装 Geo 或更新 bbolt 驱动。`automem/sysprobe` 和 `objstore/etcd` 继续使用 v0.3.5。各模块以实际发布的标签为准。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

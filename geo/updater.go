@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastkit/fsx"
+	"github.com/fastabc/fastkit/iox"
 	"github.com/fastabc/fastkit/netx/ssrf"
 )
 
@@ -44,7 +46,7 @@ type UpdateConfig struct {
 
 // UpdateResult summarizes a single database update attempt.
 type UpdateResult struct {
-	UsedURL        string
+	UsedURL        string // original configured URL; it may contain credentials, so do not log it verbatim
 	SizeBytes      int64
 	NotModified    bool
 	FellBackToLite bool
@@ -78,14 +80,38 @@ func defaultHTTPClient(timeout time.Duration) *http.Client {
 	})
 }
 
+// sourceOrigin is safe for telemetry even for signed or user-supplied URLs.
+func sourceOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "<source>"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func sourceError(op, raw string, err error) error {
+	// net/http wraps transport failures with the full request URL.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return fmt.Errorf("%s %s: %w", op, sourceOrigin(raw), err)
+}
+
 // ParseJSDelivrETagSize decodes the exact byte length from jsDelivr weak ETags
 // formatted as W/"<hexByteLength>-<hash>".
 func ParseJSDelivrETagSize(etag string) (int64, bool) {
 	s := strings.TrimSpace(etag)
-	s = strings.TrimPrefix(s, "W/")
-	s = strings.Trim(s, `"`)
-	hexPart, _, ok := strings.Cut(s, "-")
-	if !ok || len(hexPart) == 0 || len(hexPart) > 12 {
+	s, ok := strings.CutPrefix(s, `W/"`)
+	if !ok {
+		return 0, false
+	}
+	s, ok = strings.CutSuffix(s, `"`)
+	if !ok {
+		return 0, false
+	}
+	hexPart, digest, ok := strings.Cut(s, "-")
+	if !ok || digest == "" || strings.ContainsAny(s, " \t\"") || strings.HasPrefix(hexPart, "+") || len(hexPart) == 0 || len(hexPart) > 12 {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(hexPart, 16, 64)
@@ -107,15 +133,15 @@ func ProbeURLSize(ctx context.Context, client *http.Client, targetURL string) (i
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, raw, nil)
 	if err != nil {
-		return 0, "", err
+		return 0, "", sourceError("probe", raw, err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, "", sourceError("probe", raw, err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		return 0, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if resp.ContentLength > 0 {
@@ -151,10 +177,10 @@ func (u *Updater) updateDatWithFallback(ctx context.Context, destPath, kind stri
 		return u.streamAndReplaceDat(ctx, destPath, liteURLs, kind, limit)
 	}
 	res, err := u.streamAndReplaceDat(ctx, destPath, primaryURLs, kind, limit)
-	if err == nil || !fallbackToLite || slices.Equal(primaryURLs, liteURLs) {
+	if err == nil || ctx.Err() != nil || !fallbackToLite || slices.Equal(primaryURLs, liteURLs) {
 		return res, err
 	}
-	fbRes, fbErr := u.streamAndReplaceDat(ctx, destPath, liteURLs, kind, max(limit, defaultStreamMaxBytes))
+	fbRes, fbErr := u.streamAndReplaceDat(ctx, destPath, liteURLs, kind, limit)
 	if fbErr != nil {
 		return UpdateResult{}, fmt.Errorf("%w (fallback to lite also failed: %v)", err, fbErr)
 	}
@@ -174,6 +200,9 @@ func (u *Updater) streamAndReplaceDat(ctx context.Context, destPath string, urls
 	}
 	var lastErr error
 	for _, rawURL := range urls {
+		if err := ctx.Err(); err != nil {
+			return UpdateResult{}, err
+		}
 		if strings.TrimSpace(rawURL) == "" {
 			continue
 		}
@@ -187,7 +216,7 @@ func (u *Updater) streamAndReplaceDat(ctx context.Context, destPath string, urls
 		closeErr := tmpFile.Close()
 		if dlErr != nil {
 			_ = os.Remove(tmpPath)
-			lastErr = fmt.Errorf("fetch %s: %w", rawURL, dlErr)
+			lastErr = sourceError("fetch", rawURL, dlErr)
 			continue
 		}
 		if syncErr != nil || closeErr != nil {
@@ -199,10 +228,17 @@ func (u *Updater) streamAndReplaceDat(ctx context.Context, destPath string, urls
 		}
 		if err := validateProtoListFile(tmpPath, kind); err != nil {
 			_ = os.Remove(tmpPath)
-			lastErr = fmt.Errorf("validate %s: %w", rawURL, err)
+			lastErr = sourceError("validate", rawURL, err)
 			continue
 		}
-		_ = os.Chmod(tmpPath, 0o644)
+		if err := ctx.Err(); err != nil {
+			_ = os.Remove(tmpPath)
+			return UpdateResult{}, err
+		}
+		if err := os.Chmod(tmpPath, 0o644); err != nil {
+			_ = os.Remove(tmpPath)
+			return UpdateResult{}, err
+		}
 		if err := os.Rename(tmpPath, destPath); err != nil {
 			_ = os.Remove(tmpPath)
 			return UpdateResult{}, err
@@ -224,7 +260,7 @@ func streamURLToWriter(ctx context.Context, client *http.Client, rawURL string, 
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -237,13 +273,13 @@ func streamURLToWriter(ctx context.Context, client *http.Client, rawURL string, 
 			return 0, fmt.Errorf("%w: remote etag size %d > %d", ErrSizeLimit, etagSize, maxBytes)
 		}
 	}
-	buf := make([]byte, 32<<10)
-	n, err := io.CopyBuffer(dst, io.LimitReader(resp.Body, maxBytes+1), buf)
+	limited := &io.LimitedReader{R: resp.Body, N: maxBytes}
+	n, err := io.Copy(dst, limited)
 	if err != nil {
 		return n, err
 	}
-	if n > maxBytes {
-		return n, fmt.Errorf("%w: payload exceeds %d bytes", ErrSizeLimit, maxBytes)
+	if limited.N == 0 {
+		return n, checkEOF(resp.Body, maxBytes)
 	}
 	return n, nil
 }
@@ -258,6 +294,7 @@ type updater struct {
 	etagURL      string
 	etag         string
 	lastModified string
+	stamp        fileStamp // identity of the committed representation for HTTP validators
 }
 
 func newUpdater(cfg UpdateConfig, format Format, wantedCodes []string, defaultMaxBytes int64) (*updater, error) {
@@ -310,6 +347,10 @@ func newUpdater(cfg UpdateConfig, format Format, wantedCodes []string, defaultMa
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	if defaultMaxBytes > 0 {
+		// An update must also be reloadable under the Provider's file limit.
+		maxBytes = min(maxBytes, defaultMaxBytes)
+	}
 	return &updater{cfg: cfg, format: format, wantedCodes: wantedCodes, maxBytes: maxBytes, client: client, now: nowFn}, nil
 }
 
@@ -346,7 +387,7 @@ func (u *updater) licenseKey() (string, error) {
 	return key, nil
 }
 
-func (u *updater) fetchAndCommit(ctx context.Context, destPath string) (UpdateResult, *DB, error) {
+func (u *updater) fetchAndCommit(ctx context.Context, destPath string) (UpdateResult, *snapshot, error) {
 	var licKey string
 	if u.isMaxMind() {
 		var err error
@@ -356,25 +397,36 @@ func (u *updater) fetchAndCommit(ctx context.Context, destPath string) (UpdateRe
 		}
 	}
 	urls := u.resolveURLs()
-	res, db, err := u.fetchFromURLs(ctx, destPath, urls, licKey, u.maxBytes)
-	if err == nil || !u.cfg.FallbackToLite || slices.Equal(urls, DefaultMetaCubeXGeoIPLiteURLs) {
-		return res, db, err
+	res, snap, err := u.fetchFromURLs(ctx, destPath, urls, licKey, u.maxBytes)
+	if err == nil || ctx.Err() != nil || !u.cfg.FallbackToLite || slices.Equal(urls, DefaultMetaCubeXGeoIPLiteURLs) {
+		return res, snap, err
 	}
-	fbRes, fbDB, fbErr := u.fetchFromURLs(ctx, destPath, DefaultMetaCubeXGeoIPLiteURLs, "", max(u.maxBytes, defaultStreamMaxBytes))
+	fbRes, fbSnap, fbErr := u.fetchFromURLs(ctx, destPath, DefaultMetaCubeXGeoIPLiteURLs, "", u.maxBytes)
 	if fbErr != nil {
 		return UpdateResult{}, nil, fmt.Errorf("%w (fallback to lite also failed: %v)", err, fbErr)
 	}
 	fbRes.FellBackToLite = true
 	fbRes.PrimaryErr = err
-	return fbRes, fbDB, nil
+	return fbRes, fbSnap, nil
 }
 
-func (u *updater) fetchFromURLs(ctx context.Context, destPath string, urls []string, licKey string, limit int64) (UpdateResult, *DB, error) {
+func (u *updater) fetchFromURLs(ctx context.Context, destPath string, urls []string, licKey string, limit int64) (UpdateResult, *snapshot, error) {
 	var lastErr error
 	for _, rawURL := range urls {
+		if err := ctx.Err(); err != nil {
+			return UpdateResult{}, nil, err
+		}
+		if u.etagURL == rawURL && !u.matchesDestination(destPath) {
+			u.etagURL = ""
+		}
 		payload, etag, lastMod, notMod, err := u.downloadPayload(ctx, rawURL, licKey, limit)
+		if err == nil && notMod && !u.matchesDestination(destPath) {
+			// The file changed while the conditional request was in flight.
+			u.etagURL = ""
+			payload, etag, lastMod, notMod, err = u.downloadPayload(ctx, rawURL, licKey, limit)
+		}
 		if err != nil {
-			lastErr = fmt.Errorf("fetch %s: %w", rawURL, err)
+			lastErr = sourceError("fetch", rawURL, err)
 			continue
 		}
 		if notMod {
@@ -382,7 +434,7 @@ func (u *updater) fetchFromURLs(ctx context.Context, destPath string, urls []str
 		}
 		dbPayload, err := extractDatabasePayload(payload, rawURL, limit)
 		if err != nil {
-			lastErr = fmt.Errorf("extract %s: %w", rawURL, err)
+			lastErr = sourceError("extract", rawURL, err)
 			continue
 		}
 		fmtChoice := u.format
@@ -391,7 +443,7 @@ func (u *updater) fetchFromURLs(ctx context.Context, destPath string, urls []str
 		}
 		if fmtChoice == FormatGeoIPDat {
 			if err := validateGeoIPDatWire(dbPayload); err != nil {
-				lastErr = fmt.Errorf("validate %s: %w", rawURL, err)
+				lastErr = sourceError("validate", rawURL, err)
 				continue
 			}
 		}
@@ -401,24 +453,36 @@ func (u *updater) fetchFromURLs(ctx context.Context, destPath string, urls []str
 		}
 		db, err := OpenBytes(dbPayload, opts...)
 		if err != nil {
-			lastErr = fmt.Errorf("validate %s: %w", rawURL, err)
+			lastErr = sourceError("validate", rawURL, err)
 			continue
 		}
 		staged, err := fsx.StageFileAtomic(destPath, dbPayload, fsx.WriteOptions{Perm: 0o644, SyncFile: true})
 		if err != nil {
 			return UpdateResult{}, nil, fmt.Errorf("geo: stage %q: %w", destPath, err)
 		}
-		if _, err := staged.Commit(); err != nil {
+		stamp, err := statFileStamp(staged.TempPath())
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			_, err = staged.Commit()
+		}
+		if err != nil {
 			staged.Discard()
 			return UpdateResult{}, nil, fmt.Errorf("geo: commit %q: %w", destPath, err)
 		}
-		u.etagURL, u.etag, u.lastModified = rawURL, etag, lastMod
-		return UpdateResult{UsedURL: rawURL, SizeBytes: int64(len(dbPayload))}, db, nil
+		u.etagURL, u.etag, u.lastModified, u.stamp = rawURL, etag, lastMod, stamp
+		return UpdateResult{UsedURL: rawURL, SizeBytes: int64(len(dbPayload))}, &snapshot{db: db, stamp: stamp}, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("geo: update failed")
 	}
 	return UpdateResult{}, nil, lastErr
+}
+
+func (u *updater) matchesDestination(path string) bool {
+	stamp, err := statFileStamp(path)
+	return err == nil && u.stamp.matches(stamp)
 }
 
 func (u *updater) downloadPayload(ctx context.Context, rawURL, licenseKey string, limit int64) ([]byte, string, string, bool, error) {
@@ -441,9 +505,12 @@ func (u *updater) downloadPayload(ctx context.Context, rawURL, licenseKey string
 	if err != nil {
 		return nil, "", "", false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotModified {
+		if req.Header.Get("If-None-Match") == "" && req.Header.Get("If-Modified-Since") == "" {
+			return nil, "", "", false, errors.New("unexpected HTTP 304 for unconditional request")
+		}
 		return nil, u.etag, u.lastModified, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -472,10 +539,21 @@ func extractDatabasePayload(raw []byte, rawURL string, maxBytes int64) ([]byte, 
 	if err != nil {
 		return nil, fmt.Errorf("gzip open: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 	lowerURL := strings.ToLower(rawURL)
 	if strings.Contains(lowerURL, ".tar.gz") || strings.Contains(lowerURL, ".tgz") || strings.Contains(lowerURL, "suffix=tar.gz") {
-		return extractFromTar(gz, maxBytes)
+		// Count all expanded bytes, not just the selected database entry.
+		// Reading to gzip EOF verifies the trailer even when the entry is first.
+		expanded := &io.LimitedReader{R: gz, N: maxBytes}
+		data, tarErr := extractFromTar(expanded, maxBytes)
+		_, readErr := io.Copy(io.Discard, expanded)
+		if readErr == nil && expanded.N == 0 {
+			readErr = checkEOF(gz, maxBytes)
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		return data, tarErr
 	}
 	decompressed, err := readBounded(gz, maxBytes)
 	if err != nil {
@@ -513,12 +591,23 @@ func extractFromTar(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
+	data, err := iox.ReadAllMax(r, maxBytes)
+	if errors.Is(err, iox.ErrLimitExceeded) {
 		return nil, fmt.Errorf("%w: payload exceeds %d bytes", ErrSizeLimit, maxBytes)
 	}
-	return data, nil
+	return data, err
+}
+
+// checkEOF distinguishes an exact limit from overflow without computing limit+1.
+func checkEOF(r io.Reader, limit int64) error {
+	var extra [1]byte
+	_, err := io.ReadFull(r, extra[:])
+	switch err {
+	case io.EOF:
+		return nil
+	case nil:
+		return fmt.Errorf("%w: payload exceeds %d bytes", ErrSizeLimit, limit)
+	default:
+		return err
+	}
 }

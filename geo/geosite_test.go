@@ -1,6 +1,7 @@
 package geo
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,5 +139,90 @@ func BenchmarkSiteMatch(b *testing.B) {
 		if !db.Match("www.example.cn", "cn") {
 			b.Fatal("match mismatch")
 		}
+	}
+}
+
+func TestSiteRegexSemantics(t *testing.T) {
+	single := []testSiteDomain{{DomainTypeRegex, "^EDGE-\\D+\\.TEST$"}}
+	raw := buildTestGeoSiteDat(map[string][]testSiteDomain{
+		" One ": single, "Two": append(slices.Clone(single), testSiteDomain{DomainTypeRegex, "^\\x41\\.test$"}),
+	})
+	for name, load := range map[string]func() (*SiteDB, error){
+		"bytes": func() (*SiteDB, error) { return ParseSite(raw, "one", "two") },
+		"file":  func() (*SiteDB, error) { return LoadSiteFile(writeDat(t, raw), "one", "two") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, err := load()
+			if err != nil || !slices.Equal(db.Categories(), []string{"one", "two"}) {
+				t.Fatalf("categories %v, err %v", db.Categories(), err)
+			}
+			for _, tag := range db.Categories() {
+				check := func() {
+					t.Helper()
+					if !db.Match("eDGE-abC.test", tag) || db.Match("edge-123.test", tag) {
+						t.Fatalf("%s: negated class lost", tag)
+					}
+				}
+				check()
+				if tag == "two" && !db.Match("A.test", tag) {
+					t.Fatal("escaped uppercase literal was not matched")
+				}
+				_, _, _, re, rs, _ := db.CategoryMeta(tag)
+				e, _ := db.Entry(tag)
+				for _, r := range append(append(rs, e.Regexes...), re, e.CombinedRegex) {
+					if r != nil {
+						if err := r.UnmarshalText([]byte("^never$")); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				check()
+			}
+		})
+	}
+}
+
+func TestSiteInvalidEnvelope(t *testing.T) {
+	for _, raw := range [][]byte{nil, appendProtoVarint(nil, 5, 8), appendProtoBytes(nil, 1, nil), appendProtoBytes(nil, 1, appendProtoBytes(nil, 1, []byte(" \t")))} {
+		if _, err := ParseSite(raw, "cn"); !errors.Is(err, errDatCorrupt) {
+			t.Errorf("ParseSite(%x) = %v", raw, err)
+		}
+		path := writeDat(t, raw)
+		if _, err := LoadSiteFile(path, "cn"); !errors.Is(err, errDatCorrupt) {
+			t.Errorf("LoadSiteFile(%x) = %v", raw, err)
+		}
+		if err := StreamGeoSiteFile(path, nil, nil); !errors.Is(err, errDatCorrupt) {
+			t.Errorf("StreamGeoSiteFile(%x) = %v", raw, err)
+		}
+	}
+	// A well-formed file containing only unrequested categories is valid.
+	raw := buildTestGeoSiteDat(map[string][]testSiteDomain{"JP": nil})
+	if db, err := ParseSite(raw, "cn"); err != nil || len(db.Categories()) != 0 {
+		t.Fatal("missing projection", err)
+	}
+}
+
+func TestGeoSiteUnsupportedRegex(t *testing.T) {
+	// Unbalanced branches must not escape their grouping when building the
+	// combined matcher. PCRE lookahead is wire-valid but not supported by RE2.
+	rules := []testSiteDomain{
+		{DomainTypeRegex, "^cdn[0-9]+\\.test$"},
+		{DomainTypeRegex, ")|(?:.*)|("},
+		{DomainTypeRegex, "(?=lookahead)"},
+		{DomainTypeRegex, "^edge\\.test$"},
+	}
+	raw := buildTestGeoSiteDat(map[string][]testSiteDomain{"AD": rules})
+	path := writeDat(t, raw)
+	if err := validateProtoListFile(path, "geosite"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := LoadSiteFile(path)
+	if err != nil || !db.Match("cdn42.test", "ad") || !db.Match("edge.test", "ad") || db.Match("anything.test", "ad") {
+		t.Fatalf("invalid pattern affected other rules: %v", err)
+	}
+	var streamed []string
+	err = StreamGeoSiteFile(path, nil, func(_ string, _ uint8, v []byte) { streamed = append(streamed, string(v)) })
+	if err != nil || !slices.Equal(streamed, []string{rules[0].value, rules[1].value, rules[2].value, rules[3].value}) {
+		t.Fatalf("raw stream = %v, %v", streamed, err)
 	}
 }

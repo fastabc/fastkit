@@ -1,9 +1,7 @@
 package geo
 
 import (
-	"fmt"
-	"net/url"
-	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -178,17 +176,18 @@ func PresetURLs(source string, now time.Time) []string {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	switch strings.ToLower(strings.TrimSpace(source)) {
-	case SourceDBIPCityLite:
-		utc := now.UTC()
-		cur := fmt.Sprintf("https://download.db-ip.com/free/dbip-city-lite-%s.mmdb.gz", utc.Format("2006-01"))
-		prev := fmt.Sprintf("https://download.db-ip.com/free/dbip-city-lite-%s.mmdb.gz", utc.AddDate(0, -1, 0).Format("2006-01"))
-		return []string{cur, prev}
-	case SourceDBIPASNLite:
-		utc := now.UTC()
-		cur := fmt.Sprintf("https://download.db-ip.com/free/dbip-asn-lite-%s.mmdb.gz", utc.Format("2006-01"))
-		prev := fmt.Sprintf("https://download.db-ip.com/free/dbip-asn-lite-%s.mmdb.gz", utc.AddDate(0, -1, 0).Format("2006-01"))
-		return []string{cur, prev}
+	source = strings.ToLower(strings.TrimSpace(source))
+	switch source {
+	case SourceDBIPCityLite, SourceDBIPASNLite:
+		// Subtract from the first of the month. March 31 minus one month
+		// otherwise normalizes back into March.
+		year, month, _ := now.UTC().Date()
+		current := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
+		base := "https://download.db-ip.com/free/" + source + "-"
+		return []string{
+			base + current.Format("2006-01") + ".mmdb.gz",
+			base + current.AddDate(0, -1, 0).Format("2006-01") + ".mmdb.gz",
+		}
 	case SourceMaxMindCity:
 		return []string{"https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz"}
 	case SourceMaxMindCountry:
@@ -235,17 +234,16 @@ func DetectDatEdition(configuredURL string) string {
 	if raw == "" {
 		return EditionLite
 	}
-	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "loyalsoldier/v2ray-rules-dat") {
+	switch {
+	case slices.Contains(DefaultLoyalsoldierGeoIPURLs, raw), slices.Contains(DefaultLoyalsoldierGeoSiteURLs, raw):
 		return EditionLoyalsoldier
-	}
-	if strings.Contains(lower, "metacubex/meta-rules-dat") {
-		if strings.Contains(lower, "-lite") {
-			return EditionLite
-		}
+	case slices.Contains(DefaultMetaCubeXGeoIPLiteURLs, raw), slices.Contains(DefaultMetaCubeXGeoSiteLiteURLs, raw):
+		return EditionLite
+	case slices.Contains(DefaultMetaCubeXGeoIPFullURLs, raw), slices.Contains(DefaultMetaCubeXGeoSiteFullURLs, raw):
 		return EditionFull
+	default:
+		return EditionCustom
 	}
-	return EditionCustom
 }
 
 // PresetGeoIPDatURLs returns ordered same-edition GeoIP.dat download mirrors.
@@ -276,47 +274,27 @@ func presetDatURLs(edition, customURL string, lite, full, loyal []string) []stri
 
 // ResolveGeoIPDatURLs builds a fallback chain matched to configuredURL's edition.
 func ResolveGeoIPDatURLs(configuredURL string) []string {
-	return resolveDatMirrorChain(configuredURL, "geoip-lite.dat", "geoip.dat", DefaultMetaCubeXGeoIPLiteURLs, DefaultMetaCubeXGeoIPFullURLs, DefaultLoyalsoldierGeoIPURLs)
+	return resolveDatMirrorChain(configuredURL, DefaultMetaCubeXGeoIPLiteURLs, DefaultMetaCubeXGeoIPFullURLs, DefaultLoyalsoldierGeoIPURLs)
 }
 
 // ResolveGeoSiteDatURLs builds a fallback chain matched to configuredURL's edition.
 func ResolveGeoSiteDatURLs(configuredURL string) []string {
-	return resolveDatMirrorChain(configuredURL, "geosite-lite.dat", "geosite.dat", DefaultMetaCubeXGeoSiteLiteURLs, DefaultMetaCubeXGeoSiteFullURLs, DefaultLoyalsoldierGeoSiteURLs)
+	return resolveDatMirrorChain(configuredURL, DefaultMetaCubeXGeoSiteLiteURLs, DefaultMetaCubeXGeoSiteFullURLs, DefaultLoyalsoldierGeoSiteURLs)
 }
 
-func resolveDatMirrorChain(configuredURL, liteName, fullName string, liteMirrors, fullMirrors, loyalMirrors []string) []string {
+func resolveDatMirrorChain(configuredURL string, liteMirrors, fullMirrors, loyalMirrors []string) []string {
 	raw := strings.TrimSpace(configuredURL)
 	if raw == "" {
 		return append([]string(nil), liteMirrors...)
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return []string{raw}
+	// Custom, signed and revision-pinned sources must not silently switch
+	// publishers or versions just because their basename is geoip.dat.
+	for _, mirrors := range [][]string{liteMirrors, fullMirrors, loyalMirrors} {
+		if slices.Contains(mirrors, raw) {
+			return appendUniqueURLs(raw, mirrors)
+		}
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return []string{raw}
-	}
-	base := strings.ToLower(path.Base(u.Path))
-	lower := strings.ToLower(raw)
-	if strings.Contains(lower, "loyalsoldier/v2ray-rules-dat") && base == fullName {
-		return appendUniqueURLs(raw, loyalMirrors)
-	}
-	isKnown := strings.Contains(lower, "meta-rules-dat") ||
-		strings.HasSuffix(host, "jsdelivr.net") ||
-		host == "github.com" ||
-		host == "raw.githubusercontent.com"
-	if !isKnown {
-		return []string{raw}
-	}
-	switch {
-	case base == liteName || strings.Contains(base, "-lite"):
-		return appendUniqueURLs(raw, liteMirrors)
-	case base == fullName:
-		return appendUniqueURLs(raw, fullMirrors)
-	default:
-		return []string{raw}
-	}
+	return []string{raw}
 }
 
 func appendUniqueURLs(primary string, mirrors []string) []string {

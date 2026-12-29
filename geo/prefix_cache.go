@@ -17,9 +17,12 @@ const prefixCacheTTL = 30 * time.Second
 
 type prefixCacheEntry struct {
 	expiresAt time.Time
-	modTime   time.Time
-	size      int64
+	stamp     fileStamp
 	prefixes  []netip.Prefix
+}
+
+func (e prefixCacheEntry) matches(stamp fileStamp, now time.Time) bool {
+	return now.Before(e.expiresAt) && e.stamp.matches(stamp)
 }
 
 var prefixCache = struct {
@@ -57,43 +60,39 @@ func CountryPrefixes(path, countryCode string) ([]netip.Prefix, error) {
 	}
 	cacheKey := cleanPath + "\x00" + code
 
-	info, err := os.Stat(cleanPath)
+	stamp, err := statFileStamp(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("geo: stat %s: %w", path, err)
 	}
-	mtime, size := info.ModTime(), info.Size()
 	now := time.Now()
 
 	prefixCache.mu.RLock()
-	if entry, ok := prefixCache.entries[cacheKey]; ok && entry.modTime.Equal(mtime) && entry.size == size && now.Before(entry.expiresAt) {
-		out := slices.Clone(entry.prefixes)
+	if entry, ok := prefixCache.entries[cacheKey]; ok && entry.matches(stamp, now) {
 		prefixCache.mu.RUnlock()
-		return out, nil
+		return slices.Clone(entry.prefixes), nil
 	}
 	prefixCache.mu.RUnlock()
 
 	prefixCache.mu.Lock()
 	defer prefixCache.mu.Unlock()
 
-	fi, err := os.Stat(cleanPath)
+	f, fi, err := openRegularFile(cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("geo: stat %s: %w", path, err)
+		return nil, fmt.Errorf("geo: open %s: %w", path, err)
 	}
-	mtime, size = fi.ModTime(), fi.Size()
+	defer func() { _ = f.Close() }()
+	stamp = fileStamp{info: fi}
 	now = time.Now()
 
-	if entry, ok := prefixCache.entries[cacheKey]; ok && entry.modTime.Equal(mtime) && entry.size == size && now.Before(entry.expiresAt) {
+	if entry, ok := prefixCache.entries[cacheKey]; ok && entry.matches(stamp, now) {
 		return slices.Clone(entry.prefixes), nil
 	}
 
-	var rawPfxs []netip.Prefix
-	wanted := map[string]struct{}{code: {}}
-	if err := StreamGeoIPFile(cleanPath, wanted, func(_ string, pfx netip.Prefix) {
-		rawPfxs = append(rawPfxs, pfx)
-	}); err != nil {
+	groups, err := loadGeoIPPrefixesOpen(f, fi.Size(), map[string]struct{}{code: {}})
+	if err != nil {
 		return nil, fmt.Errorf("geo: stream %s: %w", path, err)
 	}
-	pfxs := netx.CoalescePrefixes(rawPfxs)
+	pfxs := groups[code]
 
 	for k, v := range prefixCache.entries {
 		if now.After(v.expiresAt) {
@@ -102,9 +101,57 @@ func CountryPrefixes(path, countryCode string) ([]netip.Prefix, error) {
 	}
 	prefixCache.entries[cacheKey] = prefixCacheEntry{
 		expiresAt: now.Add(prefixCacheTTL),
-		modTime:   mtime,
-		size:      size,
+		stamp:     stamp,
 		prefixes:  pfxs,
 	}
 	return slices.Clone(pfxs), nil
+}
+
+// LoadGeoIPPrefixes reads selected GeoIP.dat groups in one pass and returns
+// coalesced CIDRs keyed by uppercase code. With no nonempty codes it loads all
+// groups. Missing codes are absent. The caller owns the map and slices.
+// This path builds no lookup tables and does not populate the prefix cache.
+func LoadGeoIPPrefixes(path string, wantedCodes ...string) (map[string][]netip.Prefix, error) {
+	f, info, err := openRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return loadGeoIPPrefixesOpen(f, info.Size(), normalizeWantedSet(wantedCodes))
+}
+
+// Cache metadata and parsed prefixes must come from the same descriptor.
+func loadGeoIPPrefixesOpen(f *os.File, size int64, wanted map[string]struct{}) (map[string][]netip.Prefix, error) {
+	if size > DefaultMaxBytes {
+		return nil, fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrSizeLimit, f.Name(), size, DefaultMaxBytes)
+	}
+	groups := make(map[string][]netip.Prefix, len(wanted))
+	n, err := streamDatOpenFile(f, size, wanted, func(code string, entry []byte) error {
+		if code == "" {
+			return fmt.Errorf("%w: empty country_code", errDatCorrupt)
+		}
+		prefixes := groups[code]
+		if err := dispatchGeoIPEntry(code, entry, func(_ string, pfx netip.Prefix) {
+			// A typical IPv4 record uses 10 bytes. Cap the initial reservation
+			// and only allocate when we actually encounter a prefix.
+			if prefixes == nil {
+				prefixes = make([]netip.Prefix, 0, min(len(entry)/10, 64<<10))
+			}
+			prefixes = append(prefixes, pfx)
+		}); err != nil {
+			return err
+		}
+		groups[code] = prefixes
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("%w: no entries found", errDatCorrupt)
+	}
+	for code, prefixes := range groups {
+		groups[code] = netx.CoalescePrefixes(prefixes)
+	}
+	return groups, nil
 }

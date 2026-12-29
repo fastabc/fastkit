@@ -85,6 +85,8 @@ for a pin with neither an archive checksum nor a local tag is not release eviden
 `github.com/gaissmai/bart`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/bbolt`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
+The Geo fixture imports only `geo`, so its only direct consumer requirement is the Geo module.
+Geo itself requires the root SDK; this library dependency is distinct from the external consumer’s direct imports.
 Use this single repository policy for new releases; historical policy snapshots remain in their immutable Git tags.
 
 FastKit uses **staged** releases (root SDK first, optional submodules
@@ -111,7 +113,7 @@ a baseline explicitly. Use `API_PREFETCH=1` when the dependency cache needs
 warming, or provide the verified pinned binary via `FASTRELEASE_APIDIFF`.
 
 ```sh
-make api-check BASE=v0.3.5 API_VERSION=v0.3.6 API_TARGET=. API_PREFETCH=1
+make api-check BASE=v0.3.6 API_VERSION=v0.3.7 API_TARGET=. API_PREFETCH=1
 ```
 
 A breaking change fails the patch gate. FastRelease reads committed source.

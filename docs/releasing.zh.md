@@ -1,21 +1,19 @@
 # FastKit 发版验收
 
-[English](releasing.md) · [工具说明](../tools/README.md) · [模块策略](../tools/release-policy.json) · [候选变更](../CHANGELOG.md)
+[English](releasing.md) · [工具说明](../tools/README.md) · [模块策略](../tools/release-policy.json) · [变更记录](../CHANGELOG.md)
 
-根 SDK 候选为 **v0.3.6**，比较基线为已发布的 v0.3.5。仅发布 Go 模块，无 CLI、容器镜像或二进制制品。[CI 工作流](../.github/workflows/ci.yml) 负责验证，每个标签和 Release 分别授权。
+FastKit 仅发布 Go SDK，没有 CLI、容器镜像或二进制制品。[CI](../.github/workflows/ci.yml) 只验收，不发版。v0.3.7 有三个发布目标，不是所有模块统一打标签：
 
-| 模块 | Go 下限 | 交付顺序 |
+| 模块 | Go 下限 | 目标与基线 |
 | --- | --- | --- |
-| 根模块 | 1.25.0 | 先验收 `v0.3.6`。维持零外部依赖，沿用现有磁盘格式。 |
-| `objstore/bbolt` | 1.26.0 | 根版本可真实消费后，再单独验收 `objstore/bbolt/v0.3.6`。提交顺序、订阅和物理只读修复随驱动交付。 |
-| `automem/sysprobe` | 1.26.0 | 可继续使用 v0.3.5，显式选择新版根模块获取采样修复。新增 Linux 读取测试。 |
-| `objstore/etcd` | 1.26.0 | 可继续使用 v0.3.5，保留服务端版本和租约行为。 |
-
-从 v0.3.5 之前迁移时，围栏错误由 `ErrNotFenced`、`IsNotFenced` 改为 `ErrFenceRejected`、`IsFenceRejected`。围栏拒绝也匹配 `ErrConflict`，应优先识别并停止重试。etcd 适配器 v0.3.4 仍使用旧符号。
+| 根模块 | 1.25.0 | `v0.3.7`，比较已推送、不可变的 `v0.3.6`。保持零外部依赖。 |
+| `geo` | 1.26.0 | 首个标签 `geo/v0.3.7`；无历史公开 API 基线。 |
+| `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7` 对比 `objstore/bbolt/v0.3.5`；驱动未发 v0.3.6。 |
+| `automem/sysprobe`、`objstore/etcd` | 1.26.0 | 保留各自的 v0.3.5 标签和现有根依赖。 |
 
 ## 冻结前
 
-一次核对两份 README、变更记录、发版说明、策略、清单和校验和。三个可选模块暂时保留已发布的根 v0.3.5。将 GO125、GO126 分别设为 Go 1.25.0、1.26.0 可执行文件的绝对路径。PATH 使用项目工具链和本机 etcd。交叉构建仅编译生产与测试代码，原生 Linux、macOS、Windows CI 需核对最终签名提交。
+将 `GO125`、`GO126` 设为精确下限版本的可执行文件。PATH 使用项目工具链、etcd 和 FastRelease v0.1.5。冻结前核对两份 README、变更记录、策略、清单及校验和。正式根模块可验收前，可选模块维持公开的根依赖，不提前写入未来版本的校验和。
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local
@@ -23,46 +21,57 @@ unset FASTKIT_ETCD_ENDPOINTS
 make GO="$GO125" test-root
 make GO="$GO126" test-submodules
 FASTKIT_ROOT_MODE=pinned make GO="$GO126" test-submodules
-make test-all check-platforms check tools-check lint bench-guard bench
-make vulnerabilities
+make test-all check-platforms check tools-check lint bench-guard vulnerabilities
 ```
 
-如需宣称性能提升，在同机、相同输入下至少采集十组对照样本。`make bench` 仅覆盖根模块，不会进入 bbolt。以下命令按驱动声明的根版本执行，分阶段更新根依赖后再跑一次：
+`make bench` 只覆盖根模块。Geo 与 FastWAN 须在同机、同 Go 版本下使用相同的文件内容、筛选条件、命中/未命中样本和大小写分布。分开比较载入、稳态查询及前缀缓存冷/热路径，每项至少十个样本，记录 `ns/op`、`B/op`、`allocs/op`、数据版本及 Go 版本。只跑下方 FastKit 的基准不能证明已追平 FastWAN。
 
 ```sh
+"$GO126" -C geo test -mod=readonly -run '^$' -bench . -benchmem -count=10 .
 "$GO126" -C objstore/bbolt test -mod=readonly -run '^$' -bench 'Benchmark(LiveLeases|ConcurrentPut|WatchHub)$' -benchmem -count=10 .
 ```
 
-## 根模块冻结与发布
+## 1. 根 SDK
 
-FastRelease v0.1.5 读取已提交源码。冻结后核对工作区、签名、远端标签空位和精确 SHA 的 CI。显式指定历史版本，默认 `BASE=none` 会跳过比较。根模块候选无需外部预取证据，历史 API 比较可单独预取。
-
-```sh
-make api-check BASE=v0.3.5 API_VERSION=v0.3.6 API_TARGET=. API_PREFETCH=1
-make fastrelease-plan fastrelease-status FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6
-GOPROXY=off make GO="$GO125" release-check FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6 RELEASE_CHECK=1
-# 仅在获授权的根标签发布后执行
-make GO="$GO125" fastrelease-verify FASTRELEASE_TARGET=. VERSION=v0.3.6
-```
-
-核对标签实际提交、公共代理、SumDB 和直连来源校验和。独立消费者通过并获授权后创建根 SDK Release，标题仅为 **v0.3.6**。只有 CLI Release 使用 `(CLI)` 后缀，本仓没有 CLI。已有标签不可移动。源码测试、状态预览与离线候选都不能证明已发布。
-
-## 独立驱动
-
-根版本验收后，仅在获授权的适配器内更新根依赖和真实校验和。使用已发布归档，保持分阶段策略，无需同提交校验和准备。源码联测不能替代正式驱动验收：新根依赖必须在无工作区、无本地替换的条件下通过测试。冻结新的签名提交，复核该 SHA 的 CI 和版本空位。以下以 bbolt 为例，先用项目工具链对比 API，再用可选模块最低版本验收。
+FastRelease 使用已提交源码。核对工作区干净、候选签名、远端标签空位、精确 SHA 的 CI 及独立消费者结果。`BASE=none` 只是跳过，不等于 API 验收通过。
 
 ```sh
-make api-check BASE=v0.3.5 API_TARGET=objstore/bbolt API_VERSION=v0.3.6 API_PREFETCH=1
-export FASTKIT_ROOT_MODE=pinned GO="$GO126"
-export FASTRELEASE_TARGET=objstore/bbolt FASTRELEASE_VERSION=v0.3.6
-make test-submodules fastrelease-plan fastrelease-status
-export FASTRELEASE_EVIDENCE="$(mktemp -d)/bbolt.json"
-make fastrelease-prefetch
-# 从可信预取报告导出 FASTRELEASE_EVIDENCE_SHA256
-: "${FASTRELEASE_EVIDENCE_SHA256:?trusted digest required}"
-GOPROXY=off make release-check RELEASE_CHECK=1
-# 仅在获授权的驱动标签发布后执行
-make fastrelease-verify FASTRELEASE_TAG=objstore/bbolt/v0.3.6
+make api-check BASE=v0.3.6 API_VERSION=v0.3.7 API_TARGET=. API_PREFETCH=1
+make fastrelease-plan fastrelease-status FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7
+GOPROXY=off make GO="$GO125" release-check FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-逐模块保存预取摘要、标签、实际提交、CI 和独立消费结果。归档校验和不符时停止发布。可选模块默认只打对应目录标签，下游升级另行实施。
+推送获授权的根签名标签后，运行 `make GO="$GO125" fastrelease-verify FASTRELEASE_TARGET=. VERSION=v0.3.7`，核对标签实际 SHA、公共代理、SumDB 和直连来源校验和。不得移动 v0.3.6 或任何已有标签，也不因代理延迟关闭校验和。
+
+## 2. Geo 与 bbolt SDK
+
+根模块公开验证通过后，**仅在这两个模块**固定真实根 v0.3.7 及其校验和，生成新的签名提交，核查该 SHA 的 CI。源码联测或本地替换不能替代正式依赖的验收。Geo 首发建立 API 基线：必须通过严格依赖检查、编译与 race 测试，且独立消费者要跑 GeoIP/GeoSite 的命中与未命中测试。不能虚构老版本或把跳过的比较算作兼容。bbolt 历史 API 用项目 Go 比较，候选消费者使用模块最低 Go 版本。
+
+```sh
+make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET=objstore/bbolt API_PREFETCH=1
+export GO="$GO126" FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.3.7
+make test-submodules
+evidence_dir="$(mktemp -d)"
+for sdk in geo objstore/bbolt; do
+    export FASTRELEASE_TARGET="$sdk" FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
+    make fastrelease-plan fastrelease-status
+    receipt="$evidence_dir/${sdk##*/}.receipt.json"
+    make -s fastrelease-prefetch > "$receipt" || exit 1
+    FASTRELEASE_EVIDENCE_SHA256="$(jq -er '.evidence_sha256' "$receipt")" || exit 1
+    export FASTRELEASE_EVIDENCE_SHA256
+    GOPROXY=off make release-check RELEASE_CHECK=1 || exit 1
+done
+```
+
+获授权并分别推送签名标签之后，再逐个验证真实消费者：
+
+```sh
+for sdk in geo objstore/bbolt; do
+    export FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
+    FASTRELEASE_EVIDENCE_SHA256="$(jq -er '.evidence_sha256' "$evidence_dir/${sdk##*/}.receipt.json")" || exit 1
+    export FASTRELEASE_EVIDENCE_SHA256
+    make GO="$GO126" fastrelease-verify FASTRELEASE_TAG="$sdk/v0.3.7" || exit 1
+done
+```
+
+逐模块保留标签、实际提交 SHA、CI、预取摘要和消费结果。GitHub Release 标题仅为 **v0.3.7**，仅列已验收模块，无 CLI 资产。已有驱动标签和历史 Release 保持不变。

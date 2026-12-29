@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -89,9 +88,10 @@ type Metadata struct {
 }
 
 type openOptions struct {
-	format      Format
-	wantedCodes map[string]struct{}
-	maxBytes    int64
+	format         Format
+	wantedCodes    map[string]struct{}
+	maxBytes       int64
+	membershipOnly bool
 }
 
 // OpenOption configures OpenBytes and OpenFile.
@@ -111,6 +111,13 @@ func WithWantedCodes(codes ...string) OpenOption {
 	return func(o *openOptions) {
 		o.wantedCodes = normalizeWantedSet(codes)
 	}
+}
+
+// WithMembershipOnly skips the GeoIP.dat country lookup index for hosts
+// that only use MatchCode, Codes, or Prefixes. LookupCountry and
+// LookupLocation then return empty results. It has no effect on MMDB.
+func WithMembershipOnly() OpenOption {
+	return func(o *openOptions) { o.membershipOnly = true }
 }
 
 // WithMaxBytes overrides the maximum file or payload size (defaults to 256 MiB).
@@ -193,7 +200,7 @@ func DetectFormat(data []byte) Format {
 	if hasMMDBMarker(data) {
 		return FormatMMDB
 	}
-	if looksLikeGeoIPDat(data) {
+	if looksLikeGeoIPDat(data, int64(len(data))) {
 		return FormatGeoIPDat
 	}
 	return ""
@@ -231,7 +238,7 @@ func OpenBytes(data []byte, opts ...OpenOption) (*DB, error) {
 		meta.LoadedAt = time.Now().UTC()
 		return &DB{meta: meta, mmdb: r}, nil
 	case FormatGeoIPDat:
-		r, meta, err := parseGeoIPDatBytes(data, cfg.wantedCodes)
+		r, meta, err := parseGeoIPDatBytes(data, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -247,74 +254,118 @@ func OpenBytes(data []byte, opts ...OpenOption) (*DB, error) {
 // it streams sequentially and skips unwanted tags via Seek when WithWantedCodes
 // is provided.
 func OpenFile(path string, opts ...OpenOption) (*DB, error) {
+	db, _, err := openFileWithStamp(path, opts...)
+	return db, err
+}
+
+func openFileWithStamp(path string, opts ...OpenOption) (*DB, fileStamp, error) {
 	cfg := resolveOpenOptions(opts)
 	p := strings.TrimSpace(path)
 	if p == "" {
-		return nil, errors.New("geoip: empty database path")
+		return nil, fileStamp{}, errors.New("geoip: empty database path")
 	}
 
-	f, err := os.Open(p)
+	f, info, err := openRegularFile(p)
 	if err != nil {
-		return nil, err
+		return nil, fileStamp{}, err
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("geoip: %q is not a regular file", p)
-	}
+	defer func() { _ = f.Close() }()
 	size := info.Size()
 	if size <= 0 {
-		return nil, fmt.Errorf("%w: empty file %q", ErrUnsupportedFormat, p)
+		return nil, fileStamp{}, fmt.Errorf("%w: empty file %q", ErrUnsupportedFormat, p)
 	}
 	if size > cfg.maxBytes {
-		return nil, fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrSizeLimit, p, size, cfg.maxBytes)
+		return nil, fileStamp{}, fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrSizeLimit, p, size, cfg.maxBytes)
 	}
 
 	format := cfg.format
 	if format == FormatAuto {
 		format, err = detectFileFormat(f, size)
 		if err != nil {
-			return nil, err
+			return nil, fileStamp{}, err
 		}
 	}
 
 	switch format {
 	case FormatMMDB:
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			return nil, fileStamp{}, err
 		}
-		data, err := io.ReadAll(io.LimitReader(f, cfg.maxBytes+1))
+		data, err := readMMDBSnapshot(f, size, cfg.maxBytes)
 		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > cfg.maxBytes {
-			return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrSizeLimit, p, cfg.maxBytes)
+			return nil, fileStamp{}, fmt.Errorf("geoip: read %q: %w", p, err)
 		}
 		r, meta, err := parseMMDB(data)
 		if err != nil {
-			return nil, err
+			return nil, fileStamp{}, err
 		}
 		meta.ByteSize = len(data)
 		meta.LoadedAt = time.Now().UTC()
-		return &DB{meta: meta, mmdb: r}, nil
+		return &DB{meta: meta, mmdb: r}, fileStamp{info: info}, nil
 	case FormatGeoIPDat:
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			return nil, fileStamp{}, err
 		}
-		r, meta, err := openGeoIPDatFile(f, size, cfg.wantedCodes)
+		r, meta, err := openGeoIPDatFile(f, size, cfg)
 		if err != nil {
-			return nil, err
+			return nil, fileStamp{}, err
 		}
 		meta.ByteSize = int(size)
 		meta.LoadedAt = time.Now().UTC()
-		return &DB{meta: meta, dat: r}, nil
+		return &DB{meta: meta, dat: r}, fileStamp{info: info}, nil
 	default:
-		return nil, fmt.Errorf("%w: %q", ErrUnsupportedFormat, cfg.format)
+		return nil, fileStamp{}, fmt.Errorf("%w: %q", ErrUnsupportedFormat, cfg.format)
 	}
+}
+
+// openRegularFile avoids opening static special files, such as a named
+// pipe that can block in open, and rechecks the opened descriptor.
+func openRegularFile(path string) (*os.File, os.FileInfo, error) {
+	pathInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !pathInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("geo: %q is not a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("geo: %q is not a regular file", path)
+	}
+	return f, info, nil
+}
+
+// readMMDBSnapshot allocates exactly the descriptor's observed size rather
+// than io.ReadAll's growing buffers. Reject a concurrently resized file;
+// callers can retry and keep their last known good database meanwhile.
+func readMMDBSnapshot(r io.Reader, size, maxBytes int64) ([]byte, error) {
+	if size < 0 || size > maxBytes || uint64(size) > uint64(^uint(0)>>1) {
+		return nil, ErrSizeLimit
+	}
+	data := make([]byte, int(size))
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		if size == maxBytes {
+			return nil, ErrSizeLimit
+		}
+		return nil, errors.New("database grew while reading")
+	}
+	return data, nil
 }
 
 func detectFileFormat(f *os.File, size int64) (Format, error) {
@@ -337,7 +388,7 @@ func detectFileFormat(f *os.File, size int64) (Format, error) {
 	if _, err := io.ReadFull(f, head); err != nil {
 		return "", err
 	}
-	if looksLikeGeoIPDat(head) {
+	if looksLikeGeoIPDat(head, size) {
 		return FormatGeoIPDat, nil
 	}
 	return "", ErrUnsupportedFormat
@@ -390,18 +441,13 @@ func (d *DB) MatchCode(addr netip.Addr, code string) bool {
 	if d == nil || !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
-	tag := strings.ToUpper(strings.TrimSpace(code))
-	if tag == "" {
-		return false
-	}
 	addr = addr.Unmap()
 	if d.dat != nil {
-		return d.dat.matchCode(addr, tag)
+		tbl := d.dat.tableFor(code)
+		return tbl != nil && tbl.Contains(addr)
 	}
-	if d.mmdb != nil {
-		return d.mmdb.lookupCountry(addr) == tag
-	}
-	return false
+	tag := strings.ToUpper(strings.TrimSpace(code))
+	return tag != "" && d.mmdb != nil && d.mmdb.lookupCountry(addr) == tag
 }
 
 // Prefixes enumerates all loaded CIDRs for code directly from bart.Table on
@@ -411,7 +457,7 @@ func (d *DB) Prefixes(code string) []netip.Prefix {
 	if d == nil || d.dat == nil {
 		return nil
 	}
-	return d.dat.prefixes(strings.ToUpper(strings.TrimSpace(code)))
+	return d.dat.prefixes(code)
 }
 
 // Codes returns sorted uppercase tags loaded in a GeoIP.dat database, or nil for MMDB.
@@ -451,6 +497,7 @@ func ParseGeoIP(data []byte, wantedCodes ...string) (*DB, error) {
 
 // ParseClientIP parses a raw client IP, X-Forwarded-For list entry, host:port,
 // bracketed IPv6 address, zoned address, or CIDR prefix into an unmapped Addr.
+// This is a geolocation input parser, not a trusted-proxy or authorization check.
 func ParseClientIP(raw string) (netip.Addr, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -462,22 +509,22 @@ func ParseClientIP(raw string) (netip.Addr, bool) {
 	if pfx, err := netip.ParsePrefix(s); err == nil {
 		return pfx.Addr().Unmap(), true
 	}
-	if host, _, err := net.SplitHostPort(s); err == nil {
-		s = host
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().WithZone("").Unmap(), true
 	}
-	s = strings.Trim(s, "[]")
-	if zone := strings.IndexByte(s, '%'); zone >= 0 {
-		s = s[:zone]
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
 		return netip.Addr{}, false
 	}
-	return addr.Unmap(), true
+	return addr.WithZone("").Unmap(), true
 }
 
 // IsNonPublicAddr reports whether addr is non-routable, private, loopback,
 // link-local, multicast, CGNAT, documentation, or reserved space.
+// It is a geolocation filter, not a network destination authorization policy.
 func IsNonPublicAddr(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.Zone() != "" {
 		return true

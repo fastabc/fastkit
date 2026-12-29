@@ -1,22 +1,24 @@
 package geo
 
 import (
+	"bytes"
+	"math"
 	"net/netip"
 	"strings"
 )
 
-func (r *mmdbReader) readLocalizedName(off, depth int) string {
-	var en, zhCN, zh, firstKey, firstVal string
-	_, err := r.readMapIter(off, depth, func(lang string, valOff int) error {
-		val, _, verr := r.readStringAt(valOff, depth+1)
+func (r *mmdbReader) readLocalizedName(off, depth int) (string, int) {
+	var en, zhCN, zh, firstKey, firstVal []byte
+	next, err := r.readMapIter(off, depth, func(lang []byte, valOff int) (int, error) {
+		val, n, verr := r.stringBytes(valOff, depth+1)
 		if verr != nil {
-			return nil
+			return 0, verr
 		}
-		val = strings.TrimSpace(val)
-		if val == "" {
-			return nil
+		val = bytes.TrimSpace(val)
+		if len(val) == 0 {
+			return n, nil
 		}
-		switch lang {
+		switch string(lang) {
 		case "en":
 			en = val
 		case "zh-CN":
@@ -24,36 +26,44 @@ func (r *mmdbReader) readLocalizedName(off, depth int) string {
 		case "zh":
 			zh = val
 		}
-		if firstKey == "" || lang < firstKey {
+		if len(firstKey) == 0 || bytes.Compare(lang, firstKey) < 0 {
 			firstKey = lang
 			firstVal = val
 		}
-		return nil
+		return n, nil
 	})
 	if err != nil {
-		return ""
+		return "", next
 	}
-	for _, pick := range []string{en, zhCN, zh, firstVal} {
-		if pick != "" {
-			return pick
+	for _, pick := range [][]byte{en, zhCN, zh, firstVal} {
+		if len(pick) != 0 {
+			return string(pick), next
 		}
 	}
-	return ""
+	return "", next
 }
 
-func (r *mmdbReader) readEntity(off, depth int) (iso, name string) {
-	_, _ = r.readMapIter(off, depth, func(key string, valOff int) error {
-		switch key {
+func (r *mmdbReader) readEntity(off, depth int, withName bool) (iso []byte, name string, next int) {
+	next, err := r.readMapIter(off, depth, func(key []byte, valOff int) (int, error) {
+		switch string(key) {
 		case "iso_code":
-			if v, _, err := r.readStringAt(valOff, depth+1); err == nil {
-				iso = strings.TrimSpace(v)
+			if v, n, err := r.stringBytes(valOff, depth+1); err == nil {
+				iso = bytes.TrimSpace(v)
+				return n, nil
 			}
 		case "names":
-			name = r.readLocalizedName(valOff, depth+1)
+			if withName {
+				var n int
+				name, n = r.readLocalizedName(valOff, depth+1)
+				return n, nil
+			}
 		}
-		return nil
+		return 0, nil
 	})
-	return iso, name
+	if err != nil {
+		return nil, "", 0
+	}
+	return iso, name, next
 }
 
 func (r *mmdbReader) lookupLocation(addr netip.Addr) Location {
@@ -63,52 +73,61 @@ func (r *mmdbReader) lookupLocation(addr netip.Addr) Location {
 	}
 	var loc Location
 	var regISO, regName, flatCC, flatCountry, flatRegion, flatCity string
-	_, err := r.readMapIter(off, 0, func(key string, valOff int) error {
-		switch key {
+	_, err := r.readMapIter(off, 0, func(key []byte, valOff int) (int, error) {
+		switch string(key) {
 		case "country":
-			iso, name := r.readEntity(valOff, 1)
-			loc.CountryCode = strings.ToUpper(iso)
+			iso, name, n := r.readEntity(valOff, 1, true)
+			loc.CountryCode = strings.ToUpper(string(iso))
 			loc.Country = name
+			return n, nil
 		case "registered_country":
-			iso, name := r.readEntity(valOff, 1)
-			regISO = strings.ToUpper(iso)
+			iso, name, n := r.readEntity(valOff, 1, true)
+			regISO = strings.ToUpper(string(iso))
 			regName = name
+			return n, nil
 		case "subdivisions":
 			typ, size, payload, _, _, err := r.deref(valOff, 1)
 			if err == nil && typ == mmdbTypeArray && size > 0 {
-				iso, name := r.readEntity(payload, 2)
+				iso, name, _ := r.readEntity(payload, 2, true)
 				if name != "" {
 					loc.Region = name
-				} else if iso != "" {
-					loc.Region = iso
+				} else if len(iso) != 0 {
+					loc.Region = string(iso)
 				}
 			}
 		case "city":
 			typ, _, _, _, _, err := r.deref(valOff, 1)
 			if err != nil {
-				return nil
+				return 0, err
 			}
-			if typ == mmdbTypeString {
-				if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
+			switch typ {
+			case mmdbTypeString:
+				if v, n, serr := r.readStringAt(valOff, 1); serr == nil {
 					flatCity = strings.TrimSpace(v)
+					return n, nil
 				}
-			} else if typ == mmdbTypeMap {
-				_, loc.City = r.readEntity(valOff, 1)
+			case mmdbTypeMap:
+				var n int
+				_, loc.City, n = r.readEntity(valOff, 1, true)
+				return n, nil
 			}
 		case "country_code":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
+			if v, n, serr := r.readStringAt(valOff, 1); serr == nil {
 				flatCC = strings.ToUpper(strings.TrimSpace(v))
+				return n, nil
 			}
 		case "country_name":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
+			if v, n, serr := r.readStringAt(valOff, 1); serr == nil {
 				flatCountry = strings.TrimSpace(v)
+				return n, nil
 			}
 		case "state1":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
+			if v, n, serr := r.readStringAt(valOff, 1); serr == nil {
 				flatRegion = strings.TrimSpace(v)
+				return n, nil
 			}
 		}
-		return nil
+		return 0, nil
 	})
 	if err != nil {
 		return Location{}
@@ -133,26 +152,29 @@ func (r *mmdbReader) lookupCountry(addr netip.Addr) string {
 	if !ok {
 		return ""
 	}
-	var primary, reg, flat string
-	_, err := r.readMapIter(off, 0, func(key string, valOff int) error {
-		switch key {
+	var primary, reg, flat []byte
+	_, err := r.readMapIter(off, 0, func(key []byte, valOff int) (int, error) {
+		var n int
+		switch string(key) {
 		case "country":
-			iso, _ := r.readEntity(valOff, 1)
-			primary = strings.ToUpper(iso)
+			primary, _, n = r.readEntity(valOff, 1, false)
 		case "registered_country":
-			iso, _ := r.readEntity(valOff, 1)
-			reg = strings.ToUpper(iso)
+			reg, _, n = r.readEntity(valOff, 1, false)
 		case "country_code":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
-				flat = strings.ToUpper(strings.TrimSpace(v))
+			if v, next, serr := r.stringBytes(valOff, 1); serr == nil {
+				flat, n = bytes.TrimSpace(v), next
 			}
 		}
-		return nil
+		return n, nil
 	})
-	if err != nil {
-		return ""
+	if err == nil {
+		for _, code := range [][]byte{primary, reg, flat} {
+			if len(code) != 0 {
+				return strings.ToUpper(string(code))
+			}
+		}
 	}
-	return firstNonEmpty(primary, reg, flat)
+	return ""
 }
 
 func (r *mmdbReader) lookupASN(addr netip.Addr) ASN {
@@ -162,22 +184,29 @@ func (r *mmdbReader) lookupASN(addr netip.Addr) ASN {
 	}
 	var asn ASN
 	var flatName string
-	_, err := r.readMapIter(off, 0, func(key string, valOff int) error {
-		switch key {
+	_, err := r.readMapIter(off, 0, func(key []byte, valOff int) (int, error) {
+		switch string(key) {
 		case "autonomous_system_number", "asn":
-			if v, _, uerr := r.readUintAt(valOff, 1); uerr == nil && asn.Number == 0 {
+			v, n, uerr := r.readUintAt(valOff, 1, math.MaxUint32)
+			if uerr != nil {
+				return 0, uerr
+			}
+			if asn.Number == 0 {
 				asn.Number = uint32(v)
 			}
+			return n, nil
 		case "autonomous_system_organization", "org":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil && asn.Org == "" {
+			if v, n, serr := r.readStringAt(valOff, 1); serr == nil && asn.Org == "" {
 				asn.Org = strings.TrimSpace(v)
+				return n, nil
 			}
 		case "name":
-			if v, _, serr := r.readStringAt(valOff, 1); serr == nil {
+			if v, n, serr := r.readStringAt(valOff, 1); serr == nil {
 				flatName = strings.TrimSpace(v)
+				return n, nil
 			}
 		}
-		return nil
+		return 0, nil
 	})
 	if err != nil {
 		return ASN{}

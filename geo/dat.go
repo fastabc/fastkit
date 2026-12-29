@@ -14,31 +14,44 @@ import (
 type datReader struct {
 	tables      map[string]*bart.Table[struct{}]
 	country     *bart.Table[string]
+	onlyCountry string
+	onlyTable   *bart.Table[struct{}]
 	sortedCodes []string
 }
 
-func (d *datReader) matchCode(addr netip.Addr, upperCode string) bool {
-	tbl := d.tables[upperCode]
-	if tbl == nil {
-		return false
+func (d *datReader) tableFor(code string) *bart.Table[struct{}] {
+	code = strings.TrimSpace(code)
+	if len(code) <= 64 {
+		// The folded key is only needed for this map lookup.
+		var buf [64]byte
+		for i := 0; i < len(code); i++ {
+			c := code[i]
+			if c >= 0x80 {
+				return d.tables[strings.ToUpper(code)]
+			}
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return d.tables[string(buf[:len(code)])]
 	}
-	_, ok := tbl.Lookup(addr)
-	return ok
+	return d.tables[strings.ToUpper(code)]
 }
 
 func (d *datReader) lookupCountry(addr netip.Addr) string {
-	if d.country == nil {
-		return ""
+	if d.country != nil {
+		cc, _ := d.country.Lookup(addr)
+		return cc
 	}
-	cc, ok := d.country.Lookup(addr)
-	if !ok {
-		return ""
+	if d.onlyTable != nil && d.onlyTable.Contains(addr) {
+		return d.onlyCountry
 	}
-	return cc
+	return ""
 }
 
-func (d *datReader) prefixes(upperCode string) []netip.Prefix {
-	tbl := d.tables[upperCode]
+func (d *datReader) prefixes(code string) []netip.Prefix {
+	tbl := d.tableFor(code)
 	if tbl == nil {
 		return nil
 	}
@@ -58,8 +71,9 @@ func isISOCountryCode(upper string) bool {
 }
 
 // looksLikeGeoIPDat checks that head begins with a plausible protobuf GeoIPList
-// field 1 (wire type 2) tag and bounded entry length.
-func looksLikeGeoIPDat(head []byte) bool {
+// field 1 (wire type 2) tag and an entry that fits in the source. Only
+// materialized groups need to fit the smaller per-group memory budget.
+func looksLikeGeoIPDat(head []byte, size int64) bool {
 	if len(head) < 2 {
 		return false
 	}
@@ -68,10 +82,8 @@ func looksLikeGeoIPDat(head []byte) bool {
 		return false
 	}
 	length, m := binary.Uvarint(head[n:])
-	if m <= 0 || length == 0 || length > uint64(maxDatEntryBytes) {
-		return false
-	}
-	return true
+	headerBytes := int64(n + m)
+	return m > 0 && length > 0 && headerBytes <= size && length <= uint64(size-headerBytes)
 }
 
 func validateGeoIPDatWire(data []byte) error {
@@ -112,49 +124,19 @@ func validateGeoIPDatWire(data []byte) error {
 	return nil
 }
 
-func validateGeoIPEntry(b []byte) (string, error) {
-	var code string
-	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return "", fmt.Errorf("%w: entry tag: %v", errDatCorrupt, err)
-		}
-		b = b[n:]
-		switch {
-		case fieldNum == 1 && wireType == wireBytes:
-			raw, m, err := consumeBytes(b)
-			if err != nil {
-				return "", fmt.Errorf("%w: code bytes: %v", errDatCorrupt, err)
-			}
-			b = b[m:]
-			code = strings.ToUpper(strings.TrimSpace(string(raw)))
-		case fieldNum == 2 && wireType == wireBytes:
-			raw, m, err := consumeBytes(b)
-			if err != nil {
-				return "", fmt.Errorf("%w: cidr bytes: %v", errDatCorrupt, err)
-			}
-			b = b[m:]
-			if _, ok, err := parseDatCIDR(raw); err != nil {
-				return "", err
-			} else if !ok {
-				return "", fmt.Errorf("%w: invalid cidr entry", errDatCorrupt)
-			}
-		default:
-			m, err := skipProtoBytes(b, wireType)
-			if err != nil {
-				return "", fmt.Errorf("%w: entry field: %v", errDatCorrupt, err)
-			}
-			b = b[m:]
-		}
+func validateGeoIPEntry(entry []byte) (string, error) {
+	code, err := geoIPGroupCode(entry)
+	if err != nil {
+		return "", err
 	}
-	return code, nil
+	return code, dispatchGeoIPEntry(code, entry, nil)
 }
 
-func parseGeoIPDatBytes(data []byte, wanted map[string]struct{}) (*datReader, Metadata, error) {
+func parseGeoIPDatBytes(data []byte, cfg openOptions) (*datReader, Metadata, error) {
 	if len(data) == 0 {
 		return nil, Metadata{}, fmt.Errorf("%w: empty payload", errDatCorrupt)
 	}
-	builder := newDatBuilder(len(wanted))
+	builder := newDatBuilder(cfg)
 	totalEntries := 0
 	for len(data) > 0 {
 		fieldNum, wireType, n, err := consumeTag(data)
@@ -168,7 +150,7 @@ func parseGeoIPDatBytes(data []byte, wanted map[string]struct{}) (*datReader, Me
 				return nil, Metadata{}, fmt.Errorf("%w: entry bytes: %v", errDatCorrupt, err)
 			}
 			data = data[m:]
-			if err := builder.parseEntry(entryBytes, wanted); err != nil {
+			if err := builder.parseEntry(entryBytes, cfg.wantedCodes); err != nil {
 				return nil, Metadata{}, err
 			}
 			totalEntries++
@@ -186,46 +168,50 @@ func parseGeoIPDatBytes(data []byte, wanted map[string]struct{}) (*datReader, Me
 	return builder.build()
 }
 
-func openGeoIPDatFile(f *os.File, fileSize int64, wanted map[string]struct{}) (*datReader, Metadata, error) {
-	builder := newDatBuilder(len(wanted))
-	totalEntries, err := streamDatOpenFile(f, fileSize, wanted, func(_ string, entryBytes []byte) error {
-		return builder.parseEntry(entryBytes, wanted)
-	})
+func openGeoIPDatFile(f *os.File, fileSize int64, cfg openOptions) (*datReader, Metadata, error) {
+	builder := newDatBuilder(cfg)
+	_, err := streamDatOpenFile(f, fileSize, cfg.wantedCodes, builder.addEntry)
 	if err != nil {
 		return nil, Metadata{}, err
-	}
-	if totalEntries == 0 {
-		return nil, Metadata{}, fmt.Errorf("%w: no entries found", errDatCorrupt)
 	}
 	return builder.build()
 }
 
 type datBuilder struct {
-	tables  map[string]*bart.Table[struct{}]
-	country *bart.Table[string]
+	datReader
+	membershipOnly bool
 }
 
-func newDatBuilder(initCap int) *datBuilder {
+func newDatBuilder(cfg openOptions) *datBuilder {
+	initCap := len(cfg.wantedCodes)
 	if initCap <= 0 {
 		initCap = 16
 	}
 	return &datBuilder{
-		tables:  make(map[string]*bart.Table[struct{}], initCap),
-		country: new(bart.Table[string]),
+		datReader:      datReader{tables: make(map[string]*bart.Table[struct{}], initCap)},
+		membershipOnly: cfg.membershipOnly,
 	}
 }
 
-func (b *datBuilder) parseEntry(entry []byte, wanted map[string]struct{}) error {
+func geoIPGroupCode(entry []byte) (string, error) {
 	rawCode, found, err := findFirstField1Bytes(entry)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !found {
-		return fmt.Errorf("%w: entry missing country_code", errDatCorrupt)
+		return "", fmt.Errorf("%w: entry missing country_code", errDatCorrupt)
 	}
 	code := strings.ToUpper(strings.TrimSpace(string(rawCode)))
 	if code == "" {
-		return fmt.Errorf("%w: empty country_code", errDatCorrupt)
+		return "", fmt.Errorf("%w: empty country_code", errDatCorrupt)
+	}
+	return code, nil
+}
+
+func (b *datBuilder) parseEntry(entry []byte, wanted map[string]struct{}) error {
+	code, err := geoIPGroupCode(entry)
+	if err != nil {
+		return err
 	}
 	if len(wanted) > 0 {
 		if _, ok := wanted[code]; !ok {
@@ -233,17 +219,45 @@ func (b *datBuilder) parseEntry(entry []byte, wanted map[string]struct{}) error 
 		}
 	}
 
+	if len(entry) > maxDatEntryBytes {
+		return fmt.Errorf("%w: oversized entry (%d bytes)", errDatCorrupt, len(entry))
+	}
+	return b.addEntry(code, entry)
+}
+
+func (b *datBuilder) addEntry(code string, entry []byte) error {
+	if code == "" {
+		return fmt.Errorf("%w: empty country_code", errDatCorrupt)
+	}
 	tbl := b.tables[code]
 	if tbl == nil {
 		tbl = new(bart.Table[struct{}])
 		b.tables[code] = tbl
 	}
-	storeCountry := isISOCountryCode(code)
+	var country *bart.Table[string]
+	if !b.membershipOnly && isISOCountryCode(code) {
+		// A single ISO code (even alongside named groups such as PRIVATE)
+		// needs only its membership table. On the second ISO code, seed
+		// the cross-country LPM index before inserting the new records so
+		// equal-length ties still follow file order.
+		if b.country == nil {
+			if b.onlyTable == nil {
+				b.onlyCountry, b.onlyTable = code, tbl
+			} else if b.onlyCountry != code {
+				b.country = new(bart.Table[string])
+				for pfx := range b.onlyTable.All() {
+					b.country.Insert(pfx, b.onlyCountry)
+				}
+				b.onlyCountry, b.onlyTable = "", nil
+			}
+		}
+		country = b.country
+	}
 
 	return dispatchGeoIPEntry(code, entry, func(_ string, pfx netip.Prefix) {
 		tbl.Insert(pfx, struct{}{})
-		if storeCountry {
-			b.country.Insert(pfx, code)
+		if country != nil {
+			country.Insert(pfx, code)
 		}
 	})
 }
@@ -258,9 +272,6 @@ func (b *datBuilder) build() (*datReader, Metadata, error) {
 		Format:    FormatGeoIPDat,
 		CodeCount: len(codes),
 	}
-	return &datReader{
-		tables:      b.tables,
-		country:     b.country,
-		sortedCodes: codes,
-	}, meta, nil
+	b.sortedCodes = codes
+	return &b.datReader, meta, nil
 }

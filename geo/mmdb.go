@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 )
 
@@ -127,13 +128,13 @@ func (r *mmdbReader) decodeMetadata() (major, minor uint64, dbType string, build
 		off = next
 		switch key {
 		case "binary_format_major_version":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint16)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
 			major, off = v, n
 		case "binary_format_minor_version":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint16)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
@@ -145,25 +146,25 @@ func (r *mmdbReader) decodeMetadata() (major, minor uint64, dbType string, build
 			}
 			dbType, off = v, n
 		case "build_epoch":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint64)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
 			buildEpoch, off = v, n
 		case "ip_version":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint16)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
 			ipVer, off = uint16(v), n
 		case "node_count":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint32)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
 			nodeCount, off = uint32(v), n
 		case "record_size":
-			v, n, verr := r.readUintAt(off, 0)
+			v, n, verr := r.readUintAt(off, 0, math.MaxUint16)
 			if verr != nil {
 				return 0, 0, "", 0, 0, 0, 0, verr
 			}
@@ -260,7 +261,7 @@ func (r *mmdbReader) readCtrl(off int) (typ int, size int, next int, err error) 
 	}
 	if typ == mmdbTypePointer {
 		ptrSize := (ctrl >> 3) & 0x03
-		if off+int(ptrSize)+1 > len(r.data) {
+		if int(ptrSize)+1 > len(r.data)-off {
 			return 0, 0, 0, errMMDBCorrupt
 		}
 		v := uint32(ctrl & 0x07)
@@ -297,13 +298,13 @@ func (r *mmdbReader) readCtrl(off int) (typ int, size int, next int, err error) 
 		sz = 29 + int(r.data[off])
 		off++
 	case 30:
-		if off+2 > len(r.data) {
+		if 2 > len(r.data)-off {
 			return 0, 0, 0, errMMDBCorrupt
 		}
 		sz = 285 + int(binary.BigEndian.Uint16(r.data[off:off+2]))
 		off += 2
 	case 31:
-		if off+3 > len(r.data) {
+		if 3 > len(r.data)-off {
 			return 0, 0, 0, errMMDBCorrupt
 		}
 		sz = 65821 + (int(r.data[off])<<16 | int(r.data[off+1])<<8 | int(r.data[off+2]))
@@ -331,34 +332,65 @@ func (r *mmdbReader) deref(off, depth int) (typ, size, payloadOff, afterOff int,
 	return tTyp, tSize, tPayload, next, true, nil
 }
 
-func (r *mmdbReader) readStringAt(off, depth int) (string, int, error) {
+// stringBytes returns a borrowed view for internal key comparisons. Values
+// that escape the lookup are copied so they cannot pin a retired snapshot.
+func (r *mmdbReader) stringBytes(off, depth int) ([]byte, int, error) {
+	// Inline short strings dominate schema keys. They need neither pointer
+	// resolution nor an extended-length header.
+	if uint(off) < uint(len(r.data)) && depth <= mmdbMaxDepth {
+		ctrl := r.data[off]
+		if ctrl >= mmdbTypeString<<5 && ctrl < mmdbTypeString<<5|29 {
+			n := int(ctrl & 31)
+			if n > len(r.data)-off-1 {
+				return nil, 0, errMMDBCorrupt
+			}
+			end := off + 1 + n
+			return r.data[off+1 : end], end, nil
+		}
+	}
 	typ, size, payload, after, isPtr, err := r.deref(off, depth)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
-	if typ != mmdbTypeString || size < 0 || payload+size > len(r.data) {
-		return "", 0, errMMDBCorrupt
+	if typ != mmdbTypeString || size < 0 || size > len(r.data)-payload {
+		return nil, 0, errMMDBCorrupt
 	}
-	if isPtr {
-		return string(r.data[payload : payload+size]), after, nil
+	if !isPtr {
+		after = payload + size
 	}
-	return string(r.data[payload : payload+size]), payload + size, nil
+	return r.data[payload : payload+size], after, nil
 }
 
-func (r *mmdbReader) readUintAt(off, depth int) (uint64, int, error) {
+func (r *mmdbReader) readStringAt(off, depth int) (string, int, error) {
+	raw, next, err := r.stringBytes(off, depth)
+	return string(raw), next, err
+}
+
+func (r *mmdbReader) readUintAt(off, depth int, maxValue uint64) (uint64, int, error) {
 	typ, size, payload, after, isPtr, err := r.deref(off, depth)
 	if err != nil {
 		return 0, 0, err
 	}
-	if typ != mmdbTypeUint16 && typ != mmdbTypeUint32 && typ != mmdbTypeUint64 {
+	var width int
+	switch typ {
+	case mmdbTypeUint16:
+		width = 2
+	case mmdbTypeUint32:
+		width = 4
+	case mmdbTypeUint64:
+		width = 8
+	default:
 		return 0, 0, errMMDBCorrupt
 	}
-	if size < 0 || size > 8 || payload+size > len(r.data) {
+	if size < 0 || size > width || size > len(r.data)-payload {
 		return 0, 0, errMMDBCorrupt
 	}
 	var v uint64
 	for _, b := range r.data[payload : payload+size] {
 		v = (v << 8) | uint64(b)
+	}
+	if v > maxValue {
+		return 0, 0, errMMDBCorrupt
 	}
 	if isPtr {
 		return v, after, nil
@@ -378,7 +410,7 @@ func (r *mmdbReader) skipValue(off, depth int) (int, error) {
 	case mmdbTypePointer, mmdbTypeBool, mmdbTypeEnd:
 		return next, nil
 	case mmdbTypeString, mmdbTypeBytes, mmdbTypeDouble, mmdbTypeUint16, mmdbTypeUint32, mmdbTypeInt32, mmdbTypeUint64, mmdbTypeUint128, mmdbTypeFloat:
-		if size < 0 || next+size > len(r.data) {
+		if size < 0 || size > len(r.data)-next {
 			return 0, errMMDBCorrupt
 		}
 		return next + size, nil
@@ -411,7 +443,10 @@ func (r *mmdbReader) skipValue(off, depth int) (int, error) {
 	}
 }
 
-func (r *mmdbReader) readMapIter(off, depth int, fn func(key string, valOff int) error) (int, error) {
+// visit returns the continuation of a fully decoded value, or zero to skip
+// an unconsumed value. In particular, a decoded pointer resumes after the
+// pointer itself, not after its target.
+func (r *mmdbReader) readMapIter(off, depth int, visit func(key []byte, valOff int) (int, error)) (int, error) {
 	typ, size, payload, after, isPtr, err := r.deref(off, depth)
 	if err != nil {
 		return 0, err
@@ -421,18 +456,17 @@ func (r *mmdbReader) readMapIter(off, depth int, fn func(key string, valOff int)
 	}
 	cur := payload
 	for range size {
-		key, valOff, kerr := r.readStringAt(cur, depth+1)
+		key, valOff, kerr := r.stringBytes(cur, depth+1)
 		if kerr != nil {
 			return 0, kerr
 		}
-		if err := fn(key, valOff); err != nil {
+		cur, err = visit(key, valOff)
+		if err == nil && cur == 0 {
+			cur, err = r.skipValue(valOff, depth+1)
+		}
+		if err != nil {
 			return 0, err
 		}
-		next, serr := r.skipValue(valOff, depth+1)
-		if serr != nil {
-			return 0, serr
-		}
-		cur = next
 	}
 	if isPtr {
 		return after, nil

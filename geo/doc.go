@@ -6,7 +6,8 @@
 //
 // Databases are never memory-mapped (no mmap), so external atomic replacements
 // or accidental in-place writes cannot trigger SIGBUS crashes in active readers.
-// GeoIP.dat uses bart routing tables for zero-allocation matching and prefix
-// enumeration, and GeoSite.dat reuses domainmatch.ACMatcher and string arenas
-// for compact immutable domain classification.
+// GeoIP.dat uses bart routing tables for membership and country lookup.
+// LoadGeoIPPrefixes reads coalesced CIDRs without constructing lookup tables.
+// GeoSite.dat reuses domainmatch.ACMatcher and string arenas for compact
+// immutable domain classification.
 package geo

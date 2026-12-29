@@ -273,10 +273,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-The [v0.3.6 candidate](CHANGELOG.md) targets compatibility with the published v0.3.5 API and disk formats; it is not a published upgrade. The bbolt fixes require a separate driver upgrade after its tag is published. Consumers coming from before v0.3.5 must use `ErrFenceRejected` and `IsFenceRejected`. Pair this root with the etcd adapter v0.3.5 or a verified compatible later version.
+The [v0.3.7 release](CHANGELOG.md) is staged: root first, then independent `geo` and `objstore/bbolt` tags. Upgrading only the root does not install Geo or update the bbolt driver. `automem/sysprobe` and `objstore/etcd` stay at v0.3.5. Check each module’s published tag before upgrading.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

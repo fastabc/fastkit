@@ -19,6 +19,7 @@ const (
 	wireFixed32 = 5
 
 	maxDatEntryBytes = 64 << 20
+	maxProtoField    = (1 << 29) - 1
 
 	// GeoSite domain entry types matching V2Ray/Mihomo protobuf encoding.
 	DomainTypePlain      uint8 = 0 // keyword / substring
@@ -30,7 +31,10 @@ const (
 var errDatCorrupt = errors.New("geo: corrupt protobuf dat database")
 
 // StreamGeoIPFile scans GeoIP.dat with O(single-country) heap memory, skipping
-// unwanted tags via Seek without reading the whole file.
+// unwanted tags via Seek without reading the whole file. Callback codes are
+// uppercase. Prefixes are delivered in file order without coalescing.
+// Selected reverse_match groups return ErrUnsupportedFormat; no prefix from
+// such a group is emitted. Earlier selected groups may already have been sent.
 func StreamGeoIPFile(
 	path string,
 	wanted map[string]struct{},
@@ -38,6 +42,11 @@ func StreamGeoIPFile(
 ) error {
 	normWanted := normalizeWantedMapUpper(wanted)
 	_, err := streamDatFile(path, DefaultMaxBytes, normWanted, func(code string, entryBytes []byte) error {
+		if onPrefix != nil {
+			if err := checkGeoIPStreamGroup(entryBytes); err != nil {
+				return err
+			}
+		}
 		return dispatchGeoIPEntry(code, entryBytes, onPrefix)
 	})
 	return err
@@ -45,6 +54,8 @@ func StreamGeoIPFile(
 
 // StreamGeoSiteFile scans GeoSite.dat with O(single-category) heap memory,
 // skipping unwanted categories via Seek without reading the whole file.
+// Callback tags are uppercase. Values are trimmed, case-preserving views
+// into a reused buffer and must be copied if retained after the callback.
 func StreamGeoSiteFile(
 	path string,
 	wanted map[string]struct{},
@@ -79,18 +90,11 @@ func streamDatFile(
 	wanted map[string]struct{},
 	onEntry func(tag string, entryBytes []byte) error,
 ) (int, error) {
-	f, err := os.Open(path)
+	f, info, err := openRegularFile(path)
 	if err != nil {
-		return 0, fmt.Errorf("geo: open %s: %w", path, err)
+		return 0, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("geo: stat %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return 0, fmt.Errorf("geo: %s is not a regular file", path)
-	}
+	defer func() { _ = f.Close() }()
 	size := info.Size()
 	if maxBytes > 0 && size > maxBytes {
 		return 0, fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrSizeLimit, path, size, maxBytes)
@@ -122,12 +126,12 @@ func streamDatOpenFile(
 		}
 		fieldNum := tag >> 3
 		wireType := int(tag & 0x7)
-		if fieldNum == 0 {
-			return 0, fmt.Errorf("%w: invalid field number 0", errDatCorrupt)
+		if fieldNum == 0 || fieldNum > maxProtoField {
+			return 0, fmt.Errorf("%w: invalid field number %d", errDatCorrupt, fieldNum)
 		}
 		if fieldNum != 1 || wireType != wireBytes {
 			if err := reader.skipField(wireType); err != nil {
-				return 0, fmt.Errorf("%w: stream skip field: %v", errDatCorrupt, err)
+				return 0, fmt.Errorf("%w: stream skip field: %w", errDatCorrupt, err)
 			}
 			continue
 		}
@@ -137,9 +141,6 @@ func streamDatOpenFile(
 		}
 		if err := reader.checkSpan(entryLen); err != nil {
 			return 0, err
-		}
-		if entryLen > uint64(maxDatEntryBytes) {
-			return 0, fmt.Errorf("%w: oversized entry (%d bytes)", errDatCorrupt, entryLen)
 		}
 		totalEntries++
 
@@ -153,17 +154,28 @@ func streamDatOpenFile(
 			}
 			if rawCode, ok := peekFirstField1Bytes(head); ok {
 				hasTag = true
-				tmp, _ := upperBytesInto(tagBuf[:], rawCode)
+				tmp, allocated := upperBytesInto(tagBuf[:], rawCode)
+				if tmp == "" {
+					return 0, fmt.Errorf("%w: empty country_code", errDatCorrupt)
+				}
 				if _, keep := wanted[tmp]; !keep {
 					if err := reader.skip(entryLen); err != nil {
-						return 0, fmt.Errorf("%w: stream skip entry: %v", errDatCorrupt, err)
+						return 0, fmt.Errorf("%w: stream skip entry: %w", errDatCorrupt, err)
 					}
 					continue
 				}
-				upperTag = strings.TrimSpace(strings.ToUpper(string(rawCode)))
+				if allocated {
+					upperTag = tmp
+				} else {
+					upperTag = string(tagBuf[:len(tmp)])
+				}
 			}
 		}
 
+		// Only materialized groups need to fit the per-entry memory limit.
+		if entryLen > uint64(maxDatEntryBytes) {
+			return 0, fmt.Errorf("%w: oversized entry (%d bytes)", errDatCorrupt, entryLen)
+		}
 		need := int(entryLen)
 		if cap(entryBuf) < need {
 			entryBuf = make([]byte, need)
@@ -171,7 +183,7 @@ func streamDatOpenFile(
 			entryBuf = entryBuf[:need]
 		}
 		if _, err := io.ReadFull(reader.buffer, entryBuf); err != nil {
-			return 0, fmt.Errorf("%w: stream read entry: %v", errDatCorrupt, err)
+			return 0, fmt.Errorf("%w: stream read entry: %w", errDatCorrupt, err)
 		}
 		if !hasTag {
 			rawCode, found, ferr := findFirstField1Bytes(entryBuf)
@@ -182,6 +194,9 @@ func streamDatOpenFile(
 				return 0, fmt.Errorf("%w: entry missing country_code", errDatCorrupt)
 			}
 			upperTag = strings.ToUpper(strings.TrimSpace(string(rawCode)))
+			if upperTag == "" {
+				return 0, fmt.Errorf("%w: empty country_code", errDatCorrupt)
+			}
 			if len(wanted) > 0 {
 				if _, keep := wanted[upperTag]; !keep {
 					continue
@@ -194,276 +209,10 @@ func streamDatOpenFile(
 			}
 		}
 	}
+	if totalEntries == 0 {
+		return 0, fmt.Errorf("%w: no groups", errDatCorrupt)
+	}
 	return totalEntries, nil
-}
-
-// validateProtoListFile verifies that path is a structurally valid GeoIPList or
-// GeoSiteList protobuf archive containing at least one non-empty entry, using
-// O(1) heap memory rather than materializing tables in RAM.
-func validateProtoListFile(path string, kind string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	outerBR := bufio.NewReaderSize(f, 16<<10)
-	innerBR := bufio.NewReaderSize(io.LimitReader(f, 0), 4096)
-	validEntries := 0
-
-	for {
-		tag, err := binary.ReadUvarint(outerBR)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("%s: invalid list tag: %w", kind, err)
-		}
-		fieldNum := int(tag >> 3)
-		wireType := int(tag & 0x7)
-		if fieldNum == 0 {
-			return fmt.Errorf("%s: invalid zero field number", kind)
-		}
-		if fieldNum == 1 && wireType == wireBytes {
-			entryLen, err := binary.ReadUvarint(outerBR)
-			if err != nil {
-				return fmt.Errorf("%s: invalid entry length: %w", kind, err)
-			}
-			if entryLen > uint64(maxDatEntryBytes) {
-				return fmt.Errorf("%s: oversized entry (%d bytes)", kind, entryLen)
-			}
-			lim := &io.LimitedReader{R: outerBR, N: int64(entryLen)}
-			innerBR.Reset(lim)
-			hasCode := false
-			for {
-				itag, ierr := binary.ReadUvarint(innerBR)
-				if ierr == io.EOF {
-					break
-				}
-				if ierr != nil {
-					return fmt.Errorf("%s: invalid entry field tag: %w", kind, ierr)
-				}
-				ifNum := int(itag >> 3)
-				iwType := int(itag & 0x7)
-				if ifNum == 0 {
-					return fmt.Errorf("%s: invalid inner field number 0", kind)
-				}
-				if ifNum == 1 && iwType == wireBytes {
-					codeLen, cerr := binary.ReadUvarint(innerBR)
-					if cerr != nil {
-						return fmt.Errorf("%s: invalid code length: %w", kind, cerr)
-					}
-					if codeLen > 0 {
-						hasCode = true
-					}
-					if _, derr := io.CopyN(io.Discard, innerBR, int64(codeLen)); derr != nil {
-						return fmt.Errorf("%s: truncated code bytes: %w", kind, derr)
-					}
-					continue
-				}
-				if serr := skipProtoStreamField(innerBR, iwType); serr != nil {
-					return fmt.Errorf("%s: invalid entry payload: %w", kind, serr)
-				}
-			}
-			if lim.N != 0 {
-				return fmt.Errorf("%s: truncated entry (%d unread bytes)", kind, lim.N)
-			}
-			if hasCode {
-				validEntries++
-			}
-			continue
-		}
-		if err := skipProtoStreamField(outerBR, wireType); err != nil {
-			return fmt.Errorf("%s: skip top-level field: %w", kind, err)
-		}
-	}
-	if validEntries == 0 {
-		return fmt.Errorf("%s: file contains no valid entries", kind)
-	}
-	return nil
-}
-
-func skipProtoStreamField(r *bufio.Reader, wireType int) error {
-	switch wireType {
-	case wireVarint:
-		_, err := binary.ReadUvarint(r)
-		return err
-	case wireFixed64:
-		_, err := io.CopyN(io.Discard, r, 8)
-		return err
-	case wireFixed32:
-		_, err := io.CopyN(io.Discard, r, 4)
-		return err
-	case wireBytes:
-		l, err := binary.ReadUvarint(r)
-		if err != nil {
-			return err
-		}
-		if l > uint64(maxDatEntryBytes) {
-			return fmt.Errorf("oversized bytes field (%d)", l)
-		}
-		_, err = io.CopyN(io.Discard, r, int64(l))
-		return err
-	default:
-		return fmt.Errorf("unsupported protobuf wire type %d", wireType)
-	}
-}
-
-func dispatchGeoIPEntry(code string, b []byte, onPrefix func(code string, pfx netip.Prefix)) error {
-	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return err
-		}
-		b = b[n:]
-		if fieldNum == 2 && wireType == wireBytes {
-			cidrBytes, m, err := consumeBytes(b)
-			if err != nil {
-				return err
-			}
-			b = b[m:]
-			pfx, ok, err := parseDatCIDR(cidrBytes)
-			if err != nil {
-				return err
-			}
-			if ok && onPrefix != nil {
-				onPrefix(code, pfx)
-			}
-			continue
-		}
-		m, err := skipProtoBytes(b, wireType)
-		if err != nil {
-			return err
-		}
-		b = b[m:]
-	}
-	return nil
-}
-
-func dispatchGeoSiteEntry(tag string, b []byte, onDomain func(tag string, kind uint8, value []byte)) error {
-	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return err
-		}
-		b = b[n:]
-		if fieldNum == 2 && wireType == wireBytes {
-			raw, m, err := consumeBytes(b)
-			if err != nil {
-				return err
-			}
-			b = b[m:]
-			kind, val, err := parseDomainEntryRaw(raw)
-			if err != nil {
-				return err
-			}
-			if len(val) > 0 && onDomain != nil {
-				onDomain(tag, uint8(kind), val)
-			}
-			continue
-		}
-		m, err := skipProtoBytes(b, wireType)
-		if err != nil {
-			return err
-		}
-		b = b[m:]
-	}
-	return nil
-}
-
-func parseDatCIDR(b []byte) (netip.Prefix, bool, error) {
-	var ipBytes []byte
-	var prefixLen uint64
-	hasPrefix := false
-	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return netip.Prefix{}, false, fmt.Errorf("%w: cidr tag: %v", errDatCorrupt, err)
-		}
-		b = b[n:]
-		switch {
-		case fieldNum == 1 && wireType == wireBytes:
-			raw, m, err := consumeBytes(b)
-			if err != nil {
-				return netip.Prefix{}, false, fmt.Errorf("%w: cidr ip: %v", errDatCorrupt, err)
-			}
-			b = b[m:]
-			ipBytes = raw
-		case fieldNum == 2 && wireType == wireVarint:
-			v, m, err := consumeVarint(b)
-			if err != nil {
-				return netip.Prefix{}, false, fmt.Errorf("%w: cidr prefix", errDatCorrupt)
-			}
-			b = b[m:]
-			prefixLen = v
-			hasPrefix = true
-		default:
-			m, err := skipProtoBytes(b, wireType)
-			if err != nil {
-				return netip.Prefix{}, false, fmt.Errorf("%w: cidr field: %v", errDatCorrupt, err)
-			}
-			b = b[m:]
-		}
-	}
-	if len(ipBytes) != 4 && len(ipBytes) != 16 {
-		return netip.Prefix{}, false, fmt.Errorf("%w: invalid ip length %d", errDatCorrupt, len(ipBytes))
-	}
-	if !hasPrefix {
-		return netip.Prefix{}, false, nil
-	}
-	maxBits := uint64(len(ipBytes) * 8)
-	if prefixLen > maxBits {
-		return netip.Prefix{}, false, fmt.Errorf("%w: invalid prefix length %d", errDatCorrupt, prefixLen)
-	}
-	addr, ok := netip.AddrFromSlice(ipBytes)
-	if !ok {
-		return netip.Prefix{}, false, nil
-	}
-	addr = addr.Unmap()
-	bits := int(prefixLen)
-	if len(ipBytes) == 16 && addr.Is4() {
-		if bits < 96 {
-			bits = 0
-		} else {
-			bits -= 96
-		}
-	}
-	return netip.PrefixFrom(addr, bits).Masked(), true, nil
-}
-
-func parseDomainEntryRaw(b []byte) (int, []byte, error) {
-	var typ int
-	var val []byte
-	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
-		if err != nil {
-			return 0, nil, err
-		}
-		b = b[n:]
-		switch {
-		case fieldNum == 1 && wireType == wireVarint:
-			v, m, err := consumeVarint(b)
-			if err != nil {
-				return 0, nil, err
-			}
-			b = b[m:]
-			typ = int(v)
-		case fieldNum == 2 && wireType == wireBytes:
-			raw, m, err := consumeBytes(b)
-			if err != nil {
-				return 0, nil, err
-			}
-			b = b[m:]
-			val = raw
-		default:
-			m, err := skipProtoBytes(b, wireType)
-			if err != nil {
-				return 0, nil, err
-			}
-			b = b[m:]
-		}
-	}
-	return typ, val, nil
 }
 
 type datFileReader struct {
@@ -487,7 +236,7 @@ func (r *datFileReader) remaining() int64 {
 
 func (r *datFileReader) checkSpan(n uint64) error {
 	if n > uint64(r.remaining()) {
-		return fmt.Errorf("%w: truncated stream entry (%d > %d)", errDatCorrupt, n, r.remaining())
+		return fmt.Errorf("%w: truncated stream entry (%d > %d): %w", errDatCorrupt, n, r.remaining(), io.ErrUnexpectedEOF)
 	}
 	return nil
 }
@@ -501,16 +250,19 @@ func (r *datFileReader) skip(n uint64) error {
 		_, err := r.buffer.Discard(int(n))
 		return err
 	}
-	if _, err := r.buffer.Discard(int(buffered)); err != nil {
-		return err
-	}
-	rest := int64(n - buffered)
+	// Seek can succeed beyond EOF if the file shrank after Stat. Read the
+	// final byte of the skipped span, even when it is the last group.
+	rest := int64(n-buffered) - 1
 	if _, err := r.file.Seek(rest, io.SeekCurrent); err != nil {
 		return err
 	}
 	r.source.N -= rest
 	r.buffer.Reset(&r.source)
-	return nil
+	_, err := r.buffer.ReadByte()
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (r *datFileReader) skipField(wireType int) error {
@@ -577,12 +329,10 @@ func consumeTag(b []byte) (fieldNum int, wireType int, n int, err error) {
 	if m <= 0 {
 		return 0, 0, 0, errors.New("invalid varint tag")
 	}
-	fieldNum = int(v >> 3)
-	wireType = int(v & 0x7)
-	if fieldNum <= 0 {
-		return 0, 0, 0, errors.New("zero field number")
+	if v>>3 == 0 || v>>3 > maxProtoField {
+		return 0, 0, 0, errors.New("invalid field number")
 	}
-	return fieldNum, wireType, m, nil
+	return int(v >> 3), int(v & 0x7), m, nil
 }
 
 func consumeVarint(b []byte) (uint64, int, error) {
@@ -634,12 +384,12 @@ func upperBytesInto(buf []byte, raw []byte) (s string, allocated bool) {
 		return "", false
 	}
 	if len(trimmed) > len(buf) {
-		return strings.ToUpper(string(trimmed)), true
+		return strings.ToUpper(strings.TrimSpace(string(trimmed))), true
 	}
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		if c >= 0x80 {
-			return strings.ToUpper(string(trimmed)), true
+			return strings.ToUpper(strings.TrimSpace(string(trimmed))), true
 		}
 		if c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'
@@ -647,26 +397,6 @@ func upperBytesInto(buf []byte, raw []byte) (s string, allocated bool) {
 		buf[i] = c
 	}
 	return unsafe.String(&buf[0], len(trimmed)), false
-}
-
-func lowerBytesInto(buf []byte, raw []byte) (s string, allocated bool) {
-	if len(raw) > len(buf) {
-		return strings.ToLower(string(raw)), true
-	}
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c >= 0x80 {
-			return strings.ToLower(string(raw)), true
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	if len(raw) == 0 {
-		return "", false
-	}
-	return unsafe.String(&buf[0], len(raw)), false
 }
 
 func trimSpaceBytes(b []byte) []byte {

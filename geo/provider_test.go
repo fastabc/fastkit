@@ -77,7 +77,7 @@ func TestProviderHotReloadCrossFormatAndLKG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 
 	ip := netip.MustParseAddr("203.0.113.10")
 	if got := p.LookupLocation(ip); got.CountryCode != "US" || got.City != "San Jose" {
@@ -205,7 +205,7 @@ func TestProviderUpdaterSourcesAndConditionalGET(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 
 	res, err := p.UpdateNow(context.Background())
 	if err != nil {
@@ -241,7 +241,7 @@ func TestProviderUpdaterSourcesAndConditionalGET(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProvider MaxMind: %v", err)
 	}
-	defer p2.Close()
+	defer func() { _ = p2.Close() }()
 
 	if _, err := p2.UpdateNow(context.Background()); err != nil {
 		t.Fatalf("UpdateNow MaxMind tar.gz: %v", err)
@@ -287,7 +287,7 @@ func TestProviderUpdaterMirrorFallbackAndSizeCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 
 	res, err := p.UpdateNow(context.Background())
 	if err != nil {
@@ -404,5 +404,25 @@ func TestDBIPASNLitePresetURLs(t *testing.T) {
 	if urls[0] != "https://download.db-ip.com/free/dbip-asn-lite-2026-12.mmdb.gz" ||
 		urls[1] != "https://download.db-ip.com/free/dbip-asn-lite-2026-11.mmdb.gz" {
 		t.Fatalf("unexpected DB-IP ASN Lite URLs: %v", urls)
+	}
+}
+
+func TestDBIPPreviousMonthAtMonthEnd(t *testing.T) {
+	for _, tc := range []struct{ day, current, previous string }{
+		{"2026-03-31T23:00:00Z", "2026-03", "2026-02"},
+		{"2024-03-30T00:00:00Z", "2024-03", "2024-02"},
+		{"2027-02-01T02:00:00+08:00", "2027-01", "2026-12"},
+	} {
+		at, err := time.Parse(time.RFC3339, tc.day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{SourceDBIPCityLite, SourceDBIPASNLite} {
+			urls := PresetURLs(source, at)
+			base := "https://download.db-ip.com/free/" + source + "-"
+			if len(urls) != 2 || urls[0] != base+tc.current+".mmdb.gz" || urls[1] != base+tc.previous+".mmdb.gz" {
+				t.Errorf("%s on %s: %v", source, tc.day, urls)
+			}
+		}
 	}
 }
