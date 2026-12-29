@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"time"
 
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/objstore"
@@ -142,8 +141,7 @@ func OpenReadOnly(dir string, opts ReadOnlyOptions) (*ReadOnlyStore, error) {
 		}
 		snap, resolved, retryable, err := loadPointInTimeSnapshot(cleaned, maxSnap, opts.Owner)
 		if err == nil {
-			eng := memengine.New(memengine.Options{})
-			eng.Load(snap, time.Now())
+			eng := memengine.NewFrozen(snap)
 			return &ReadOnlyStore{
 				Store:  objstore.NewReadOnly(eng),
 				engine: eng,

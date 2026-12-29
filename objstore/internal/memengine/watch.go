@@ -128,56 +128,47 @@ func (e *Engine) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan ob
 		return ch, nil
 	default:
 	}
-	now := time.Now()
-	e.mu.Lock()
-	if !e.canReadFastLocked(now) {
-		e.mu.Unlock()
-		unlock := e.lockForWrite()
-		if err := e.ensureReadyLocked(time.Now()); err != nil {
-			unlock()
-			close(ch)
-			return ch, err
-		}
-		id := e.nextWatcherID
-		e.nextWatcherID++
-		w := revisionWatcher{
-			ranges: slices.Clone(ranges),
-			ch:     ch,
-			done:   make(chan struct{}),
-		}
-		e.watchers[id] = w
-		unlock()
-		go func() {
-			select {
-			case <-ctx.Done():
-				e.mu.Lock()
-				e.closeWatchLocked(id)
-				e.mu.Unlock()
-			case <-w.done:
-			}
-		}()
-		return ch, nil
+	unlock, err := e.lockWatch()
+	if err != nil {
+		close(ch)
+		return ch, err
 	}
+	id, w := e.registerLocked(ch, ranges, e.version)
+	unlock()
+	go e.awaitCancellation(ctx, id, w.done)
+	return ch, nil
+}
+
+func (e *Engine) lockWatch() (func(), error) {
+	e.mu.Lock()
+	if e.canReadFastLocked(time.Now()) {
+		return e.mu.Unlock, nil
+	}
+	e.mu.Unlock()
+	unlock := e.lockForWrite()
+	if err := e.ensureReadyLocked(time.Now()); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (e *Engine) registerLocked(ch chan objstore.RevisionBatch, ranges []objstore.Range, minRev int64) (uint64, revisionWatcher) {
 	id := e.nextWatcherID
 	e.nextWatcherID++
-	w := revisionWatcher{
-		ranges: slices.Clone(ranges),
-		ch:     ch,
-		done:   make(chan struct{}),
-	}
+	w := revisionWatcher{ranges: slices.Clone(ranges), minRevision: minRev, ch: ch, done: make(chan struct{})}
 	e.watchers[id] = w
-	e.mu.Unlock()
+	return id, w
+}
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.mu.Lock()
-			e.closeWatchLocked(id)
-			e.mu.Unlock()
-		case <-w.done:
-		}
-	}()
-	return ch, nil
+func (e *Engine) awaitCancellation(ctx context.Context, id uint64, done <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		e.mu.Lock()
+		e.closeWatchLocked(id)
+		e.mu.Unlock()
+	case <-done:
+	}
 }
 
 // WatchFrom implements objstore.ResumeWatcher, replaying retained revisions
@@ -198,20 +189,11 @@ func (e *Engine) WatchFrom(ctx context.Context, afterRevision int64, ranges ...o
 		return ch, nil
 	default:
 	}
-	now := time.Now()
-	var unlock func()
-	e.mu.Lock()
-	if e.canReadFastLocked(now) {
-		unlock = e.mu.Unlock
-	} else {
-		e.mu.Unlock()
-		unlock = e.lockForWrite()
-		if err := e.ensureReadyLocked(time.Now()); err != nil {
-			unlock()
-			ch := make(chan objstore.RevisionBatch)
-			close(ch)
-			return ch, err
-		}
+	unlock, err := e.lockWatch()
+	if err != nil {
+		ch := make(chan objstore.RevisionBatch)
+		close(ch)
+		return ch, err
 	}
 	replay, ok := e.history.replayAfter(afterRevision, ranges)
 	if !ok {
@@ -224,26 +206,9 @@ func (e *Engine) WatchFrom(ctx context.Context, afterRevision int64, ranges ...o
 	for _, b := range replay {
 		ch <- b
 	}
-	id := e.nextWatcherID
-	e.nextWatcherID++
-	w := revisionWatcher{
-		ranges:      slices.Clone(ranges),
-		minRevision: max(afterRevision, e.version),
-		ch:          ch,
-		done:        make(chan struct{}),
-	}
-	e.watchers[id] = w
+	id, w := e.registerLocked(ch, ranges, max(afterRevision, e.version))
 	unlock()
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.mu.Lock()
-			e.closeWatchLocked(id)
-			e.mu.Unlock()
-		case <-w.done:
-		}
-	}()
+	go e.awaitCancellation(ctx, id, w.done)
 	return ch, nil
 }
 

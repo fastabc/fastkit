@@ -195,10 +195,11 @@ func stageApply(ov *batchOverlay, op *BatchOp, now time.Time) (BatchResult, Muta
 	for _, ch := range op.Changes {
 		key := ch.Object.Key.Normalized()
 		current, exists := ov.getObject(key)
-		if !ch.Unconditional && current.Revision != ch.Object.Revision {
-			return BatchResult{Err: objstore.ErrConflict}, Mutation{}, stagedCommit{}, false
+		mutate, err := needsMutation(ch, current.Revision, exists)
+		if err != nil {
+			return BatchResult{Err: err}, Mutation{}, stagedCommit{}, false
 		}
-		if ch.CheckOnly || (ch.Delete && !exists) {
+		if !mutate {
 			continue
 		}
 		mutations = append(mutations, leasedChange{change: ch})

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -480,66 +479,4 @@ func TestEncryptedFKE2FailClosedWatchCancelAndRekeyReport(t *testing.T) {
 	if err := enc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-}
-
-func BenchmarkEncryptedPutGetListRekey(b *testing.B) {
-	ctx := context.Background()
-	var k1, k2 [32]byte
-	_, _ = rand.Read(k1[:])
-	_, _ = rand.Read(k2[:])
-	ring, err := cryptox.NewStaticKeyRing("k1", map[string][32]byte{"k1": k1, "k2": k2})
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = ring.Close() })
-
-	payload := bytes.Repeat([]byte("s"), 512)
-	b.Run("Put", func(b *testing.B) {
-		mem := memory.New()
-		b.Cleanup(func() { _ = mem.Close() })
-		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
-		obj := objstore.Object{Key: objstore.Key{Scope: "default", Kind: "cfg", Name: "hot"}, Data: payload}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			if _, err := enc.Put(ctx, obj); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("Get", func(b *testing.B) {
-		mem := memory.New()
-		b.Cleanup(func() { _ = mem.Close() })
-		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
-		k := objstore.Key{Scope: "default", Kind: "cfg", Name: "hot"}
-		if _, err := enc.Create(ctx, objstore.Object{Key: k, Data: payload}); err != nil {
-			b.Fatal(err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			if _, err := enc.Get(ctx, k); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("List100", func(b *testing.B) {
-		mem := memory.New()
-		b.Cleanup(func() { _ = mem.Close() })
-		enc, _ := encrypted.Wrap(mem, encrypted.Policy{Scope: "bench", ProtectAll: true, Keys: ring})
-		for i := range 100 {
-			k := objstore.Key{Scope: "default", Kind: "cfg", Name: fmt.Sprintf("k-%03d", i)}
-			if _, err := enc.Create(ctx, objstore.Object{Key: k, Data: payload}); err != nil {
-				b.Fatal(err)
-			}
-		}
-		r := objstore.Range{Scope: "default", Kind: "cfg"}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			if items, err := enc.List(ctx, r); err != nil || len(items) != 100 {
-				b.Fatalf("List = (%d, %v)", len(items), err)
-			}
-		}
-	})
 }

@@ -364,13 +364,11 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 	for _, ch := range changes {
 		key := ch.Object.Key.Normalized()
 		current, exists := e.objects[key]
-		if !ch.Unconditional && current.Revision != ch.Object.Revision {
-			return 0, objstore.ErrConflict
+		mutate, err := needsMutation(ch, current.Revision, exists)
+		if err != nil {
+			return 0, err
 		}
-		if ch.CheckOnly {
-			continue
-		}
-		if ch.Delete && !exists {
+		if !mutate {
 			continue
 		}
 		mutations = append(mutations, leasedChange{change: ch})
@@ -451,4 +449,12 @@ func (e *Engine) applyChanges(ctx context.Context, changes []objstore.Change, to
 	}
 	e.broadcastRevisionLocked(batch)
 	return batch.Revision, nil
+}
+
+// Check the entire read set before looking up target leases in either view.
+func needsMutation(ch objstore.Change, rev int64, exists bool) (bool, error) {
+	if !ch.Unconditional && ch.Object.Revision != rev {
+		return false, objstore.ErrConflict
+	}
+	return !ch.CheckOnly && (!ch.Delete || exists), nil
 }

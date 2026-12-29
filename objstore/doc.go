@@ -1,5 +1,6 @@
-// Package objstore defines a domain-neutral, versioned, atomic object and lease
-// storage contract shared across single-node (memory, file/WAL) and distributed
-// (etcd) backends, along with optional zero-decryption metadata listing,
-// leader-fenced transactions, and transparent AES-256-GCM encryption wrappers.
+// Package objstore defines versioned atomic object and lease contracts.
+// Memory, file (snapshot and WAL), bbolt and etcd provide storage. The
+// encrypted package wraps a Store. The bbolt and etcd drivers are separate
+// Go modules. Optional capabilities include metadata listing, resumable
+// observation and named leases for leader fencing.
 package objstore

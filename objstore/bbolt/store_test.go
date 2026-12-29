@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -21,10 +22,6 @@ import (
 func openTestStore(t *testing.T, opts bbolt.Options) *bbolt.Store {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
-	if !opts.NoSync {
-		// Speed up conformance tests without relaxing durability tests that set explicit options.
-		opts.NoSync = true
-	}
 	st, err := bbolt.Open(dir, opts)
 	if err != nil {
 		t.Fatalf("bbolt.Open: %v", err)
@@ -35,7 +32,7 @@ func openTestStore(t *testing.T, opts bbolt.Options) *bbolt.Store {
 
 func TestConformance(t *testing.T) {
 	conformance.RunBackend(t, func(t *testing.T) conformance.Backend {
-		return openTestStore(t, bbolt.Options{})
+		return openTestStore(t, bbolt.Options{NoSync: true})
 	}, conformance.Options{
 		ObjectLeaseTTL: 80 * time.Millisecond,
 	})
@@ -192,7 +189,7 @@ func TestCompactToAndConcurrentCAS(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range perWorker {
-				_, err := objstore.UpdateJSON[int](ctx, st, counterKey, 64, func(v *int, _ bool) error {
+				_, err := objstore.UpdateJSON[int](ctx, st, counterKey, workers*perWorker, func(v *int, _ bool) error {
 					*v++
 					return nil
 				})
@@ -226,9 +223,34 @@ func TestCompactToAndConcurrentCAS(t *testing.T) {
 	if _, err := st.DeleteBatch(ctx, keys[:190]); err != nil {
 		t.Fatal(err)
 	}
-	dest := filepath.Join(t.TempDir(), "compacted.bolt")
+	id, err := st.GrantLease(ctx, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutWithLease(ctx, objstore.Object{Key: keys[199], Data: payload, Labels: map[string]string{"a": "b"}}, id); err != nil {
+		t.Fatal(err)
+	}
+	ranges := []objstore.Range{{}}
+	want, err := st.View(ctx, ranges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(t.TempDir(), "backup")
+	if err := os.Mkdir(backup, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(backup, "state.bolt")
 	if err := st.CompactTo(ctx, dest); err != nil {
 		t.Fatalf("CompactTo: %v", err)
+	}
+	ro, err := bbolt.OpenReadOnly(filepath.Dir(dest), bbolt.ReadOnlyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+	restored, err := ro.View(ctx, ranges)
+	if err != nil || !reflect.DeepEqual(want, restored) {
+		t.Fatalf("compact copy mismatch at revision %d: %v", want.Revision, err)
 	}
 	origInfo, err := os.Stat(filepath.Join(st.Dir(), "state.bolt"))
 	if err != nil {

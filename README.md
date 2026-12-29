@@ -23,13 +23,13 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 go get github.com/fastabc/fastkit
 ```
 
-Optional cross-platform memory probe submodule (Go 1.26+ for the new candidate; needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
+Optional cross-platform memory probe submodule (Go 1.26+, needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
 ```
 
-Optional embedded bbolt backend for single-node storage (Go `1.26.0+`). Run this after the first bbolt module tag is available:
+Optional embedded bbolt backend for single-node storage (Go `1.26.0+`):
 
 ```bash
 go get github.com/fastabc/fastkit/objstore/bbolt
@@ -94,6 +94,10 @@ go get github.com/fastabc/fastkit/objstore/etcd
 ### Bounded object queries and fenced writes
 
 `objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` returns the first matching keys and revisions in decoded scope/kind/name order; it does not expose payload, labels, logical timestamps or lease IDs. `ListMeta` without `KeysOnly` retains full metadata. `View` uses one revision; `Watch`/`Follow` reject truncated or projected ranges. `Apply` supports leased create/update and ordinary `CheckOnly` preconditions in the same atomic transaction. A rejected fence or expired lease changes no objects. Check `objstore.IsFenceRejected(err)` before retrying a conflict: a `*objstore.FenceError` matches both `objstore.ErrFenceRejected` and `objstore.ErrConflict`, and the rejected token must not be retried. Existing WAL records remain readable. For private file replacement, use `fsx.WriteFileAtomicAt` on the root returned by `OpenPrivateRoot` and inspect both `Renamed` and `Durable`.
+
+Use `file.OpenReadOnly` for a frozen point-in-time snapshot. The snapshot retains object lease IDs across TTLs. Reopen to refresh it. `objstore.NewReadOnly(live)` follows the live store. An ordinary `Put` or `UpdateJSON` detaches the prior lease. Use `PutWithLease` with the observed revision and lease ID to keep the binding. A closed watch requires a new `View` before resuming. The cursor is exclusive and can be ahead of the current revision.
+
+`lifecycle.TwoPhase` owns each published instance. Repeating the current pointer is safe. After switching away, construct a fresh instance for rollback. A drain callback must honor cancellation.
 
 ## Quick Examples
 
@@ -262,10 +266,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.5 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6 RELEASE_CHECK=1
 ```
 
-The v0.3.5 root candidate renames `objstore.ErrNotFenced` / `IsNotFenced` to `ErrFenceRejected` / `IsFenceRejected` without aliases. If you use the published etcd adapter v0.3.4, keep root v0.3.3 until the matching adapter is available, then upgrade both together.
+The [v0.3.6 candidate](CHANGELOG.md) targets compatibility with the published v0.3.5 API and disk formats; it is not a published upgrade. The bbolt fixes require a separate driver upgrade after its tag is published. Consumers coming from before v0.3.5 must use `ErrFenceRejected` and `IsFenceRejected`. Pair this root with the etcd adapter v0.3.5 or a verified compatible later version.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

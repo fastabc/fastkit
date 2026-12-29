@@ -7,8 +7,8 @@ export GOWORK := off
 export GOTOOLCHAIN := local
 
 GO ?= go
-# Development releases do not promise compatibility with older SDKs. Opt in
-# to an independent API diagnostic by selecting an explicit published base.
+# Local diagnostics skip comparison by default. Release qualification must
+# explicitly select the verified published base for each SDK.
 BASE ?= none
 API_VERSION ?= next-patch
 API_TARGET ?= all
@@ -54,7 +54,7 @@ check-submodule-deps:
 	@if [ -f objstore/etcd/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh etcd; fi
 
 deps-check:
-	GO="$(GO)" python3 -B tools/fk.py repo deps
+	GO="$(GO)" python3 -B tools/fk.py repo deps $(SUBMODULES)
 
 purity-check:
 	python3 -B tools/fk.py repo purity

@@ -40,7 +40,7 @@ type PrepareFn[T any] func(ctx context.Context, next *T) error
 // DrainFn runs asynchronously after an atomic swap commits.
 type DrainFn[T any] func(ctx context.Context, old *T) error
 
-// CloseFn releases old state after DrainFn completes or times out.
+// CloseFn releases old state after DrainFn returns. Timeouts are cooperative.
 type CloseFn[T any] func(old *T) error
 
 // Recorder receives swap and drain lifecycle metrics.
@@ -56,10 +56,15 @@ func (NopRecorder) Record(string, time.Duration, time.Duration) {}
 // TwoPhase swaps state atomically after prepare succeeds, then drains the old
 // state asynchronously. Logger is optional (nil keeps TwoPhase silent).
 // Configure Metrics and Logger before calling Swap/Publish.
+//
+// Publishing transfers ownership. Repeating the current pointer is allowed.
+// Never republish an instance once replaced or uninstalled, even if it is
+// still draining. Roll back by constructing a fresh instance. Drain and
+// close hooks must not call Close on their own TwoPhase.
 type TwoPhase[T any] struct {
 	current atomic.Pointer[T]
 	swapMu  sync.Mutex
-	wg      sync.WaitGroup
+	pending map[chan struct{}]struct{}
 	prepare PrepareFn[T]
 	drain   DrainFn[T]
 	close   CloseFn[T]
@@ -79,67 +84,100 @@ func (t *TwoPhase[T]) Current() *T { return t.current.Load() }
 // Swap installs next after prepare succeeds and drains old asynchronously.
 func (t *TwoPhase[T]) Swap(ctx context.Context, next *T, drainTimeout time.Duration) error {
 	t.swapMu.Lock()
-	defer t.swapMu.Unlock()
-
 	start := time.Now()
-	metricsSink := t.Metrics
-	if t.prepare != nil {
-		if err := t.prepare(ctx, next); err != nil {
-			recordTwoPhaseResult(metricsSink, "prepare_failed", time.Since(start), 0)
-			return err
+	sink := t.Metrics
+	var result string
+	var err error
+	func() {
+		defer t.swapMu.Unlock()
+		if t.prepare != nil {
+			if err = t.prepare(ctx, next); err != nil {
+				result = "prepare_failed"
+				return
+			}
 		}
-	}
-	t.publishLocked(next, drainTimeout, start)
-	return nil
+		result = t.publishLocked(next, drainTimeout)
+	}()
+	recordTwoPhaseResult(sink, result, time.Since(start), 0)
+	return err
 }
 
-// Publish installs an already-prepared value atomically and drains old asynchronously.
+// Publish installs an already-prepared instance. It must be fresh or current.
 func (t *TwoPhase[T]) Publish(next *T, drainTimeout time.Duration) {
 	t.swapMu.Lock()
-	defer t.swapMu.Unlock()
-	t.publishLocked(next, drainTimeout, time.Now())
+	start := time.Now()
+	sink := t.Metrics
+	result := t.publishLocked(next, drainTimeout)
+	t.swapMu.Unlock()
+	recordTwoPhaseResult(sink, result, time.Since(start), 0)
 }
 
-// Close uninstalls the currently active value, drains and closes it under ctx,
-// and waits for any previously retired background drains to finish or until ctx
-// is canceled.
+// Close uninstalls and synchronously drains the current value under ctx.
+// It waits for retirements outstanding at that instant, including those of
+// concurrent Close calls. A canceled wait can be retried. Later publications
+// start a new generation and do not extend this wait. Hooks must observe ctx.
+// Cancellation during the synchronous drain is reported after cleanup.
 func (t *TwoPhase[T]) Close(ctx context.Context) error {
 	t.swapMu.Lock()
 	old := t.current.Swap(nil)
-	metricsSink, logger := t.Metrics, t.Logger
-	t.swapMu.Unlock()
-
+	sink, logger := t.Metrics, t.Logger
+	waiting := make([]chan struct{}, 0, len(t.pending))
+	for done := range t.pending {
+		waiting = append(waiting, done)
+	}
+	var done chan struct{}
 	if old != nil {
-		t.drainOldContext(ctx, old, metricsSink, logger)
+		done = t.beginLocked()
 	}
-	done := make(chan struct{})
-	go func() {
-		t.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration, start time.Time) {
-	metricsSink, logger := t.Metrics, t.Logger
-	old := t.current.Swap(next)
-	if old == nil {
-		recordTwoPhaseResult(metricsSink, "ok_initial", time.Since(start), 0)
-		return
-	}
-	if old != next {
-		t.wg.Add(1)
-		go func() {
-			defer t.wg.Done()
-			t.drainOld(old, drainTimeout, metricsSink, logger)
+	t.swapMu.Unlock()
+	if old != nil {
+		func() {
+			defer t.finish(done)
+			t.drainOldContext(ctx, old, sink, logger)
 		}()
 	}
-	recordTwoPhaseResult(metricsSink, "ok", time.Since(start), 0)
+	for _, ch := range waiting {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
+}
+
+// One completion signal per outstanding retirement, shared by all waiters.
+// No waiter goroutine or completed instance is retained after cancellation.
+func (t *TwoPhase[T]) beginLocked() chan struct{} {
+	if t.pending == nil {
+		t.pending = make(map[chan struct{}]struct{})
+	}
+	done := make(chan struct{})
+	t.pending[done] = struct{}{}
+	return done
+}
+
+func (t *TwoPhase[T]) finish(done chan struct{}) {
+	t.swapMu.Lock()
+	delete(t.pending, done)
+	close(done)
+	t.swapMu.Unlock()
+}
+
+func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration) string {
+	old := t.current.Swap(next)
+	if old == nil {
+		return "ok_initial"
+	}
+	if old != next {
+		sink, logger := t.Metrics, t.Logger
+		done := t.beginLocked()
+		go func() {
+			defer t.finish(done)
+			t.drainOld(old, drainTimeout, sink, logger)
+		}()
+	}
+	return "ok"
 }
 
 func (t *TwoPhase[T]) drainOld(old *T, drainTimeout time.Duration, metricsSink Recorder, logger *slog.Logger) {

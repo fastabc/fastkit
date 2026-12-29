@@ -135,7 +135,8 @@ type Range struct {
 	Scope      string
 	Kind       string
 	NamePrefix string
-	// Limit caps returned matches; zero is unlimited, negative is invalid.
+	// Limit caps returned matches after ordering. Zero is unlimited and negative
+	// is invalid. A backend may still scan all candidates.
 	Limit int
 	// KeysOnly returns Key and Revision; Data, Labels, Lease and UpdatedAt
 	// are omitted. It avoids reading/decrypting stored payloads when supported.
@@ -213,7 +214,8 @@ func ValidateChanges(changes []Change) error {
 }
 
 // Store is the unified, atomic, versioned object storage contract implemented
-// by memory, file (Snapshot+WAL), encrypted, and etcd backends.
+// by memory, file (snapshot and WAL), bbolt and etcd. The encrypted wrapper
+// adds envelope encryption to an existing Store.
 type Store interface {
 	Get(ctx context.Context, key Key) (Object, error)
 	List(ctx context.Context, r Range) ([]Object, error)
@@ -320,7 +322,9 @@ func lessKey(a, b Key) bool {
 }
 
 // UpdateJSON retries a JSON read-modify-write on version conflicts. Creation is
-// atomic; a FenceError returns immediately without retrying.
+// atomic. A FenceError returns immediately without retrying. Updates use
+// ordinary Put, detaching any existing object lease. To retain a binding,
+// use a revision-checked PutWithLease with the observed LeaseID instead.
 func UpdateJSON[T any](ctx context.Context, st Store, key Key, attempts int, fn func(*T, bool) error) (Object, error) {
 	for range attempts {
 		if err := ctx.Err(); err != nil {

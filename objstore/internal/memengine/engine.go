@@ -153,43 +153,71 @@ func (e *Engine) lockForWrite() func() {
 
 // SnapshotLocked returns a deterministic Snapshot while holding e.mu.
 func (e *Engine) SnapshotLocked() Snapshot {
+	snap := CaptureLocked(e)
+	SortSnapshot(snap)
+	return snap
+}
+
+// CaptureLocked copies owned data and its WAL position under the engine lock.
+// The caller can order this independent copy after releasing the lock.
+func CaptureLocked(e *Engine) Snapshot {
 	snap := Snapshot{Version: e.version, LogSeq: e.logSeq}
 	if len(e.objects) > 0 {
 		snap.Objects = make([]objstore.Object, 0, len(e.objects))
 		for _, obj := range e.objects {
 			snap.Objects = append(snap.Objects, obj.Clone())
 		}
-		objstore.SortObjects(snap.Objects)
 	}
 	if len(e.leases) > 0 {
 		snap.Leases = make([]objstore.Lease, 0, len(e.leases))
 		for _, l := range e.leases {
 			snap.Leases = append(snap.Leases, l)
 		}
-		sort.Slice(snap.Leases, func(i, j int) bool { return snap.Leases[i].Name < snap.Leases[j].Name })
 	}
 	if len(e.persistedLeases) > 0 {
 		snap.ObjectLeases = make([]StoredObjectLease, 0, len(e.persistedLeases))
 		for id, ttl := range e.persistedLeases {
 			snap.ObjectLeases = append(snap.ObjectLeases, StoredObjectLease{ID: id, TTL: ttl})
 		}
-		slices.SortFunc(snap.ObjectLeases, func(a, b StoredObjectLease) int {
-			if a.ID < b.ID {
-				return -1
-			}
-			if a.ID > b.ID {
-				return 1
-			}
-			return 0
-		})
 	}
 	return snap
+}
+
+// SortSnapshot orders the private slices of a captured snapshot in place.
+func SortSnapshot(snap Snapshot) {
+	if len(snap.Objects) > 1 {
+		objstore.SortObjects(snap.Objects)
+	}
+	if len(snap.Leases) > 1 {
+		sort.Slice(snap.Leases, func(i, j int) bool { return snap.Leases[i].Name < snap.Leases[j].Name })
+	}
+	slices.SortFunc(snap.ObjectLeases, func(a, b StoredObjectLease) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
 }
 
 // Load populates the engine from a persisted Snapshot before serving traffic.
 func (e *Engine) Load(snap Snapshot, now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.load(snap, now, false)
+}
+
+// NewFrozen restores a read-only point-in-time image. Retain the persisted
+// lease IDs and TTLs but never arm expiration, including on lazy read paths.
+func NewFrozen(snap Snapshot) *Engine {
+	e := New(Options{})
+	e.load(snap, time.Time{}, true)
+	return e
+}
+
+func (e *Engine) load(snap Snapshot, now time.Time, frozen bool) {
 	e.version = snap.Version
 	e.logSeq = max(snap.LogSeq, snap.Version)
 	e.history.reset(snap.Version)
@@ -239,6 +267,9 @@ func (e *Engine) Load(snap Snapshot, now time.Time) {
 			ttl = defaultRecoveredLeaseTTL
 		}
 		e.persistedLeases[persisted.ID] = ttl
+		if frozen {
+			continue
+		}
 		lease := &objectLease{
 			id:        persisted.ID,
 			ttl:       ttl,
@@ -248,6 +279,9 @@ func (e *Engine) Load(snap Snapshot, now time.Time) {
 		}
 		e.objectLeases[persisted.ID] = lease
 		e.leaseHeap = append(e.leaseHeap, lease)
+	}
+	if frozen {
+		return
 	}
 	for _, obj := range e.objects {
 		if obj.Lease <= 0 {

@@ -14,10 +14,10 @@ const (
 )
 
 type watchSub struct {
-	id     uint64
-	ranges []objstore.Range
-	ch     chan objstore.RevisionBatch
-	closed bool
+	minRevision int64
+	ranges      []objstore.Range
+	ch          chan objstore.RevisionBatch
+	stop        func() bool
 }
 
 // watchHub retains a bounded ring of recent RevisionBatches and fans out live
@@ -30,6 +30,7 @@ type watchHub struct {
 	maxHistory   int
 	bufSize      int
 	history      []objstore.RevisionBatch
+	oldest       int
 	nextID       uint64
 	subs         map[uint64]*watchSub
 }
@@ -50,28 +51,30 @@ func newWatchHub(initialRev int64, maxHistory, bufSize int) *watchHub {
 	}
 }
 
-func (h *watchHub) publish(batch objstore.RevisionBatch) {
+func (h *watchHub) publish(batch objstore.RevisionBatch, stops []func() bool) []func() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return
+		return stops
 	}
 	if batch.Revision > h.currentRev {
 		h.currentRev = batch.Revision
 	}
 	if len(batch.Events) == 0 {
-		return
+		return stops
 	}
 	stored := objstore.FilterRevision(batch, nil)
-	h.history = append(h.history, stored)
-	if len(h.history) > h.maxHistory {
-		evicted := h.history[0]
-		h.history = h.history[1:]
-		if evicted.Revision > h.baseRevision {
-			h.baseRevision = evicted.Revision
-		}
+	if len(h.history) < h.maxHistory {
+		h.history = append(h.history, stored)
+	} else {
+		h.baseRevision = h.history[h.oldest].Revision
+		h.history[h.oldest] = stored
+		h.oldest = (h.oldest + 1) % h.maxHistory
 	}
 	for id, sub := range h.subs {
+		if stored.Revision <= sub.minRevision {
+			continue
+		}
 		filtered := objstore.FilterRevision(stored, sub.ranges)
 		if len(filtered.Events) == 0 {
 			continue
@@ -80,11 +83,12 @@ func (h *watchHub) publish(batch objstore.RevisionBatch) {
 		case sub.ch <- filtered:
 		default:
 			// Slow consumer: close so caller resynchronizes via View.
-			sub.closed = true
-			close(sub.ch)
-			delete(h.subs, id)
+			if stop := h.removeLocked(id); stop != nil {
+				stops = append(stops, stop)
+			}
 		}
 	}
+	return stops
 }
 
 func (h *watchHub) advanceRevision(rev int64) {
@@ -130,20 +134,22 @@ func (h *watchHub) watchFrom(ctx context.Context, afterRevision int64, ranges []
 	// Collect buffered batches strictly after afterRevision.
 	clonedRanges := slices.Clone(ranges)
 	var replay []objstore.RevisionBatch
-	for _, b := range h.history {
+	for i := range h.history {
+		b := h.history[(h.oldest+i)%len(h.history)]
 		if b.Revision <= afterRevision {
 			continue
 		}
 		filtered := objstore.FilterRevision(b, clonedRanges)
-		if len(filtered.Events) > 0 {
-			replay = append(replay, filtered)
+		if len(filtered.Events) == 0 {
+			continue
 		}
-	}
-	if len(replay) > h.bufSize {
-		// Cannot buffer full replay without blocking the publisher; close for resync.
-		h.mu.Unlock()
-		close(out)
-		return out, nil
+		if len(replay) == h.bufSize {
+			// A partial replay would hide a gap from the subscriber.
+			h.mu.Unlock()
+			close(out)
+			return out, nil
+		}
+		replay = append(replay, filtered)
 	}
 	for _, b := range replay {
 		out <- b
@@ -152,39 +158,54 @@ func (h *watchHub) watchFrom(ctx context.Context, afterRevision int64, ranges []
 	h.nextID++
 	id := h.nextID
 	sub := &watchSub{
-		id:     id,
-		ranges: clonedRanges,
-		ch:     out,
+		minRevision: max(afterRevision, h.currentRev),
+		ranges:      clonedRanges,
+		ch:          out,
 	}
 	h.subs[id] = sub
 	h.mu.Unlock()
 
-	context.AfterFunc(ctx, func() {
+	// Register outside the hub lock. Slow readers and Close may already
+	// have removed the subscription by the time AfterFunc returns.
+	stop := context.AfterFunc(ctx, func() {
 		h.mu.Lock()
-		defer h.mu.Unlock()
-		if existing, ok := h.subs[id]; ok {
-			delete(h.subs, id)
-			if !existing.closed {
-				existing.closed = true
-				close(existing.ch)
-			}
-		}
+		h.removeLocked(id)
+		h.mu.Unlock()
 	})
+	h.mu.Lock()
+	attached := h.subs[id] == sub
+	if attached {
+		sub.stop = stop
+	}
+	h.mu.Unlock()
+	if !attached {
+		stop()
+	}
 	return out, nil
+}
+
+func (h *watchHub) removeLocked(id uint64) func() bool {
+	sub := h.subs[id]
+	if sub == nil {
+		return nil
+	}
+	delete(h.subs, id)
+	close(sub.ch)
+	return sub.stop
 }
 
 func (h *watchHub) close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return
-	}
 	h.closed = true
-	for id, sub := range h.subs {
-		delete(h.subs, id)
-		if !sub.closed {
-			sub.closed = true
-			close(sub.ch)
+	h.history = nil
+	var stops []func() bool
+	for id := range h.subs {
+		if stop := h.removeLocked(id); stop != nil {
+			stops = append(stops, stop)
 		}
+	}
+	h.mu.Unlock()
+	for _, stop := range stops {
+		stop()
 	}
 }

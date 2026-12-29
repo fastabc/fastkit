@@ -1,11 +1,14 @@
 package file_test
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -210,6 +213,15 @@ func TestOpenReadOnlyWithEncryptedWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = encRO.Close() }()
+	defer func() { _ = encWriter.Close() }()
+	fenced := encRO.Fenced(nil)
+	if _, ok := objstore.LeaseStoreOf(fenced); !ok || !objstore.IsReadOnly(fenced) || !objstore.SupportsResumeWatch(fenced) {
+		t.Fatal("lost read-only capabilities")
+	}
+	if _, err := fenced.Put(ctx, objstore.Object{Key: key}); !errors.Is(err, objstore.ErrReadOnly) {
+		t.Fatalf("fenced put: %v", err)
+	}
 	if !objstore.IsReadOnly(encRO) {
 		t.Fatal("IsReadOnly(encrypted(file.OpenReadOnly)) = false")
 	}
@@ -219,5 +231,91 @@ func TestOpenReadOnlyWithEncryptedWrapper(t *testing.T) {
 	}
 	if _, err := encRO.Put(ctx, got); !errors.Is(err, objstore.ErrReadOnly) {
 		t.Fatalf("encRO.Put = %v, want ErrReadOnly", err)
+	}
+}
+
+func TestFrozenObjectLease(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "db")
+	st, err := file.Open(dir, file.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	const ttl = 250 * time.Millisecond
+	id, err := st.GrantLease(ctx, ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := st.CreateWithLease(ctx, objstore.Object{Key: objstore.Key{Kind: "cfg", Name: "a"}, Labels: map[string]string{"a": "b"}, Data: []byte("data")}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromWAL, err := file.OpenReadOnly(dir, file.ReadOnlyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fromWAL.Close() }()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest := func() map[string][32]byte {
+		files := make(map[string][32]byte)
+		if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				files[path] = [32]byte{}
+				return nil
+			}
+			b, err := os.ReadFile(path)
+			files[path] = sha256.Sum256(b)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := digest()
+	ro, err := file.OpenReadOnly(dir, file.ReadOnlyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := ro.Watch(watchCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch:
+		t.Fatal("snapshot emitted an expiry")
+	case <-time.After(ttl + 50*time.Millisecond):
+	}
+	for _, r := range []*file.ReadOnlyStore{fromWAL, ro} {
+		v, err := r.View(ctx, []objstore.Range{{}})
+		if err != nil || v.Revision != obj.Revision || !reflect.DeepEqual(v.Objects[objstore.Range{}], []objstore.Object{obj}) {
+			t.Fatalf("snapshot changed: rev %d, %v", v.Revision, err)
+		}
+		if rev, err := r.Apply(ctx, []objstore.Change{{Object: objstore.Object{Key: obj.Key, Revision: obj.Revision}, CheckOnly: true}}); rev != obj.Revision || err != nil {
+			t.Fatal(rev, err)
+		}
+	}
+	cancel()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expiry on cancel")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch leaked")
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before, digest()) {
+		t.Fatal("read-only modified directory")
 	}
 }

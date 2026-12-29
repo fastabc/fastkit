@@ -7,7 +7,8 @@ import (
 
 // Options customizes an in-memory Store.
 type Options struct {
-	// WatchBuffer sets per-watcher channel capacity (default 1024).
+	// WatchBuffer sets live capacity in revision batches (default 1024).
+	// Replay may expand it to fit retained matches. Slow readers must resync.
 	WatchBuffer int
 	// WatchHistory sets how many recent revision batches are retained for
 	// WatchFrom replay (default 1024).

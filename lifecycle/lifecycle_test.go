@@ -229,3 +229,81 @@ func TestTwoPhaseCloseDrainsActiveAndPending(t *testing.T) {
 		t.Fatalf("drained=%d closed=%d, want 2/2", drained.Load(), closed.Load())
 	}
 }
+
+func TestTwoPhaseCloseActiveCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	closed := make(chan struct{})
+	tp := NewTwoPhase[int](nil, func(ctx context.Context, _ *int) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}, func(*int) error {
+		close(closed)
+		return nil
+	})
+	tp.Publish(new(int), time.Second)
+	done := make(chan error, 1)
+	go func() { done <- tp.Close(ctx) }()
+	<-entered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close after active drain canceled: got %v, want context.Canceled", err)
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("active instance was not closed before Close returned")
+	}
+	if err := tp.Close(t.Context()); err != nil {
+		t.Fatalf("retry after cancellation: %v", err)
+	}
+}
+
+func TestTwoPhaseCloseGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, rollback := 1, 2, 1
+		entered, release := make(chan struct{}), make(chan struct{})
+		closed := make(chan *int, 3)
+		tp := NewTwoPhase[int](nil, func(_ context.Context, v *int) error {
+			if v == &a {
+				close(entered)
+				<-release
+			}
+			return nil
+		}, func(v *int) error { closed <- v; return nil })
+		tp.Publish(&a, time.Second)
+		done := make(chan error, 2)
+		go func() { done <- tp.Close(t.Context()) }()
+		<-entered
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := tp.Close(canceled); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		go func() { done <- tp.Close(t.Context()) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("concurrent Close ignored drain")
+		}
+		tp.Publish(&b, time.Second)
+		tp.Publish(&rollback, time.Second)
+		synctest.Wait()
+		if len(closed) != 1 || <-closed != &b {
+			t.Fatal("unexpected retirement")
+		}
+		close(release)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if <-closed != &a || tp.Current() != &rollback {
+			t.Fatal("retired rollback instance")
+		}
+		if err := tp.Close(t.Context()); err != nil || <-closed != &rollback {
+			t.Fatal(err)
+		}
+	})
+}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/objstore"
+	"github.com/fastabc/fastkit/syncx"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -31,10 +32,12 @@ var (
 
 // Options customizes embedded bbolt Store behavior.
 type Options struct {
-	// WatchBuffer sets per-watcher channel capacity (default 1024).
+	// WatchBuffer caps live and replay batches per watcher (default 1024).
+	// Overflow closes the stream. Rebuild with View and WatchFrom.
 	WatchBuffer int
 	// WatchHistory sets how many recent revision batches are retained in memory
-	// for ResumeWatcher.WatchFrom replay (default 1024).
+	// for ResumeWatcher.WatchFrom replay (default 1024). Eviction and restart
+	// discard history. A cursor before the retained window requires a new View.
 	WatchHistory int
 	// LeaseSweepInterval controls background expiry polling for TTL object
 	// leases (default 20ms).
@@ -65,6 +68,8 @@ type Store struct {
 	hub      *watchHub
 	readOnly bool
 
+	writer      syncx.Gate
+	expiry      expiryHint // serialized by writer, unknown on open
 	mu          sync.RWMutex
 	closed      bool
 	stopSweep   chan struct{}
@@ -149,6 +154,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 
 	s := &Store{
+		writer:    syncx.NewGate(),
 		db:        db,
 		root:      root,
 		lock:      lock,

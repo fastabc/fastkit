@@ -2,7 +2,7 @@
 # release floor numerically, including patch level (1.26.10 > 1.26.9).
 # Return 1 only for a known lower toolchain. Invalid input aborts the gate.
 optional_go_supported() {
-    floor=$(awk '$1 == "go" { print $2 }' "$1/go.mod") || exit 2
+    floor=$(awk '{sub("//.*", "")} $1 == "go" {if (NF != 2 || seen++) exit 2; print $2}' "$1/go.mod") || exit 2
     if awk -v active="$2" -v floor="$floor" 'BEGIN {
         if (floor !~ /^[0-9]+[.][0-9]+([.][0-9]+)?$/ ||
             active !~ /^go[0-9]+[.][0-9]+([.][0-9]+|(beta|rc)[0-9]+)?$/) exit 2

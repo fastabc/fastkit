@@ -151,15 +151,3 @@ func (r *Replayer) Build() Snapshot {
 	}
 	return out
 }
-
-// ApplyMutations folds committed WAL mutations onto base Snapshot in order.
-func ApplyMutations(base Snapshot, mutations []Mutation) Snapshot {
-	if len(mutations) == 0 {
-		return base
-	}
-	rep := NewReplayer(base)
-	for _, m := range mutations {
-		rep.Apply(m)
-	}
-	return rep.Build()
-}

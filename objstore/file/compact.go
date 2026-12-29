@@ -35,10 +35,9 @@ func (s *Store) triggerBackgroundCompact() {
 	}
 }
 
-// compactBackground takes a microsecond snapshot under Engine lock and rotates
-// the WAL under commitMu (never blocking concurrent reads on disk I/O), then
-// encodes, fsyncs, and atomically renames snapshot.fks completely lock-free,
-// and finally reclaims covered WAL segments via TruncateBefore(cutSeq).
+// compactBackground copies the full state under the engine lock. Rotate
+// and the WAL cut share the same commit boundary. Sorting, encoding and
+// publishing the private copy hold neither the engine nor the writer lock.
 func (s *Store) compactBackground() error {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
@@ -50,7 +49,7 @@ func (s *Store) compactBackground() error {
 		s.pipeline.commitMu.Unlock()
 		return os.ErrClosed
 	}
-	snap := s.SnapshotLocked()
+	snap := memengine.CaptureLocked(s.Engine)
 	s.Unlock()
 
 	if err := s.log.Rotate(); err != nil {
@@ -66,6 +65,7 @@ func (s *Store) compactBackground() error {
 	bytesBefore := s.walBytes.Load()
 	s.pipeline.commitMu.Unlock()
 
+	memengine.SortSnapshot(snap)
 	if err := s.writeSnapshotAtomic(snap); err != nil {
 		return err
 	}

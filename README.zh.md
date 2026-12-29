@@ -23,13 +23,13 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 go get github.com/fastabc/fastkit
 ```
 
-可选内存探针（新候选需 Go 1.26+；仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
+可选内存探针（需 Go 1.26+，仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
 ```
 
-可选的单机 bbolt 存储驱动需要 Go `1.26.0+`，请在首个 bbolt 子模块标签发布后执行：
+可选的单机 bbolt 存储驱动需要 Go `1.26.0+`：
 
 ```bash
 go get github.com/fastabc/fastkit/objstore/bbolt
@@ -96,6 +96,10 @@ go get github.com/fastabc/fastkit/objstore/etcd
 ### 有界对象查询与带围栏的写入
 
 `objstore.Range{Scope: "tenant", Kind: "config", Limit: 10, KeysOnly: true}` 按解码后的 scope/kind/name 顺序返回匹配的键及 revision，不返回 payload、label、逻辑时间戳或 Lease ID。常规 `ListMeta` 保留完整元数据，`View` 固定同一 revision，`Watch`/`Follow` 拒绝投影或截断范围。`Apply` 在同一原子事务里支持带 Lease 创建/更新与 `CheckOnly` 前置条件；围栏拒绝或租约过期绝不部分修改对象。重试冲突前先检查 `objstore.IsFenceRejected(err)`：`*objstore.FenceError` 同时匹配 `objstore.ErrFenceRejected` 和 `objstore.ErrConflict`，不能持被拒绝的令牌重试。旧有 WAL 记录仍可读取。私有文件替换使用 `OpenPrivateRoot` 返回的根目录句柄及 `fsx.WriteFileAtomicAt`，检查 `Renamed` 与 `Durable`。
+
+`file.OpenReadOnly` 固定打开时的快照，跨过 TTL 仍保留对象与租约 ID，要刷新需重新打开。`objstore.NewReadOnly(live)` 可见活库变化。普通 `Put` 和 `UpdateJSON` 会解除原租约绑定。要保留绑定，请携带读到的版本与租约 ID 调用 `PutWithLease`。观察流关闭后重新取得 `View` 再续订，游标是排他下界，也可领先当前版本。
+
+`lifecycle.TwoPhase` 接管已发布实例。可重复发布当前指针，切换后回滚须新建实例。排空回调应响应取消。
 
 ## 快速示例
 
@@ -263,10 +267,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.5 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.6 RELEASE_CHECK=1
 ```
 
-根 SDK v0.3.5 候选将 `objstore.ErrNotFenced` / `IsNotFenced` 更名为 `ErrFenceRejected` / `IsFenceRejected`，不保留旧别名。使用已发布 etcd 适配器 v0.3.4 的宿主，请先保留根 v0.3.3；待新适配器可用后，再同时升级。
+[v0.3.6 候选](CHANGELOG.md) 以已发布的 v0.3.5 API 与磁盘格式为兼容基线，尚不是可直接升级的发布版本。bbolt 修复随独立驱动交付，待对应标签发布后需单独升级。从 v0.3.5 之前迁移时，围栏错误使用 `ErrFenceRejected` 和 `IsFenceRejected`。etcd 适配器应选 v0.3.5 或经验证兼容的更高版本。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

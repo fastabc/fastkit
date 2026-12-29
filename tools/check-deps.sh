@@ -1,5 +1,5 @@
 #!/bin/sh
-# Distinguish the stdlib-only root from opt-in OS syscall and etcd adapters.
+# Distinguish the stdlib-only root from opt-in OS syscall and storage adapters.
 set -eu
 GO="${GO:-go}"
 cd "$(dirname "$0")/.."
@@ -24,6 +24,24 @@ NF && $0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ && !(mode=="sysprob
 END { exit bad }'
 }
 
+# The pinned check must exercise the published package closure as well
+# as the manifest. Keep the source binding confined to a temporary modfile.
+driver_deps() {
+    driver="$1"
+    case "${FASTKIT_ROOT_MODE:-source}" in
+        pinned) set -- ;;
+        source)
+            scratch="$(mktemp -d "${TMPDIR:-/tmp}/fastkit-deps.XXXXXXXX")" || return 1
+            trap 'rm -rf "$scratch"' EXIT
+            cp "$repo/$driver/go.mod" "$repo/$driver/go.sum" "$scratch/" || return 1
+            set -- "-modfile=$scratch/go.mod"
+            "$GO" -C "$repo/$driver" mod edit "$@" "-replace=github.com/fastabc/fastkit=$repo" || return 1
+            ;;
+        *) echo 'FASTKIT_ROOT_MODE must be source or pinned' >&2; return 2 ;;
+    esac
+    "$GO" -C "$repo/$driver" list -mod=readonly "$@" -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./...
+}
+
 check_bbolt() {
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/objstore/bbolt/go.mod"; then
         printf 'objstore/bbolt/go.mod must not contain replace directives\n' >&2
@@ -33,13 +51,7 @@ check_bbolt() {
         printf 'objstore/bbolt/go.mod contains forbidden dependency\n' >&2
         exit 1
     fi
-    scratch="$(mktemp -d "${TMPDIR:-/tmp}/fastkit-deps.XXXXXXXX")"
-    trap 'rm -rf "$scratch"' EXIT
-    bboltMod="$scratch/bbolt.mod"
-    cp "$repo/objstore/bbolt/go.mod" "$bboltMod"
-    cp "$repo/objstore/bbolt/go.sum" "$scratch/bbolt.sum"
-    "$GO" -C "$repo/objstore/bbolt" mod edit -modfile="$bboltMod" "-replace=github.com/fastabc/fastkit=$repo"
-    deps="$("$GO" -C "$repo/objstore/bbolt" list -mod=readonly -modfile="$bboltMod" -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./...)"
+    deps="$(driver_deps objstore/bbolt)"
     printf '%s\n' "$deps" | awk '
 NF &&
 $0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ &&
@@ -57,13 +69,7 @@ check_etcd() {
         printf 'objstore/etcd/go.mod contains forbidden dependency\n' >&2
         exit 1
     fi
-    scratch="$(mktemp -d "${TMPDIR:-/tmp}/fastkit-deps.XXXXXXXX")"
-    trap 'rm -rf "$scratch"' EXIT
-    etcdMod="$scratch/etcd.mod"
-    cp "$repo/objstore/etcd/go.mod" "$etcdMod"
-    cp "$repo/objstore/etcd/go.sum" "$scratch/etcd.sum"
-    "$GO" -C "$repo/objstore/etcd" mod edit -modfile="$etcdMod" "-replace=github.com/fastabc/fastkit=$repo"
-    deps="$("$GO" -C "$repo/objstore/etcd" list -mod=readonly -modfile="$etcdMod" -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./...)"
+    deps="$(driver_deps objstore/etcd)"
     printf '%s\n' "$deps" | awk '
 NF &&
 $0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ &&

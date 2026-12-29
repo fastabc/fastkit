@@ -37,6 +37,28 @@ func RunBackend(t *testing.T, open func(*testing.T) Backend, opts Options) {
 	t.Run("ViewAndWatch", func(t *testing.T) {
 		RunViewAndWatchConformance(t, func(t *testing.T) objstore.Store { return open(t) })
 	})
+	t.Run("UpdateJSONDetachesLease", func(t *testing.T) {
+		st := open(t)
+		ctx := t.Context()
+		id, err := st.GrantLease(ctx, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := objstore.Key{Kind: "cfg", Name: "counter"}
+		if _, err := st.CreateWithLease(ctx, objstore.Object{Key: k, Data: []byte("1")}, id); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := objstore.UpdateJSON[int](ctx, st, k, 1, func(v *int, _ bool) error { *v++; return nil })
+		if err != nil || saved.Lease != 0 {
+			t.Fatalf("lease after update: %d, %v", saved.Lease, err)
+		}
+		if err := st.RevokeLease(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := st.Get(ctx, k); err != nil || got.Lease != 0 || string(got.Data) != "2" {
+			t.Fatalf("after revoke: lease %d, %v", got.Lease, err)
+		}
+	})
 	t.Run("Leases", func(t *testing.T) {
 		RunLeaseConformance(t, open, opts)
 	})

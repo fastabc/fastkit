@@ -211,13 +211,60 @@ class CommandsTest(RepoFixture):
             self.assertNotIn("entered sysprobe", out)
         for ver in ("go1.26.10", "go1.27.0"):
             out = self.invoke("sh", "tools/check-platforms.sh", "linux/amd64", GO=str(go), TEST_GO=ver)
-            self.assertEqual(out.count("compile-only"), 4)
+            compiled = {line.split()[-1] for line in out.splitlines() if line.startswith("==> compile-only")}
+            self.assertEqual(compiled, set(fk.discover(self.repo)))
             self.assertIn("entered sysprobe build", out)
         self.invoke("sh", "tools/check-deps.sh", "root", GO=str(go), TEST_GO="go1.24.0", code=90)
         # Unknown toolchains and malformed/missing manifests cannot count as skips.
         self.invoke("sh", "tools/check-deps.sh", "sysprobe", GO=str(go), TEST_GO="unparseable", code=2)
         self.write("automem/sysprobe/go.mod", f"module {MODULE}/automem/sysprobe\n")
         self.invoke("sh", "tools/check-deps.sh", "sysprobe", GO=str(go), TEST_GO="go1.27.0", code=2)
+
+    def test_floor_parity(self):
+        go = self.stub(self.bin / "go", """
+            if sys.argv[1:] == ["env", "GOVERSION"]:
+                if os.environ["TEST_GO"] == "failed":
+                    sys.exit(7)
+                print(os.environ["TEST_GO"])
+            else:
+                print("entered")
+        """)
+        name = "automem/sysprobe"
+        for active, floor, decision in (
+            ("go1.26rc1", "1.26.0", "skip"),
+            ("go1.26beta2", "1.26.0", "skip"),
+            ("go1.26.0", "1.26.0", "run"),
+            ("go1.26.9", "1.26.10", "skip"),
+            ("go1.26.10", "1.26.9", "run"),
+            ("go1.27rc1", "1.26.0", "run"),
+            ("invalid", "1.26.0", "error"),
+            ("go1.26.1bad", "1.26.0", "error"),
+            ("failed", "1.26.0", "error"),
+            ("go1.27.0", "", "error"),
+            ("go1.27.0", "1.26.0bad", "error"),
+            ("go1.27.0", "1.26.0 extra", "error"),
+        ):
+            with self.subTest(active=active, floor=floor):
+                self.write(f"{name}/go.mod", f"module {MODULE}/{name}\n\ngo {floor}\n")
+                env = dict(GO=str(go), TEST_GO=active, code=None if decision == "error" else 0)
+                py = self.cli("modules", "vet", name, **env)
+                shell = self.invoke("sh", "-ec", (
+                    '. tools/go-floor.sh; v=$("$GO" env GOVERSION); '
+                    'if optional_go_supported automem/sysprobe "$v"; then echo entered; fi'
+                ), **env)
+                for output in (py, shell):
+                    self.assertEqual("entered" in output, decision == "run")
+
+    def test_module_inventory(self):
+        dirs = set(fk.discover(ROOT))
+        roles = set(json.loads((ROOT / "tools/release-policy.json").read_text())["roles"])
+        self.assertEqual(dirs, roles)
+        for name in ("README.md", "README.zh.md"):
+            readme = (ROOT / name).read_text()
+            for sub in dirs - {"."}:
+                self.assertIn(f"{MODULE}/{sub}", readme)
+        self.write("new/deep/adapter/go.mod", f"module {MODULE}/new/deep/adapter\ngo 1.26.0\n")
+        self.assertIn("new/deep/adapter", self.invoke("make", "deps-check", code=None))
 
     def test_candidate_root_and_real_pins_are_distinct(self):
         self.write("automem/sysprobe/go.mod", f"module {MODULE}/automem/sysprobe\n\ngo 1.25.0\nrequire {MODULE} v0.3.3\n")
@@ -430,6 +477,9 @@ class CommandsTest(RepoFixture):
             "BenchmarkFlatSuffixMatchBest-8 100 65.0 ns/op 0 B/op 0 allocs/op",
             "BenchmarkMatchWildcardNormalized-8 100 7.2 ns/op 0 B/op 0 allocs/op",
             "BenchmarkHostSetNormalized/exact.example-8 100 8.1 ns/op 0 B/op 0 allocs/op",
+            "BenchmarkHostSetNormalized/a.strict.example-8 100 20 ns/op 0 B/op 0 allocs/op",
+            "BenchmarkHostSetNormalized/xgamma.example-8 100 20 ns/op 0 B/op 0 allocs/op",
+            "BenchmarkHostSetNormalized/x测试.example-8 100 20 ns/op 0 B/op 0 allocs/op",
             "BenchmarkHostSetNormalized/miss.example-8 100 24.0 ns/op 0 B/op 0 allocs/op",
             "BenchmarkMatcherHostAndIP/MatchHost_Hit-8 100 61.0 ns/op 0 B/op 0 allocs/op",
             "BenchmarkMatcherHostAndIP/MatchIP_Hit-8 100 2.1 ns/op 0 B/op 0 allocs/op",
@@ -437,13 +487,15 @@ class CommandsTest(RepoFixture):
         ]
         good = "\n".join(good_lines)
         ok_out = self.cli("bench-guard", SAMPLE=good)
-        self.assertIn("OK benchmarks=6 samples=8", ok_out)
+        self.assertIn("OK scenarios=11 samples=11", ok_out)
 
         # Optional latency budget passes when satisfied and fails when exceeded.
         self.cli("bench-guard", SAMPLE=good, MAX_NS_PER_OP="100")
         self.cli("bench-guard", SAMPLE=good, MAX_NS_PER_OP="50", code=None)
 
         for sample in (
+            good.replace("x测试.example", "other.example"),
+            good.replace("miss.example", "exact.example"),
             good.replace("0 allocs/op", "1 allocs/op", 1),
             good.replace("0 B/op", "16 B/op", 1),
             "\n".join(good_lines[:-1]),  # missing required benchmark

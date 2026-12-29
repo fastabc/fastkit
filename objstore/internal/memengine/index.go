@@ -133,29 +133,39 @@ func scanProjectedLocked[T any](e *Engine, r objstore.Range, project func(objsto
 	}
 	// Filtering and sorting decoded keys first ensures a small Limit never
 	// causes full-data or label copies for matches outside the returned set.
+	// For broad small limits, keep the smallest keys in a max-heap.
+	// Near the candidate count a single full sort is cheaper.
+	bounded := r.Limit <= capacity/4
+	if bounded {
+		capacity = r.Limit
+	}
 	matched := make([]objstore.Key, 0, capacity)
+	consider := func(k objstore.Key) {
+		if !r.Matches(k) {
+			return
+		}
+		if !bounded || len(matched) < r.Limit {
+			matched = append(matched, k)
+			if bounded && len(matched) == r.Limit {
+				for i := len(matched)/2 - 1; i >= 0; i-- {
+					siftDown(matched, i)
+				}
+			}
+		} else if compareKey(k, matched[0]) < 0 {
+			matched[0] = k
+			siftDown(matched, 0)
+		}
+	}
 	if all {
 		for k := range e.objects {
-			if r.Matches(k) {
-				matched = append(matched, k)
-			}
+			consider(k)
 		}
 	} else {
 		for k := range keys {
-			if r.Matches(k) {
-				matched = append(matched, k)
-			}
+			consider(k)
 		}
 	}
-	slices.SortFunc(matched, func(a, b objstore.Key) int {
-		if c := cmp.Compare(a.Scope, b.Scope); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
+	slices.SortFunc(matched, compareKey)
 	out := make([]T, 0, min(len(matched), r.Limit))
 	for _, k := range matched[:min(len(matched), r.Limit)] {
 		if obj, ok := e.objects[k]; ok {
@@ -181,4 +191,28 @@ func (e *Engine) scanMetaLocked(r objstore.Range) []objstore.ObjectMeta {
 		}
 		return obj.Meta()
 	}, objstore.SortObjectMeta)
+}
+
+func compareKey(a, b objstore.Key) int {
+	if c := cmp.Compare(a.Scope, b.Scope); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Name, b.Name)
+}
+
+func siftDown(keys []objstore.Key, i int) {
+	for i < len(keys)/2 {
+		child := 2*i + 1
+		if child+1 < len(keys) && compareKey(keys[child], keys[child+1]) < 0 {
+			child++
+		}
+		if compareKey(keys[i], keys[child]) >= 0 {
+			return
+		}
+		keys[i], keys[child] = keys[child], keys[i]
+		i = child
+	}
 }

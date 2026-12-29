@@ -279,13 +279,6 @@ func (g *Gate) SetLimit(maxInflight int64) {
 
 // SetMonitor binds or replaces the watermark Monitor consulted by Admit.
 func (g *Gate) SetMonitor(m *Monitor) {
-	if g == nil {
-		return
-	}
-	if m == nil {
-		g.SetPressure(nil)
-		return
-	}
 	g.SetPressure(m)
 }
 

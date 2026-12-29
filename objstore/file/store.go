@@ -37,7 +37,8 @@ var (
 	ErrCorruptSnapshot = errors.New("objstore/file: corrupt snapshot")
 )
 
-// Options customizes durable Snapshot + WAL behavior for Open.
+// Options customizes durable Snapshot + WAL behavior for Open. CompactOps
+// and CompactBytes schedule checkpoints and do not impose hard size limits.
 type Options struct {
 	// CompactOps triggers a background snapshot checkpoint after this many WAL
 	// frames (default 256).
@@ -50,7 +51,8 @@ type Options struct {
 	// MaxSnapshotBytes bounds snapshot.fks size on read and checkpoint (default
 	// 128 MiB). A checkpoint over the limit retains the prior snapshot and WAL.
 	MaxSnapshotBytes int64
-	// WatchBuffer sets per-watcher channel capacity (default 1024).
+	// WatchBuffer sets live capacity in revision batches (default 1024).
+	// Replay may expand it to fit retained matches. Slow readers must resync.
 	WatchBuffer int
 	// WatchHistory sets how many recent revision batches are retained in memory
 	// for ResumeWatcher.WatchFrom replay (default 1024).

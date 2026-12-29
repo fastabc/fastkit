@@ -29,7 +29,7 @@ target with its exact Go floor and the intended candidate version as described b
 | `make vet-all` | Run `go vet` across the root module and every submodule |
 | `make check-root-deps` / `make check-submodule-deps` | Verify exact module and package/test import graphs via `tools/check-deps.sh` |
 | `make check-platforms` | Cross-compile production and test packages for 5 OS/arch targets via `tools/check-platforms.sh` (compile-only) |
-| `make bench` / `make bench-guard` | Run all benchmarks (`-benchmem`) / guard `0 B/op`, `0 allocs/op` on normalized hot paths |
+| `make bench` / `make bench-guard` | Run **root-module** benchmarks (`-benchmem`; nested Go modules are excluded) / guard `0 B/op`, `0 allocs/op` on normalized hot paths |
 | `make lint` | Run Makefile-pinned `golangci-lint` across all discovered Go modules using [`.golangci.yml`](../.golangci.yml) |
 | `make fmt-check` | Verify `gofmt` and `golangci-lint fmt` across all tracked and unignored Go files |
 | `make deps-check` | Verify module paths and exact root/submodule dependency graphs |
@@ -45,7 +45,7 @@ target with its exact Go floor and the intended candidate version as described b
 | `make fastrelease-plan` / `make fastrelease-status` | Preview staged release batches and tag/commit status via `fastrelease` |
 | `make fastrelease-prefetch` / `make fastrelease-candidate` | Warm external caches (with optional authenticated evidence) and run offline SDK candidate checks |
 | `make fastrelease-verify` | Verify published tags via public Go proxy, SumDB, and direct Git provenance |
-| `make api-check` | Optional prior-SDK diagnostic; defaults to no comparison (`BASE=none`) |
+| `make api-check` | Release compatibility gate with an explicit published base. Local default `BASE=none` skips it |
 | `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
 
 Use `MODULES=". automem/sysprobe objstore/bbolt objstore/etcd"` (or a single module directory) with `lint`,
@@ -104,19 +104,21 @@ composite action with an independently pinned Linux `amd64` archive SHA-256:
   verifies the `evidence_sha256` digest, and qualifies all matching SDKs offline
   with `GOPROXY=off`.
 
-FastKit development releases do not gate on API compatibility with older SDKs.
-The default `make api-check` (`BASE=none`) reports **skipped**, not compatible, and
-does not invoke FastRelease or download anything. To inspect committed APIs manually:
+For release qualification compare the frozen commit with the verified published
+tag of each target. The default `make api-check` reports **skipped**. Select
+a baseline explicitly. Use `API_PREFETCH=1` when the dependency cache needs
+warming, or provide the verified pinned binary via `FASTRELEASE_APIDIFF`.
 
 ```sh
-make api-check BASE=v0.3.3 API_VERSION=v0.3.5 API_TARGET=. API_PREFETCH=1
+make api-check BASE=v0.3.5 API_VERSION=v0.3.6 API_TARGET=. API_PREFETCH=1
 ```
 
-This opt-in comparison uses FastRelease's unchanged semver policy: renaming a
-public error is a breaking change and is rejected for a patch. Failures remain
-visible to the caller; this diagnostic is not used to block FastKit development
-CI. Dependency boundaries, strict manifest checks and consumer qualification
-are separate from this choice.
+A breaking change fails the patch gate. FastRelease reads committed source.
+Run source tests and check the published pins separately. The benchmark
+guard checks all eleven named scenarios, including Unicode and misses. Each
+sample must meet its allocation budget. The encrypted benchmark formerly
+named `BenchmarkEncryptedPutGetListRekey` is now `BenchmarkEncryptedPutGetList`
+and measures Put, Get and List100 only.
 
 See [release qualification](../docs/releasing.md) for the complete release procedure.
 

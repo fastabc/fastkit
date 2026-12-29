@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-from statistics import median
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,6 +29,15 @@ REQUIRED_BENCHMARKS = (
     "BenchmarkMatchWildcardNormalized",
     "BenchmarkHostSetNormalized",
     "BenchmarkMatcherHostAndIP",
+    "BenchmarkTrustedProxyClientAddr",
+)
+REQUIRED_SCENARIOS = (
+    *REQUIRED_BENCHMARKS[:3],
+    *(f"BenchmarkHostSetNormalized/{case}" for case in (
+        "exact.example", "a.strict.example", "xgamma.example", "x测试.example", "miss.example",
+    )),
+    "BenchmarkMatcherHostAndIP/MatchHost_Hit",
+    "BenchmarkMatcherHostAndIP/MatchIP_Hit",
     "BenchmarkTrustedProxyClientAddr",
 )
 BENCH_PATTERN = "^(" + "|".join(REQUIRED_BENCHMARKS) + ")$"
@@ -100,8 +108,13 @@ def mod_manifest(path):
 
 def module_records(root):
     mods = {}
+    active, _ = active_go_version(go_bin())
     for directory in discover(root):
-        mod = mod_manifest(root / directory / "go.mod")
+        manifest = root / directory / "go.mod"
+        floor, _ = parse_go_floor(manifest.read_text(encoding="utf-8"))
+        if directory != "." and active < floor:
+            continue  # The shell gates report the skip without entering it.
+        mod = mod_manifest(manifest)
         mods[directory] = {
             "path": mod["Module"]["Path"],
             "floor": mod["Go"],
@@ -114,12 +127,14 @@ def module_records(root):
 
 
 def parse_go_floor(text):
-    m = re.search(r"(?m)^\s*go\s+(\d+)\.(\d+)(?:\.(\d+))?", text)
-    if not m:
-        return (1, 0, 0), ""
-    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
-    raw = f"{ver[0]}.{ver[1]}.{ver[2]}"
-    return ver, raw
+    # Check the directive before invoking a toolchain in an optional module.
+    directives = [line.split("//", 1)[0].split() for line in text.splitlines()]
+    floors = [parts for parts in directives if parts[:1] == ["go"]]
+    if len(floors) != 1 or len(floors[0]) != 2 or not re.fullmatch(r"[0-9]+[.][0-9]+(?:[.][0-9]+)?", floors[0][1]):
+        raise ValueError("invalid or missing Go floor")
+    raw = floors[0][1]
+    parts = tuple(map(int, raw.split(".")))
+    return (parts if len(parts) == 3 else (*parts, -2)), raw
 
 
 def parse_module_meta(path):
@@ -138,10 +153,12 @@ def parse_module_meta(path):
 
 def active_go_version(go):
     raw = subprocess.check_output([go, "env", "GOVERSION"], text=True).strip()
-    m = re.match(r"^go(\d+)\.(\d+)(?:\.(\d+))?", raw)
+    m = re.fullmatch(r"go([0-9]+)[.]([0-9]+)(?:[.]([0-9]+)|((?:rc|beta)[0-9]+))?", raw)
     if not m:
-        return None, raw
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)), raw
+        raise ValueError(f"invalid Go toolchain: {raw!r}")
+    # Compare only against language and final release floors, never two RCs.
+    patch = -1 if m[4] else int(m[3] or 0)
+    return (int(m[1]), int(m[2]), patch), raw
 
 
 def has_git_tag(root, tag):
@@ -287,16 +304,16 @@ def modules(action="test", *args):
         if name not in dirs:
             raise ValueError(f"unknown module: {name}")
     selected = args or dirs
-    root_mod_path, _, _, _ = parse_module_meta(root / "go.mod")
+    root_mod_path, root_floor, _, _ = parse_module_meta(root / "go.mod")
     active_ver = None
     active_raw = ""
     failed = False
     for name in selected:
         _, floor, floor_str, _ = parse_module_meta(root / name / "go.mod")
-        if floor > (1, 25, 0):
+        if floor > root_floor:
             if active_ver is None:
                 active_ver, active_raw = active_go_version(go)
-            if active_ver is not None and active_ver < floor:
+            if active_ver < floor:
                 print(
                     f"modules: {action} / {name} (skipped: requires go {floor_str}, active {active_raw})",
                     flush=True,
@@ -337,6 +354,14 @@ def repo(action, *args):
         if args:
             run(*args, "fmt", "--config", str(ROOT / ".golangci.yml"), "--diff", *sources)
     elif action == "deps":
+        discovered = set(discover(ROOT))
+        roles = set(json.loads((ROOT / "tools/release-policy.json").read_text())["roles"])
+        inventories = {"release policy": roles}
+        if args:
+            inventories["Makefile"] = {".", *args}
+        for source, paths in inventories.items():
+            if paths != discovered:
+                raise ValueError(f"{source} module mismatch: {sorted(paths ^ discovered)}")
         module_records(ROOT)
         env = dict(os.environ, GO=go_bin())
         run("sh", str(ROOT / "tools/check-deps.sh"), "root", env=env)
@@ -400,7 +425,7 @@ def bench_guard():
     print(result.stdout, end="")
     result.check_returncode()
     seen = set()
-    samples = []
+    samples = 0
     for line in result.stdout.splitlines():
         parts = line.split()
         if not parts:
@@ -417,12 +442,12 @@ def bench_guard():
                 f"bench-guard: REGRESSION {parts[0]} allocs={allocs} (limit={max_allocs}), "
                 f"B/op={b_op} (limit={max_bytes}), ns/op={ns} (limit={max_ns or 'unbounded'})"
             )
-        seen.add(match[1])
-        samples.append(Decimal(ns))
-    missing = [name for name in REQUIRED_BENCHMARKS if name not in seen]
+        seen.add(re.sub(r"-[0-9]+$", "", parts[0]))
+        samples += 1
+    missing = [name for name in REQUIRED_SCENARIOS if name not in seen]
     if missing:
         raise SystemExit(f"bench-guard: missing required benchmark results: {', '.join(missing)}")
-    print(f"bench-guard: OK benchmarks={len(seen)} samples={len(samples)} median={median(samples)} ns/op")
+    print(f"bench-guard: OK scenarios={len(seen)} samples={samples}")
 
 
 def vuln():
