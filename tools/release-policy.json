@@ -3,6 +3,7 @@
   "roles": {
     ".": "sdk",
     "automem/sysprobe": "sdk",
+    "geo": "sdk",
     "objstore/bbolt": "sdk",
     "objstore/etcd": "sdk"
   },
@@ -10,6 +11,9 @@
   "exact_dependencies": {
     ".": [],
     "automem/sysprobe": [
+      "."
+    ],
+    "geo": [
       "."
     ],
     "objstore/bbolt": [
@@ -20,6 +24,12 @@
     ]
   },
   "forbid_requires": {
+    "geo": [
+      "modernc.org/sqlite",
+      "go.etcd.io/bbolt",
+      "go.etcd.io/etcd/client/v3",
+      "google.golang.org/grpc"
+    ],
     "objstore/bbolt": [
       "modernc.org/sqlite",
       "go.etcd.io/etcd/client/v3",
@@ -33,6 +43,7 @@
   "fixtures": {
     ".": "tools/testdata/root_test.go",
     "automem/sysprobe": "tools/testdata/sysprobe_test.go",
+    "geo": "tools/testdata/geo_test.go",
     "objstore/bbolt": "tools/testdata/bbolt_test.go",
     "objstore/etcd": "tools/testdata/etcd_test.go"
   },
@@ -40,6 +51,10 @@
     "automem/sysprobe": [
       ".",
       "automem/sysprobe"
+    ],
+    "geo": [
+      ".",
+      "geo"
     ],
     "objstore/bbolt": [
       ".",

@@ -42,6 +42,23 @@ driver_deps() {
     "$GO" -C "$repo/$driver" list -mod=readonly "$@" -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./...
 }
 
+check_geo() {
+    if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/geo/go.mod"; then
+        printf 'geo/go.mod must not contain replace directives\n' >&2
+        exit 1
+    fi
+    if grep -Eq 'modernc[.]org/sqlite|go[.]etcd[.]io/bbolt|go[.]etcd[.]io/etcd|google[.]golang[.]org/grpc|github[.]com/fastabc/fast(mesh|cert|iam|gate)' "$repo/geo/go.mod"; then
+        printf 'geo/go.mod contains forbidden dependency\n' >&2
+        exit 1
+    fi
+    deps="$(driver_deps geo)"
+    printf '%s\n' "$deps" | awk '
+NF &&
+$0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ &&
+$0 !~ /^github[.]com\/gaissmai\/bart(\/|$)/ { print; bad=1 }
+END { exit bad }'
+}
+
 check_bbolt() {
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/objstore/bbolt/go.mod"; then
         printf 'objstore/bbolt/go.mod must not contain replace directives\n' >&2
@@ -85,6 +102,7 @@ END { exit bad }'
 # module; malformed manifests, unavailable tools and graph failures are errors.
 case "${1:-root}" in
     sysprobe) module=automem/sysprobe ;;
+    geo) module=geo ;;
     bbolt|etcd) module=objstore/$1 ;;
     *) module= ;;
 esac
@@ -101,11 +119,14 @@ case "${1:-root}" in
         cd automem/sysprobe
         check_graph "$(printf '%s\n' github.com/fastabc/fastkit github.com/fastabc/fastkit/automem/sysprobe golang.org/x/sys)" sysprobe
         ;;
+    geo)
+        check_geo
+        ;;
     bbolt)
         check_bbolt
         ;;
     etcd)
         check_etcd
         ;;
-    *) echo 'usage: check-deps.sh root|sysprobe|bbolt|etcd' >&2; exit 2 ;;
+    *) echo 'usage: check-deps.sh root|sysprobe|geo|bbolt|etcd' >&2; exit 2 ;;
 esac

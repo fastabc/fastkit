@@ -185,7 +185,7 @@ class RepoFixture(unittest.TestCase):
 
 class CommandsTest(RepoFixture):
     def test_optional_module_floors_govern_shell_gates(self):
-        for name in ("automem/sysprobe", "objstore/bbolt", "objstore/etcd"):
+        for name in ("automem/sysprobe", "geo", "objstore/bbolt", "objstore/etcd"):
             self.write(f"{name}/go.mod", f"module {MODULE}/{name}\n\ngo 1.26.10\n")
             self.write(f"{name}/go.sum", "")
         go = self.stub(
@@ -203,7 +203,7 @@ class CommandsTest(RepoFixture):
             """,
         )
         for ver in ("go1.25.0", "go1.26.9", "go1.26rc1"):
-            for name in ("sysprobe", "bbolt", "etcd"):
+            for name in ("sysprobe", "geo", "bbolt", "etcd"):
                 out = self.invoke("sh", "tools/check-deps.sh", name, GO=str(go), TEST_GO=ver)
                 self.assertIn(f"requires go 1.26.10, active {ver}", out)
             out = self.invoke("sh", "tools/check-platforms.sh", "linux/amd64", GO=str(go), TEST_GO=ver)

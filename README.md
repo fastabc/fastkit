@@ -11,13 +11,13 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 ## Design Guarantees
 
 - **Zero external dependencies in the root module**: `github.com/fastabc/fastkit` targets Go `1.25.0` and uses the Go standard library exclusively — zero `require` entries (not even `golang.org/x/sys`).
-- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), the single-file bbolt `objstore` backend (`go.etcd.io/bbolt`, Go `1.26.0+`) lives in standalone `objstore/bbolt`, and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
+- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), dual-format GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) toolkit (`github.com/gaissmai/bart`, Go `1.26.0+`) lives in standalone [`geo`](geo/README.md), the single-file bbolt `objstore` backend (`go.etcd.io/bbolt`, Go `1.26.0+`) lives in standalone `objstore/bbolt`, and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
 - **Zero-allocation hot paths**: normalized lookups in `domainmatch`, `ruleset`, and `netx.TrustedProxyMatcher` perform `0 allocs/op`.
 - **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees (`WriteResult.Durable`), HTTP JSON helpers (`httpx.DecodeJSON`/`DecodeOptionalJSON`) run on `jsonx.DecodeOne` to reject duplicate keys, invalid UTF-8/surrogates, unknown fields, trailing values and oversized requests by default; `jsonx` offers explicit struct-fold, null and object policies. Denied CORS preflights grant no CORS permission; CORS is not authorization/CSRF. SSRF remains fail-closed and rule-set importers never conflate source and destination CIDRs.
 
 ## Requirements & Installation
 
-- Root SDK: Go `1.25.0` or newer. The three optional modules in this source tree require Go `1.26.0` or newer.
+- Root SDK: Go `1.25.0` or newer. The four optional modules in this source tree require Go `1.26.0` or newer.
 
 ```bash
 go get github.com/fastabc/fastkit
@@ -27,6 +27,12 @@ Optional cross-platform memory probe submodule (Go 1.26+, needed only for `darwi
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
+```
+
+Optional unified GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) submodule with `bart` (Go `1.26.0+`):
+
+```bash
+go get github.com/fastabc/fastkit/geo
 ```
 
 Optional embedded bbolt backend for single-node storage (Go `1.26.0+`):
@@ -73,6 +79,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
 | `automem/sysprobe` | 1.26.0 | `fastkit`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
+| [`geo`](geo/README.md) | 1.26.0 | `fastkit`, `github.com/gaissmai/bart` | Zero-`mmap`, SIGBUS-safe GeoIP (MaxMind MMDB v2 + streaming `GeoIP.dat` with `bart.Table`) and GeoSite (`GeoSite.dat` with `domainmatch.ACMatcher`), 30s prefix cache, lock-free `atomic.Pointer` hot reload, and SSRF-safe streaming updater with curated presets. |
 | `objstore/bbolt` | 1.26.0 | `fastkit`, `go.etcd.io/bbolt` | Embedded single-file bbolt B+Tree implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.ResumeWatcher` with pinned private-root locking, zero-payload `ListMeta`, atomic lease fencing, `OpenReadOnly`, and `CompactTo`. |
 | `objstore/etcd` | 1.26.0 | `fastkit`, `go.etcd.io/etcd/client/v3` | HA etcd v3 implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.TransactionLimiter` with atomic `Holder+Token` lease fencing, server-side TTL object leases, plus reusable `etcdtest` local cluster helpers. |
 

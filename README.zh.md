@@ -11,13 +11,13 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 ## 设计保证
 
 - **根模块绝对零第三方依赖**：`github.com/fastabc/fastkit` 固定 `go 1.25.0` 基线，仅使用 Go 标准库——根 `go.mod` 不包含任何 `require`（连 `golang.org/x/sys` 也不进入根模块）。
-- **重依赖与系统调用严格隔离**：需要 `golang.org/x/sys` 的跨平台内存探针隔离在独立子模块 `automem/sysprobe`（经 `sysprobe.Enable()` 显式注册，无 `init()` 副作用）；需要 `go.etcd.io/bbolt` 的单机大容量 B+Tree 存储驱动隔离在独立子模块 `objstore/bbolt`（Go `1.26.0+`）；需要 `go.etcd.io/etcd/client/v3` 的高可用 etcd 存储驱动隔离在独立子模块 `objstore/etcd`（Go `1.26.0+`），绝不反向污染根模块。
+- **重依赖与系统调用严格隔离**：需要 `golang.org/x/sys` 的跨平台内存探针隔离在独立子模块 `automem/sysprobe`（经 `sysprobe.Enable()` 显式注册，无 `init()` 副作用）；需要 `github.com/gaissmai/bart` 的双格式 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）工具隔离在独立子模块 [`geo`](geo/README.zh.md)（Go `1.26.0+`）；需要 `go.etcd.io/bbolt` 的单机大容量 B+Tree 存储驱动隔离在独立子模块 `objstore/bbolt`（Go `1.26.0+`）；需要 `go.etcd.io/etcd/client/v3` 的高可用 etcd 存储驱动隔离在独立子模块 `objstore/etcd`（Go `1.26.0+`），绝不反向污染根模块。
 - **热路径零分配**：`domainmatch`、`ruleset` 与 `netx.TrustedProxyMatcher` 的规范化查询路径均保持 `0 allocs/op`。
 - **显式持久化与默认 fail-closed**：原子写显式区分无 `fsync` 与 `SyncFile`/`SyncDir` 保证（`WriteResult.Durable`）；HTTP JSON 入口（`httpx.DecodeJSON`/`DecodeOptionalJSON`）已统一收口至 `jsonx.DecodeOne`，默认拒绝精确重复键、无效 UTF-8/孤立代理项、未知字段、多值和超限请求，并可显式启用结构体折叠、null 和 object 策略。拒绝的 CORS 预检不会授予跨域访问权限，但 CORS 不等于鉴权或 CSRF；SSRF 保持 fail-closed，规则集不混淆来源与目标 CIDR。
 
 ## 环境要求与安装
 
-- 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的三个可选子模块均需要 Go `1.26.0` 及以上。
+- 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的四个可选子模块均需要 Go `1.26.0` 及以上。
 
 ```bash
 go get github.com/fastabc/fastkit
@@ -27,6 +27,12 @@ go get github.com/fastabc/fastkit
 
 ```bash
 go get github.com/fastabc/fastkit/automem/sysprobe
+```
+
+可选统一 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）子模块（基于 `bart`，需 Go `1.26.0+`）：
+
+```bash
+go get github.com/fastabc/fastkit/geo
 ```
 
 可选的单机 bbolt 存储驱动需要 Go `1.26.0+`：
@@ -73,6 +79,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | 子模块 | 最低 Go | 依赖 | 职责说明 |
 | --- | --- | --- | --- |
 | `automem/sysprobe` | 1.26.0 | `fastkit`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
+| [`geo`](geo/README.zh.md) | 1.26.0 | `fastkit`、`github.com/gaissmai/bart` | 无 `mmap` 防 `SIGBUS` 的 GeoIP（MMDB v2 + `bart.Table` 流式 `GeoIP.dat`）与 GeoSite（`domainmatch.ACMatcher` `GeoSite.dat`），含 30s 前缀缓存、无锁 `atomic.Pointer` 热重载与 SSRF 安全流式更新器。 |
 | `objstore/bbolt` | 1.26.0 | `fastkit`、`go.etcd.io/bbolt` | 嵌入式单文件 bbolt B+Tree 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.ResumeWatcher`），具备私有根锚定排他锁、零载荷 `ListMeta`、同事务原子租约围栏、`OpenReadOnly` 与 `CompactTo`。 |
 | `objstore/etcd` | 1.26.0 | `fastkit`、`go.etcd.io/etcd/client/v3` | 高可用 etcd v3 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.TransactionLimiter`），支持同事务原子 `Holder+Token` 租约栅栏、服务端 TTL 对象租约及可复用 `etcdtest` 本地集群测试助手。 |
 

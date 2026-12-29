@@ -18,7 +18,7 @@ trap 'exit 130' INT TERM
 . "$repo/tools/go-floor.sh"
 active_go="$("$GO" env GOVERSION)"
 subs="."
-for sub in automem/sysprobe objstore/bbolt objstore/etcd; do
+for sub in automem/sysprobe geo objstore/bbolt objstore/etcd; do
     [ -f "$repo/$sub/go.mod" ] || { printf 'missing module: %s\n' "$sub" >&2; exit 1; }
     optional_go_supported "$sub" "$active_go" || continue
     mkdir -p "$scratch/$sub"

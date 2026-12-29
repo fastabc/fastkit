@@ -366,6 +366,8 @@ def repo(action, *args):
         env = dict(os.environ, GO=go_bin())
         run("sh", str(ROOT / "tools/check-deps.sh"), "root", env=env)
         run("sh", str(ROOT / "tools/check-deps.sh"), "sysprobe", env=env)
+        if (ROOT / "geo/go.mod").is_file():
+            run("sh", str(ROOT / "tools/check-deps.sh"), "geo", env=env)
         if (ROOT / "objstore/bbolt/go.mod").is_file():
             run("sh", str(ROOT / "tools/check-deps.sh"), "bbolt", env=env)
         if (ROOT / "objstore/etcd/go.mod").is_file():

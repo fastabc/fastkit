@@ -24,7 +24,7 @@ target with its exact Go floor and the intended candidate version as described b
 | Command | Scope |
 | --- | --- |
 | `make test-root` | Dependency boundary check, `go vet`, and race tests for the root module |
-| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`, `objstore/bbolt`, `objstore/etcd`) |
+| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`, `geo`, `objstore/bbolt`, `objstore/etcd`) |
 | `make test-all` | Run both `test-root` and `test-submodules` |
 | `make vet-all` | Run `go vet` across the root module and every submodule |
 | `make check-root-deps` / `make check-submodule-deps` | Verify exact module and package/test import graphs via `tools/check-deps.sh` |
@@ -48,10 +48,10 @@ target with its exact Go floor and the intended candidate version as described b
 | `make api-check` | Release compatibility gate with an explicit published base. Local default `BASE=none` skips it |
 | `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
 
-Use `MODULES=". automem/sysprobe objstore/bbolt objstore/etcd"` (or a single module directory) with `lint`,
+Use `MODULES=". automem/sysprobe geo objstore/bbolt objstore/etcd"` (or a single module directory) with `lint`,
 `tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
 exercise a specific installed Go toolchain (for example Go `1.25.0`; modules declaring
-a higher Go floor (currently all three optional adapters at Go `1.26.0`) are skipped on
+a higher Go floor (currently all four optional adapters at Go `1.26.0`) are skipped on
 older toolchains).
 
 By default the optional modules are vetted, tested and linted against root source
@@ -81,7 +81,8 @@ for a pin with neither an archive checksum nor a local tag is not release eviden
 
 [release-policy.json](release-policy.json) declares the committed SDK roles
 (`.`: zero external dependencies; `automem/sysprobe`: Go `1.26.0+`, depends on `.` and pinned
-`golang.org/x/sys`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
+`golang.org/x/sys`; `geo`: Go `1.26.0+`, depends on `.` and pinned
+`github.com/gaissmai/bart`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/bbolt`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
 Use this single repository policy for new releases; historical policy snapshots remain in their immutable Git tags.
