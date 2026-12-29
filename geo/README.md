@@ -109,6 +109,7 @@ All presets are exported from [`presets.go`](presets.go) (`Source*`, `Default*UR
 
 | Preset | Format | Source / Repository | Auth & License | Notes |
 | --- | --- | --- | --- | --- |
+| `dbip-asn-lite` (`SourceDBIPASNLite`) | `.mmdb.gz` | [DB-IP ASN Lite](https://db-ip.com/db/download/ip-to-asn-lite) | **Keyless** · CC BY 4.0 (attribution required) | Monthly (`YYYY-MM`); falls back to previous month on 404 |
 | `maxmind-country` / `maxmind-asn` | `.tar.gz` | [MaxMind GeoLite2](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) | Free Account ID + License Key · GeoLite2 EULA | Official Country / ASN MMDB |
 | `metacubex-country-mmdb` / `metacubex-country-lite-mmdb` | `.mmdb` | [`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) | Keyless · CDN mirror chain | `country.mmdb` (~7 MB) / `country-lite.mmdb` (~0.4 MB) |
 | `metacubex-asn-mmdb` | `.mmdb` | [`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) | Keyless · CDN mirror chain | `GeoLite2-ASN.mmdb` (~8.7 MB) |

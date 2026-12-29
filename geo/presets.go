@@ -31,6 +31,7 @@ const (
 	SourceLoyalsoldierMMDB         = "loyalsoldier-mmdb"
 
 	// ASN MMDB sources.
+	SourceDBIPASNLite      = "dbip-asn-lite"
 	SourceMaxMindASN       = "maxmind-asn"
 	SourceP3TERXASN        = "p3terx-asn"
 	SourceMetaCubeXASNMMDB = "metacubex-asn-mmdb"
@@ -128,6 +129,7 @@ var geoIPSources = []string{
 	SourceMetaCubeXCountryMMDB,
 	SourceMetaCubeXCountryLiteMMDB,
 	SourceLoyalsoldierMMDB,
+	SourceDBIPASNLite,
 	SourceMaxMindASN,
 	SourceP3TERXASN,
 	SourceMetaCubeXASNMMDB,
@@ -181,6 +183,11 @@ func PresetURLs(source string, now time.Time) []string {
 		utc := now.UTC()
 		cur := fmt.Sprintf("https://download.db-ip.com/free/dbip-city-lite-%s.mmdb.gz", utc.Format("2006-01"))
 		prev := fmt.Sprintf("https://download.db-ip.com/free/dbip-city-lite-%s.mmdb.gz", utc.AddDate(0, -1, 0).Format("2006-01"))
+		return []string{cur, prev}
+	case SourceDBIPASNLite:
+		utc := now.UTC()
+		cur := fmt.Sprintf("https://download.db-ip.com/free/dbip-asn-lite-%s.mmdb.gz", utc.Format("2006-01"))
+		prev := fmt.Sprintf("https://download.db-ip.com/free/dbip-asn-lite-%s.mmdb.gz", utc.AddDate(0, -1, 0).Format("2006-01"))
 		return []string{cur, prev}
 	case SourceMaxMindCity:
 		return []string{"https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz"}

@@ -259,7 +259,8 @@ func (p *Provider) Run(ctx context.Context) error {
 			}
 			p.logger.Warn("geoip: initial download failed", "path", p.cfg.Path, "error", err)
 		} else if !res.NotModified {
-			p.logger.Info("geoip: initial database downloaded", "path", p.cfg.Path, "url", res.UsedURL, "bytes", res.SizeBytes)
+			meta := p.Status().Metadata
+			p.logger.Info("geoip: initial database downloaded", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "url", res.UsedURL, "bytes", res.SizeBytes)
 		}
 	}
 
@@ -311,7 +312,8 @@ func (p *Provider) Run(ctx context.Context) error {
 				continue
 			}
 			if !res.NotModified {
-				p.logger.Info("geoip: database updated", "path", p.cfg.Path, "url", res.UsedURL, "bytes", res.SizeBytes)
+				meta := p.Status().Metadata
+				p.logger.Info("geoip: database updated", "path", p.cfg.Path, "format", meta.Format, "database_type", meta.DatabaseType, "url", res.UsedURL, "bytes", res.SizeBytes)
 			}
 		}
 	}

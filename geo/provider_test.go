@@ -392,3 +392,17 @@ func TestStreamingUpdaterETagProbeAndFallback(t *testing.T) {
 		t.Fatalf("LoadSiteFile after update failed: %v", err)
 	}
 }
+
+func TestDBIPASNLitePresetURLs(t *testing.T) {
+	if !IsSupportedGeoIPSource(SourceDBIPASNLite) {
+		t.Fatalf("expected %q to be a supported GeoIP source", SourceDBIPASNLite)
+	}
+	urls := PresetURLs(SourceDBIPASNLite, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+	if len(urls) != 2 {
+		t.Fatalf("PresetURLs(%q) len = %d, want 2: %v", SourceDBIPASNLite, len(urls), urls)
+	}
+	if urls[0] != "https://download.db-ip.com/free/dbip-asn-lite-2026-12.mmdb.gz" ||
+		urls[1] != "https://download.db-ip.com/free/dbip-asn-lite-2026-11.mmdb.gz" {
+		t.Fatalf("unexpected DB-IP ASN Lite URLs: %v", urls)
+	}
+}

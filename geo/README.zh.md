@@ -109,6 +109,7 @@ _, _ = u.UpdateGeoSiteFile(ctx, "/var/lib/geo/geosite.dat", 64<<20, geo.DefaultM
 
 | 预设名 | 格式 | 仓库 / 来源 | 鉴权与协议 | 说明 |
 | --- | --- | --- | --- | --- |
+| `dbip-asn-lite`（`SourceDBIPASNLite`） | `.mmdb.gz` | [DB-IP ASN Lite](https://db-ip.com/db/download/ip-to-asn-lite) | **免 Key** · CC BY 4.0（需署名 `db-ip.com`） | 每月 1 日（`YYYY-MM`）；404 时自动回退上月 |
 | `maxmind-country` / `maxmind-asn` | `.tar.gz` | [MaxMind GeoLite2](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) | 免费 Account ID + License Key · GeoLite2 EULA | 官方国家 / ASN 库 |
 | `metacubex-country-mmdb` / `metacubex-country-lite-mmdb` | `.mmdb` | [`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) | 免 Key · CDN 多镜像链 | `country.mmdb`（~7 MB）/ `country-lite.mmdb`（~0.4 MB） |
 | `metacubex-asn-mmdb` | `.mmdb` | [`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) | 免 Key · CDN 多镜像链 | `GeoLite2-ASN.mmdb`（~8.7 MB） |
