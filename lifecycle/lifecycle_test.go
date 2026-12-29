@@ -307,3 +307,64 @@ func TestTwoPhaseCloseGeneration(t *testing.T) {
 		}
 	})
 }
+
+func TestTwoPhaseCloseDoesNotWaitForLaterPrepare(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"normal", nil},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, next := 1, 2
+			draining := make(chan struct{})
+			preparing := make(chan struct{})
+			closeReturned := make(chan struct{})
+			closeCtx, cancelClose := context.WithCancel(t.Context())
+			defer cancelClose()
+			tp := NewTwoPhase[int](func(ctx context.Context, _ *int) error {
+				// The new instance needs the previous Close to finish first.
+				close(preparing)
+				select {
+				case <-closeReturned:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}, func(ctx context.Context, old *int) error {
+				if old == &active {
+					close(draining)
+					<-preparing
+					if tc.want == context.Canceled {
+						cancelClose()
+					}
+				}
+				return ctx.Err()
+			}, nil)
+			tp.Publish(&active, time.Second)
+
+			swapped := make(chan error, 1)
+			go func() {
+				<-draining
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				swapped <- tp.Swap(ctx, &next, time.Second)
+			}()
+			err := tp.Close(closeCtx)
+			close(closeReturned)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Close = %v, want %v", err, tc.want)
+			}
+			if err := <-swapped; err != nil {
+				t.Fatalf("later prepare timed out waiting for Close: %v", err)
+			}
+			if tp.Current() != &next {
+				t.Fatal("later instance was not published")
+			}
+			if err := tp.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

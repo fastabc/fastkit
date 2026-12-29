@@ -64,10 +64,14 @@ func (NopRecorder) Record(string, time.Duration, time.Duration) {}
 type TwoPhase[T any] struct {
 	current atomic.Pointer[T]
 	swapMu  sync.Mutex
-	pending map[chan struct{}]struct{}
 	prepare PrepareFn[T]
 	drain   DrainFn[T]
 	close   CloseFn[T]
+
+	// Register retirements under swapMu then pendingMu. Completion takes
+	// only pendingMu so it never waits for a later prepare callback.
+	pendingMu sync.Mutex
+	pending   map[chan struct{}]struct{}
 
 	Metrics Recorder
 	Logger  *slog.Logger
@@ -121,6 +125,7 @@ func (t *TwoPhase[T]) Close(ctx context.Context) error {
 	t.swapMu.Lock()
 	old := t.current.Swap(nil)
 	sink, logger := t.Metrics, t.Logger
+	t.pendingMu.Lock()
 	waiting := make([]chan struct{}, 0, len(t.pending))
 	for done := range t.pending {
 		waiting = append(waiting, done)
@@ -129,6 +134,7 @@ func (t *TwoPhase[T]) Close(ctx context.Context) error {
 	if old != nil {
 		done = t.beginLocked()
 	}
+	t.pendingMu.Unlock()
 	t.swapMu.Unlock()
 	if old != nil {
 		func() {
@@ -158,10 +164,10 @@ func (t *TwoPhase[T]) beginLocked() chan struct{} {
 }
 
 func (t *TwoPhase[T]) finish(done chan struct{}) {
-	t.swapMu.Lock()
+	t.pendingMu.Lock()
 	delete(t.pending, done)
 	close(done)
-	t.swapMu.Unlock()
+	t.pendingMu.Unlock()
 }
 
 func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration) string {
@@ -171,7 +177,9 @@ func (t *TwoPhase[T]) publishLocked(next *T, drainTimeout time.Duration) string 
 	}
 	if old != next {
 		sink, logger := t.Metrics, t.Logger
+		t.pendingMu.Lock()
 		done := t.beginLocked()
+		t.pendingMu.Unlock()
 		go func() {
 			defer t.finish(done)
 			t.drainOld(old, drainTimeout, sink, logger)
