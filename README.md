@@ -59,7 +59,9 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `iox` | Bounded `ReadAllMax` reader and capacity-capped pools (`BufferPool`, `BytesPool`, 4-tier `TieredBytesPool`). |
 | `jsonx` | Transport-independent single-value JSON decoding (`DecodeOne`, `DecodeBytes`), full byte/depth/EOF bounds, Unicode validity, top-level object/null policy, exact duplicate rejection or Unicode simple-fold collision rejection for typed structs, optional unknown-field rejection and safe error sentinels. |
 | `syncx` | Jittered `Backoff` (`JitterHalf` / `JitterPlusHalf`, `ResetIfHealthy`), per-key `Coalescer` with `MaxLag`/`SwapHint`, context-aware `Gate`, panic-safe generic `Singleflight[K, V]` with independent waiter cancellation, dynamic `TokenBucket`, and 250 ms `CoarseNowNano`. |
-| `lifecycle` | `SignalContext`, idempotent phase-tracking `Shutdown`, two-phase atomic reload `TwoPhase[T]` with draining `Close(ctx)`, `PreparedChange`, and panic-safe `RunPeriodic`. |
+| `lifecycle` | `SignalContext`, idempotent phase-tracking `Shutdown`, two-phase atomic reload `TwoPhase[T]` with draining `Close(ctx)`, `PreparedChange`, panic-safe `RunPeriodic`. |
+| `systemd` | Validate and render service units on any platform. Install, inspect and uninstall units on Linux using `systemctl`. |
+| `systemd/daemon` | Linux service notifications, health probes and watchdog heartbeats. Resolve credential paths on any platform. |
 | `automem` | Pure-stdlib Linux cgroup v1/v2 & `/proc` memory quota detection, `GOMEMLIMIT`/`GOGC` `AutoTune`, `ByteBudget`, lock-free pressure `Gate` (`NewGate(maxInflight, PressureSource)`), `Semaphore`, three-tier watermark `Monitor`, and `PlatformProber` registration hook. |
 | `netx` | Strict `ParseAuthority` and `ParseExplicitBind` syntax, IP/CIDR parsing (`ParsePrefixOrAddr` preserves `<96`-bit mapped IPv6), `CoalescePrefixes`, `IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`, TCP helpers, and zero-allocation 8 KiB-bounded `TrustedProxyMatcher`. |
 | `netx/ssrf` | Zero-trust outbound `ValidateAddr`/`ValidateURL` (`DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`, strict `netx.ParseAuthority` host/port checking, well-known NAT64 unwrapping, unknown local-use NAT64 layouts and 6to4/Teredo/zone blocking), dual-record fail-closed `SafeDialer` with RFC 8305 Happy Eyeballs, and proxy-free redirect-safe HTTP `Transport`/`Client`. |
@@ -105,6 +107,28 @@ go get github.com/fastabc/fastkit/objstore/etcd
 Use `file.OpenReadOnly` for a frozen point-in-time snapshot. The snapshot retains object lease IDs across TTLs. Reopen to refresh it. `objstore.NewReadOnly(live)` follows the live store. An ordinary `Put` or `UpdateJSON` detaches the prior lease. Use `PutWithLease` with the observed revision and lease ID to keep the binding. A closed watch requires a new `View` before resuming. The cursor is exclusive and can be ahead of the current revision.
 
 `lifecycle.TwoPhase` owns each published instance. Repeating the current pointer is safe. After switching away, construct a fresh instance for rollback. A drain callback must honor cancellation.
+
+### systemd services
+
+`systemd.Render` accepts canonical absolute Linux paths on any platform. Durations must be nonnegative whole microseconds. Zero omits the directive. `ManagedDirectories` requests state, configuration and log directories together. By default, long-running services use `DefaultHardening()` and `TypeOneShot` omits sandbox directives. Set `HardeningMode` to `HardeningDisabled` to opt out. With `HardeningCustom`, supply nonempty `Hardening` options. Only those options are rendered. Start with a copy of `DefaultHardening()` to adjust individual defaults.
+
+```go
+spec := systemd.ServiceSpec{
+    Name: "example", Type: systemd.TypeNotify,
+    ExecStart: "/usr/bin/example", Restart: "on-failure",
+    RestartDelay: 3 * time.Second, StopTimeout: time.Minute,
+    WatchdogTimeout: 30 * time.Second, ManagedDirectories: true,
+}
+mgr := systemd.Manager{}
+result, err := mgr.Install(ctx, spec, systemd.InstallOptions{Enable: true, Start: true})
+if err != nil {
+    return fmt.Errorf("install %s (written=%t, enabled=%t): %w", result.Path, result.Written, result.Enabled, err)
+}
+```
+
+On Linux the zero-value `Manager` uses `/etc/systemd/system`. Reserve `InstallRaw` for trusted, pre-rendered units. For a custom `UnitDir`, the manager links or enables the absolute path and checks the loaded `FragmentPath` before name-based operations. Serialize changes to the same unit. `Install` and `Uninstall` report completed steps even on error. Later failures do not roll back writes. A failed stop or disable leaves the file in place. Uninstalling an absent file succeeds with `Removed` false. `WriteStatus` forwards stdout and stderr separately.
+
+Inside the service, import `github.com/fastabc/fastkit/systemd/daemon`. Use `NotifyReady`, `NotifyReloading`, `NotifyStopping` and `NotifyStatus` for status updates. Reserve `NotifyRaw` for trusted protocol fields. `WatchdogTimeout()` reports the full timeout. `stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` attempts a heartbeat every half timeout. Probes must honor cancellation. False or late probes suppress that heartbeat. Failed sends call `OnError` and retry on the next tick. Callbacks run serially and must return promptly. Call `stop()` outside callbacks to wait for exit. Notifications and watchdogs are no-ops outside Linux. `CredentialPath` only resolves the filename under the credential directory. The caller checks and opens the file.
 
 ## Quick Examples
 
