@@ -3,6 +3,6 @@ module github.com/fastabc/fastkit/automem/sysprobe
 go 1.26.0
 
 require (
-	github.com/fastabc/fastkit v0.3.7
+	github.com/fastabc/fastkit v0.4.0
 	golang.org/x/sys v0.51.0
 )
