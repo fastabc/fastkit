@@ -59,7 +59,10 @@ Prometheus 和 OTLP 指标可以复用同一 Registry。可选 `Source` 在每�
 `Traces: true`；未启用的 Provider 返回独立空操作实现。
 
 通过 `rt.MeterProvider()`、`rt.TracerProvider()` 使用 OTel 原生采集能力，
-也可将它们注入宿主 Observer；通过 `rt.Propagator()` 显式传递 W3C Trace
+也可直接将 `rt` 作为 `otel.Provider` 注入宿主领域适配器；测试或外部 SDK 可用
+`otel.Providers` 适配，并通过 `otel.MeterProviderOf`、`otel.TracerProviderOf`、
+`otel.PropagatorOf` 安全解析，不读取全局 OTel 状态。多个 `observe.Source`
+可用 `observe.MultiSource` 组合后统一抓取或导出。通过 `rt.Propagator()` 显式传递 W3C Trace
 Context。不要将凭据、原始载荷或无界属性写入追踪，也不要通过 Source 和原生
 Meter 重复记录相同的指标。
 

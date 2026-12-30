@@ -51,6 +51,44 @@ type Sample struct {
 // importing this package.
 type Source interface{ Snapshot() []Sample }
 
+// SourceFunc adapts a function into a Source. A nil function produces no samples.
+type SourceFunc func() []Sample
+
+// Snapshot invokes f, or returns nil when f is nil.
+func (f SourceFunc) Snapshot() []Sample {
+	if f == nil {
+		return nil
+	}
+	return f()
+}
+
+type multiSource []Source
+
+// MultiSource combines multiple sources into a single Source, skipping nil and
+// typed-nil entries. Snapshot returns the concatenated samples; duplicate
+// series or conflicting family metadata across sources are rejected during
+// validation or exposition.
+func MultiSource(sources ...Source) Source {
+	active := make(multiSource, 0, len(sources))
+	for _, src := range sources {
+		if !isNilValue(src) {
+			active = append(active, src)
+		}
+	}
+	return active
+}
+
+func (m multiSource) Snapshot() []Sample {
+	if len(m) == 0 {
+		return nil
+	}
+	var out []Sample
+	for _, src := range m {
+		out = append(out, src.Snapshot()...)
+	}
+	return out
+}
+
 var (
 	errCounterValue   = errors.New("observe: counter increment must be finite and non-negative")
 	errGaugeValue     = errors.New("observe: gauge value must be finite")

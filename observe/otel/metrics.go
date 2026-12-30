@@ -3,7 +3,6 @@ package otel
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -31,10 +30,7 @@ func (p *metricsProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetric
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if p.source == nil {
-		return nil, fmt.Errorf("observe/otel: missing metrics source")
-	}
-	if v := reflect.ValueOf(p.source); (v.Kind() == reflect.Pointer || v.Kind() == reflect.Func) && v.IsNil() {
+	if nilInterface(p.source) {
 		return nil, fmt.Errorf("observe/otel: missing metrics source")
 	}
 

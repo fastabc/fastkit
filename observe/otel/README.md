@@ -70,7 +70,12 @@ concurrent access (the SDK cannot forcibly cancel an arbitrary callback). Set
 `Traces: true` enables tracing. Disabled providers are local no-ops.
 
 Use `rt.MeterProvider()` and `rt.TracerProvider()` for native SDK instrumentation
-and inject them into host observers. Use `rt.Propagator()` for explicit W3C
+and inject them (or pass `rt` directly as an `otel.Provider`) into host observers.
+Use `otel.Providers` when adapting caller-owned or test providers to `otel.Provider`,
+and `otel.MeterProviderOf` / `otel.TracerProviderOf` / `otel.PropagatorOf` to resolve
+providers without touching process-global OTel state. Use `observe.MultiSource` to
+combine multiple `observe.Source` instances when scraping or exporting snapshots.
+Use `rt.Propagator()` for explicit W3C
 Trace Context propagation; do not record credentials, raw payloads or
 unbounded attributes. Do not instrument the same measurement independently
 through both the snapshot source and a native OTel meter.

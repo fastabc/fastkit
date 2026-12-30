@@ -21,7 +21,7 @@ const promContentType = "text/plain; version=0.0.4; charset=utf-8"
 // Families and label sets are sorted without modifying samples. Invalid snapshots
 // return an error before any bytes are written. Output errors may leave partial data.
 func WritePrometheus(w io.Writer, samples []Sample) error {
-	if promNil(w) {
+	if isNilValue(w) {
 		return errors.New("observe: nil Prometheus writer")
 	}
 	series, err := promPrepare(samples)
@@ -43,7 +43,7 @@ func PrometheusHandler(src Source) http.Handler {
 		}
 		var series []promSeries
 		var err error
-		if !promNil(src) {
+		if !isNilValue(src) {
 			series, err = promPrepare(src.Snapshot())
 		} else {
 			err = errors.New("nil metrics source")
@@ -65,7 +65,7 @@ func PrometheusHandler(src Source) http.Handler {
 	})
 }
 
-func promNil(v any) bool {
+func isNilValue(v any) bool {
 	if v == nil {
 		return true
 	}

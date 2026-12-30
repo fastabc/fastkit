@@ -250,6 +250,34 @@ func TestObserveSeriesLimit(t *testing.T) {
 	}
 }
 
+func TestSourceFuncAndMultiSource(t *testing.T) {
+	var nilFn SourceFunc
+	if got := nilFn.Snapshot(); got != nil {
+		t.Fatalf("nil SourceFunc returned %+v", got)
+	}
+	r := NewRegistry()
+	c, err := r.Counter("jobs_total", "Total jobs.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Inc()
+	var nilReg *Registry
+	dyn := SourceFunc(func() []Sample {
+		return []Sample{{Name: "ready", Help: "Readiness.", Kind: GaugeKind, Value: 1}}
+	})
+	src := MultiSource(nil, nilReg, nilFn, r, dyn)
+	samples := src.Snapshot()
+	if len(samples) != 2 {
+		t.Fatalf("MultiSource returned %d samples, want 2: %+v", len(samples), samples)
+	}
+	if err := ValidateSnapshot(samples); err != nil {
+		t.Fatalf("ValidateSnapshot(MultiSource): %v", err)
+	}
+	if empty := MultiSource(nil, nilReg, nilFn).Snapshot(); empty != nil {
+		t.Fatalf("empty MultiSource returned %+v", empty)
+	}
+}
+
 func BenchmarkObserveUpdates(b *testing.B) {
 	r := NewRegistry()
 	c, _ := r.Counter("events_total", "")

@@ -393,3 +393,47 @@ func TestRuntimeNoRedirect(t *testing.T) {
 	}
 	_ = rt.Shutdown(ctx)
 }
+
+func TestProviderContractAndNilRuntime(t *testing.T) {
+	var nilRT *Runtime
+	if nilRT.MeterProvider() == nil || nilRT.TracerProvider() == nil || nilRT.Propagator() == nil {
+		t.Fatal("nil Runtime must return local no-op providers and propagator")
+	}
+	if err := nilRT.ForceFlush(context.Background()); err == nil {
+		t.Fatal("nil Runtime ForceFlush should error")
+	}
+	if err := nilRT.Shutdown(context.Background()); err != nil {
+		t.Fatalf("nil Runtime Shutdown = %v", err)
+	}
+	if err := nilRT.Shutdown(nil); err == nil {
+		t.Fatal("nil Runtime Shutdown(nil) should error")
+	}
+
+	var nilMP *sdkmetric.MeterProvider
+	var nilTP *sdktrace.TracerProvider
+	for _, p := range []Provider{nil, nilRT, Providers{}, Providers{Meter: nilMP, Tracer: nilTP}} {
+		mp := MeterProviderOf(p)
+		tp := TracerProviderOf(p)
+		if _, isSDK := mp.(*sdkmetric.MeterProvider); isSDK {
+			t.Fatalf("provider %T resolved to SDK meter provider", p)
+		}
+		_, span := tp.Tracer("noop").Start(context.Background(), "noop")
+		if span.IsRecording() {
+			t.Fatalf("provider %T resolved to recording tracer", p)
+		}
+		span.End()
+		if len(PropagatorOf(p).Fields()) == 0 {
+			t.Fatalf("provider %T returned empty propagator", p)
+		}
+	}
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	p := Providers{Meter: mp, Tracer: tp}
+	if MeterProviderOf(p) != mp || TracerProviderOf(p) != tp {
+		t.Fatal("Providers did not preserve caller-owned SDK providers")
+	}
+}

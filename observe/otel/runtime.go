@@ -145,19 +145,19 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 }
 
 // MeterProvider returns the native SDK metric provider, or a local no-op if
-// native SDK metrics were disabled (including Source-only pipelines).
+// native SDK metrics were disabled (including Source-only pipelines) or r is nil.
 // The Runtime owns its lifecycle.
 func (r *Runtime) MeterProvider() metric.MeterProvider {
-	if r.mp == nil || !r.native {
+	if r == nil || r.mp == nil || !r.native {
 		return metricnoop.NewMeterProvider()
 	}
 	return r.mp
 }
 
 // TracerProvider returns the native SDK trace provider, or a local no-op if
-// tracing was disabled. The Runtime owns its lifecycle.
+// tracing was disabled or r is nil. The Runtime owns its lifecycle.
 func (r *Runtime) TracerProvider() trace.TracerProvider {
-	if r.tp == nil {
+	if r == nil || r.tp == nil {
 		return tracenoop.NewTracerProvider()
 	}
 	return r.tp
@@ -174,6 +174,9 @@ func (r *Runtime) Propagator() propagation.TextMapPropagator {
 func (r *Runtime) ForceFlush(ctx context.Context) error {
 	if err := checkContext(ctx); err != nil {
 		return err
+	}
+	if r == nil {
+		return errors.New("observe/otel: nil runtime")
 	}
 	r.mu.Lock()
 	closing := r.shutdownDone != nil
@@ -192,6 +195,9 @@ func (r *Runtime) ForceFlush(ctx context.Context) error {
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("observe/otel: nil context")
+	}
+	if r == nil {
+		return ctx.Err()
 	}
 	r.mu.Lock()
 	if done := r.shutdownDone; done != nil {
