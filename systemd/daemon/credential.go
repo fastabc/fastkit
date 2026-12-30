@@ -1,16 +1,53 @@
 package daemon
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/fastabc/fastkit/fsx"
 )
+
+// DefaultMaxCredentialBytes bounds ReadCredential when maxBytes <= 0.
+const DefaultMaxCredentialBytes = 1 << 20
+
+// ErrCredentialsUnavailable reports that CREDENTIALS_DIRECTORY is not
+// configured as an absolute directory in the current process environment.
+var ErrCredentialsUnavailable = errors.New("daemon: CREDENTIALS_DIRECTORY is not configured")
 
 // CredentialPath joins a single credential name to the absolute
 // CREDENTIALS_DIRECTORY on any platform. It does not check file existence,
 // permissions or symlinks. The caller is responsible for opening the file.
 func CredentialPath(name string) (string, bool) {
 	return resolveCredentialPath(os.Getenv("CREDENTIALS_DIRECTORY"), name)
+}
+
+// ReadCredential resolves name under CREDENTIALS_DIRECTORY and reads it through
+// fastkit/fsx protected-file checks (rejecting symlinks, FIFOs, unsafe modes,
+// untrusted owners, and oversized payloads).
+func ReadCredential(name string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxCredentialBytes
+	}
+	dir := os.Getenv("CREDENTIALS_DIRECTORY")
+	if _, ok := resolveCredentialPath(dir, "probe"); !ok {
+		return nil, ErrCredentialsUnavailable
+	}
+	p, ok := resolveCredentialPath(dir, name)
+	if !ok {
+		return nil, fmt.Errorf("daemon: invalid credential name %q", name)
+	}
+	data, err := fsx.ReadProtectedFile(p, fsx.ReadPolicy{
+		MaxBytes:    maxBytes,
+		Permissions: fsx.GroupReadable,
+		Owner:       fsx.OwnerCurrentUserOrRoot,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("daemon: read credential %q: %w", name, err)
+	}
+	return data, nil
 }
 
 func resolveCredentialPath(dir, name string) (string, bool) {

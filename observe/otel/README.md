@@ -76,8 +76,11 @@ and `otel.MeterProviderOf` / `otel.TracerProviderOf` / `otel.PropagatorOf` to re
 providers without touching process-global OTel state. Use `observe.MultiSource` to
 combine multiple `observe.Source` instances when scraping or exporting snapshots.
 Use `rt.Propagator()` for explicit W3C
-Trace Context propagation; do not record credentials, raw payloads or
-unbounded attributes. Do not instrument the same measurement independently
+Trace Context propagation, and `otel.SpanContextFromTraceContext`,
+`otel.TraceContextFromSpanContext`, or `otel.ContextWithTraceContext` to bridge
+losslessly between the zero-dependency `observe.TraceContext` and OpenTelemetry
+`trace.SpanContext` without touching global state; do not record credentials,
+raw payloads or unbounded attributes. Do not instrument the same measurement independently
 through both the snapshot source and a native OTel meter.
 
 Record spans using the returned tracer provider. A host may explicitly call

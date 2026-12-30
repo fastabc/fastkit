@@ -61,10 +61,10 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `iox` | 有界全量读取 `ReadAllMax` 与容量封顶池（`BufferPool`、`BytesPool`、4 档 `TieredBytesPool`）。 |
 | `jsonx` | 传输无关单值 JSON 解码（`DecodeOne`、`DecodeBytes`）、完整字节/深度/EOF 限制、Unicode 校验、顶层 object/null 策略、精确重复键与结构体 Unicode SimpleFold 等价键拒绝、可选拒绝未知字段、脱敏错误。 |
 | `syncx` | 双抖动模式 `Backoff`（`JitterHalf` / `JitterPlusHalf`、`ResetIfHealthy`）、支持 `MaxLag`/`SwapHint` 的按 key 事件合并 `Coalescer`、`context` 感知 `Gate`、支持等待者独立取消与 panic 恢复的泛型 `Singleflight[K, V]`、动态 `TokenBucket` 与 250 ms 粗粒度时钟 `CoarseNowNano`。 |
-| [`observe`](observe/) | 各实例独立的计数器、仪表值和直方图；可在进程内读取快照，也可供 Prometheus 抓取。 |
+| [`observe`](observe/) | 各实例独立的计数器、仪表值和直方图、常量标签源装饰器（`ValidateLabels`、`WithLabels`）与纯标准库 W3C Trace Context（`TraceContext`）；可在进程内读取快照，也可供 Prometheus 抓取。 |
 | `lifecycle` | `SignalContext`、幂等阶段追踪 `Shutdown`、带优雅排空 `Close(ctx)` 的两阶段原子热切 `TwoPhase[T]`、`PreparedChange`、panic 安全周期循环 `RunPeriodic`。 |
 | `systemd` | 跨平台校验和渲染服务单元，在 Linux 上通过 `systemctl` 安装、查询和卸载。 |
-| `systemd/daemon` | Linux 服务通知、健康探针与看门狗心跳，跨平台解析凭据路径。 |
+| `systemd/daemon` | Linux 服务通知、健康探针与看门狗心跳，跨平台解析凭据路径（`CredentialPath`）与经 `fsx` 保护的凭据读取（`ReadCredential`）。 |
 | `automem` | 纯 stdlib 的 Linux cgroup v1/v2 与 `/proc` 内存配额探测、`GOMEMLIMIT`/`GOGC` `AutoTune`、`ByteBudget`、无锁压力闸门 `Gate`（统一 `NewGate(maxInflight, PressureSource)`）、`Semaphore`、三态水位 `Monitor` 以及 `PlatformProber` 注册点。 |
 | `netx` | 严格 `ParseAuthority`、`ParseExplicitBind` 语法，IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes`、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、TCP 辅助及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
 | `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、复用 `netx.ParseAuthority` 拦截数字别名与前导零端口、已知 /96 NAT64 解包、拒绝未知 local-use NAT64 布局、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
@@ -134,7 +134,7 @@ if err != nil {
 
 Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接收可信的已渲染内容。自定义 `UnitDir` 时，通过绝对路径执行 `link` 或 `enable`，按名称操作前核对 `FragmentPath`。同一单元的变更须串行执行。`Install` 和 `Uninstall` 出错时也返回已完成的步骤，后续失败不会回滚写入。停止或禁用失败会保留文件，文件已不存在时卸载直接成功且 `Removed` 为假。`WriteStatus` 分别转发标准输出和错误输出。
 
-服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接凭据目录和文件名，调用者负责检查和打开文件。
+服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接 `CREDENTIALS_DIRECTORY` 与文件名；读取凭据时优先使用 `ReadCredential(name, maxBytes)`，统一经 `fsx.ReadProtectedFile`（`GroupReadable`、`OwnerCurrentUserOrRoot`）防范软链、FIFO、越界大小与异常权限。
 
 ## 快速示例
 
