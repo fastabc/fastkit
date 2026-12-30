@@ -49,8 +49,7 @@ dependencies and use a preinstalled pinned `FASTRELEASE_APIDIFF` binary.
 
 Once the root is published and verified, pin each changed module to its real
 root version and obtain both real checksums in its own `go.sum`. Freeze another
-signed SHA and verify CI. Publish and verify **only** the changed, authorized
-modules; do not issue a new sysprobe or bbolt tag just for version symmetry.
+signed SHA and verify CI. Publish and verify only authorized modules. The v0.4.0 cohort includes bbolt and sysprobe as an explicitly authorized final dependency-pin stage.
 First-release OTel uses `BASE=first`; historical modules use their real last
 stable module tag (for example Geo uses `BASE=v0.3.7`). First release is not
 an API-compatibility pass. Before the root is available OTel has source-only

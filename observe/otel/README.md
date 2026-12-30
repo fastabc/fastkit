@@ -9,10 +9,7 @@ all those dependencies outside the root SDK. Prefer the root registry and a
 private `observe/prom.Handler` when Prometheus or a Collector's Prometheus receiver
 is sufficient.
 
-The adapter is **not yet published**. Develop in the FastKit source tree with
-`make test-submodules` or `make lint MODULES=observe/otel`. Its pending v0.4.0
-root dependency requires publication and independent verification before the
-adapter can be released; see [release qualification](../../docs/releasing.md).
+The adapter is published as `observe/otel/v0.4.0`, pinning the verified root v0.4.0. Develop in the FastKit source tree with `make test-submodules` or `make lint MODULES=observe/otel`; see [release qualification](../../docs/releasing.md).
 
 ## Explicit runtime and lifecycle
 

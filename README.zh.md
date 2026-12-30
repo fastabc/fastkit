@@ -326,10 +326,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-本轮 [v0.3.7](CHANGELOG.md) 五个 SDK 模块分三阶段交付：根模块先发布，再发布 `geo` 与 `objstore/bbolt`，最后发布 `automem/sysprobe` 与 `objstore/etcd`。上述四个可选模块分别固定已发布的根 v0.3.7。新增 `observe/otel` 不在该版本交付范围内，须先发布并验证其待定根依赖，再发布子模块。仅升级根模块不会安装或更新可选模块，各模块以实际发布的标签为准。
+本轮 [v0.4.0](CHANGELOG.md) 已发布全部六个 SDK 模块：根模块和五个可选模块 `geo`、`objstore/bbolt`、`objstore/etcd`、`automem/sysprobe`、`observe/otel`。五个可选模块均独立固定已发布根 v0.4.0。仅升级根模块不会安装或升级可选模块，请明确选择需要的模块标签。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

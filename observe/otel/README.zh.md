@@ -8,9 +8,7 @@ OTLP/HTTP 指标和链路追踪，运行时由宿主管理。只引入
 仅需 Prometheus 或 Collector 的 Prometheus 接收器抓取时，优先使用根包的
 Registry 与显式挂载的 `observe/prom.Handler`。
 
-该子模块**尚未发布**。在 FastKit 源码树中使用 `make test-submodules` 或
-`make lint MODULES=observe/otel` 验证。待定根依赖 v0.4.0 正式发布并完成独立
-验收后，才可发布此适配器；参见[发版门禁](../../docs/releasing.zh.md)。
+该子模块已发布为 `observe/otel/v0.4.0`，固定已验收根 v0.4.0。开发时使用 `make test-submodules` 或 `make lint MODULES=observe/otel`；参见[发版门禁](../../docs/releasing.zh.md)。
 
 ## 显式运行时与生命周期
 

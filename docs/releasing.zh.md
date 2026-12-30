@@ -25,7 +25,7 @@ make release-check BASE=v0.3.7 GO="$GO125" API_GO="$PROJECT_GO" API_PREFETCH=1
 
 ## B：按依赖顺序发有变更的可选模块
 
-根真实可消费后，再在各目标的 go.mod/go.sum 固定实际版本及两条校验和，冻结新的签名提交并重新验收。Geo 等已发模块填写自己的真实基线 `BASE=v0.3.7`；新 OTel 须明确 `BASE=first` 并确认历史无模块标签。首发不等于 API 兼容比较通过。根阶段的 OTel 源码 vet/race 不代替正式候选。无实质变动的 bbolt、sysprobe 不为版本齐整而重发。
+根真实可消费后，再在各目标的 go.mod/go.sum 固定实际版本及两条校验和，冻结新的签名提交并重新验收。Geo 等已发模块填写自己的真实基线 `BASE=v0.3.7`；新 OTel 须明确 `BASE=first` 并确认历史无模块标签。首发不等于 API 兼容比较通过。根阶段的 OTel 源码 vet/race 不代替正式候选。v0.4.0 中 bbolt、sysprobe 作为明确授权的最后依赖更新批次，独立验收后发布。
 
 ```sh
 set -eu

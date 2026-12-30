@@ -325,10 +325,10 @@ make check-root-deps check-submodule-deps
 make check-platforms
 
 # Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
+make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-The [v0.3.7 release](CHANGELOG.md) publishes all five SDK modules in three stages: root first, then `geo` and `objstore/bbolt`, then `automem/sysprobe` and `objstore/etcd`. Each of those four optional modules independently pins the published root v0.3.7. The new `observe/otel` adapter is not part of that release; its pending root pin must be published and verified before the adapter can be released. Upgrading only the root does not install or upgrade optional modules. Check each published tag before upgrading.
+The [v0.4.0 release](CHANGELOG.md) includes all six SDK modules: the root and five optional modules `geo`, `objstore/bbolt`, `objstore/etcd`, `automem/sysprobe`, and `observe/otel`. Each optional module independently pins the published root v0.4.0. Upgrading only the root does not install or upgrade optional modules; select the desired module tags explicitly.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

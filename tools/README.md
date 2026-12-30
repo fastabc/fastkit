@@ -60,9 +60,7 @@ without changing tracked files. After updating an adapter to a published root, s
 Explicit pinned mode also applies to tidy and tidy-check; it never falls
 back to local source. The local source-mode fallback
 for a pending root pin with neither an archive checksum nor a local tag is not release evidence.
-The new `observe/otel` module deliberately pins the pending root v0.4.0; no published
-root checksum exists yet. Source qualification uses the temporary candidate-root binding.
-Run the pinned gate and independent consumer verification after the root is published.
+All five optional modules now pin the published root v0.4.0. Use source qualification for development and the pinned gate plus independent consumer verification for releases.
 
 ## Dependency and platform scripts
 
