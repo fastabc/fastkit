@@ -61,11 +61,12 @@ type Config struct {
 // Runtime owns the providers, exporter workers and readers created by New.
 // It never sets process-global providers or propagators. Do not copy it.
 type Runtime struct {
-	mp        *sdkmetric.MeterProvider
-	reader    *sdkmetric.PeriodicReader
-	native    bool
-	tp        *sdktrace.TracerProvider
-	processor sdktrace.SpanProcessor
+	mp            *sdkmetric.MeterProvider
+	reader        *sdkmetric.PeriodicReader
+	native        bool
+	tp            *sdktrace.TracerProvider
+	processor     sdktrace.SpanProcessor
+	traceExporter *traceExporter
 
 	mu           sync.Mutex
 	flushers     sync.WaitGroup
@@ -101,7 +102,8 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			return nil, errors.New("observe/otel: could not initialize trace exporter")
 		}
 		r.traceStopped = make(chan struct{})
-		r.processor = sdktrace.NewBatchSpanProcessor(&traceExporter{SpanExporter: exp, state: &r.delivery, stopped: r.traceStopped},
+		r.traceExporter = newTraceExporter(exp, &r.delivery, r.traceStopped)
+		r.processor = sdktrace.NewBatchSpanProcessor(r.traceExporter,
 			sdktrace.WithExportTimeout(cfg.Timeout),
 			sdktrace.WithMaxQueueSize(2048),
 			sdktrace.WithMaxExportBatchSize(512),
@@ -239,6 +241,13 @@ func (r *Runtime) stop(done chan struct{}) {
 	r.flushers.Wait()
 	ctx, cancel := context.WithTimeout(context.Background(), r.stopBudget)
 	defer cancel()
+	if r.traceExporter != nil {
+		// The SDK final-drain worker creates new background contexts for
+		// later batches. Stop those exports (and the active one) at the same
+		// overall budget, while still waiting for actual worker retirement.
+		stop := context.AfterFunc(ctx, func() { r.traceExporter.cancelLifetime(ctx.Err()) })
+		defer stop()
+	}
 	e := r.both(ctx, true)
 	// The trace SDK may return when the caller's budget expires before its
 	// internal drain worker terminates. Its final exporter shutdown acknowledges

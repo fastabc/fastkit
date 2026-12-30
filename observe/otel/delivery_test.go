@@ -186,3 +186,76 @@ func TestRejectedSourceRemainsObservableAtShutdown(t *testing.T) {
 		t.Fatalf("shutdown: %v", e)
 	}
 }
+
+func TestCooperativeTraceFinalDrainUsesOneBudget(t *testing.T) {
+	// More than two full batches, with each transport cooperative and slower
+	// than half the per-batch timeout. Previously the SDK's background drain
+	// sent all five batches and exceeded the owning runtime's budget.
+	const timeout = 250 * time.Millisecond
+	const delay = 180 * time.Millisecond
+	var calls, active atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	rt := heldTransport(func(r *http.Request) (*http.Response, error) {
+		active.Add(1)
+		defer active.Add(-1)
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{"Content-Type": {"application/x-protobuf"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	})
+	r, e := New(context.Background(), Config{ServiceName: "fixture", Endpoint: "http://fixture.invalid", Traces: true, Timeout: timeout, HTTPClient: &http.Client{Transport: rt}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	tr := r.TracerProvider().Tracer("fixture")
+	batch := func(n int) {
+		for range n {
+			_, span := tr.Start(context.Background(), "fixture")
+			span.End()
+		}
+	}
+	batch(512)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("first exporter batch did not start")
+	}
+	batch(2048)
+	before := calls.Load()
+	start := time.Now()
+	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { done <- r.Shutdown(ctx) }()
+	close(release)
+	e = <-done
+	elapsed := time.Since(start)
+	t.Logf("cooperative transport requests=%d, elapsed=%v, owner budget=%v", calls.Load(), elapsed, 2*timeout)
+	if !errors.Is(e, context.DeadlineExceeded) || !errors.Is(e, errTraceDelivery) {
+		t.Fatalf("expected terminal export failure due to drain timeout, got %v", e)
+	}
+	// The queue still drains, but after deadline no later batch may start a
+	// real transport request, and all cooperatively canceled work has ended.
+	if active.Load() != 0 || calls.Load()-before >= 4 {
+		t.Fatalf("transport escaped final-drain bound: started %d additional, active %d", calls.Load()-before, active.Load())
+	}
+	if elapsed > 3*timeout {
+		t.Fatalf("cooperative shutdown exceeded drain budget with allowance: %v", elapsed)
+	}
+	if e2 := r.Shutdown(testContext(t)); !errors.Is(e2, context.DeadlineExceeded) {
+		t.Fatalf("subsequent waiter lost terminal timeout: %v", e2)
+	}
+}
