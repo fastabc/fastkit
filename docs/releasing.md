@@ -11,6 +11,16 @@ FastKit ships Go SDKs, not a CLI or binary image. The [CI workflow](../.github/w
 | `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7`, compare with `objstore/bbolt/v0.3.5`; no v0.3.6 driver tag. |
 | `automem/sysprobe`, `objstore/etcd` | 1.26.0 | Publish each at v0.3.7; API baselines are their respective v0.3.5 tags. |
 
+The above table and commands document the completed v0.3.7 cohort. The new
+`observe/otel` SDK is not included in that release. It requires the pending root
+v0.3.8 with the new `observe` API; no root tag or checksum is assumed. Source-mode
+qualification validates the development graph using a temporary modfile/workspace.
+For a future release, verify the root first, fix the adapter to the actual published
+root and both checksums, run pinned vet/race/tidy, then strictly qualify the
+independent `observe/otel` consumer against its exact Go floor. Its first verified
+tag establishes its baseline. Never count a development replacement or skipped API
+comparison as published evidence.
+
 ## Before freezing
 
 Set `GO125` and `GO126` to the exact floor binaries. Put the project toolchain, etcd and FastRelease v0.1.5 on PATH. Review READMEs, changelog, policy, manifests and sums before tagging. Leave the optional modules’ published root pins unchanged until the new root is verified.

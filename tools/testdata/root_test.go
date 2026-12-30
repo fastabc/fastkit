@@ -35,6 +35,7 @@ import (
 	"github.com/fastabc/fastkit/objstore"
 	"github.com/fastabc/fastkit/objstore/encrypted"
 	"github.com/fastabc/fastkit/objstore/file"
+	"github.com/fastabc/fastkit/observe"
 	"github.com/fastabc/fastkit/tlsstore"
 	"github.com/fastabc/fastkit/wal"
 )
@@ -435,5 +436,19 @@ func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestObserveScrape(t *testing.T) {
+	r := observe.NewRegistry()
+	counter, err := r.Counter("fixture_total", "Fixture count.", observe.Label{Name: "result", Value: "ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter.Inc()
+	w := httptest.NewRecorder()
+	observe.PrometheusHandler(r).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "fixture_total{result=\"ok\"} 1\n") {
+		t.Fatalf("unexpected scrape: %d %q", w.Code, w.Body.String())
 	}
 }

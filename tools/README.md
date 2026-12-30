@@ -24,7 +24,7 @@ target with its exact Go floor and the intended candidate version as described b
 | Command | Scope |
 | --- | --- |
 | `make test-root` | Dependency boundary check, `go vet`, and race tests for the root module |
-| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`, `geo`, `objstore/bbolt`, `objstore/etcd`) |
+| `make test-submodules` | Dependency boundary check, `go vet`, and race tests for all submodules (`automem/sysprobe`, `geo`, `objstore/bbolt`, `objstore/etcd`, `observe/otel`) |
 | `make test-all` | Run both `test-root` and `test-submodules` |
 | `make vet-all` | Run `go vet` across the root module and every submodule |
 | `make check-root-deps` / `make check-submodule-deps` | Verify exact module and package/test import graphs via `tools/check-deps.sh` |
@@ -48,17 +48,21 @@ target with its exact Go floor and the intended candidate version as described b
 | `make api-check` | Release compatibility gate with an explicit published base. Local default `BASE=none` skips it |
 | `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
 
-Use `MODULES=". automem/sysprobe geo objstore/bbolt objstore/etcd"` (or a single module directory) with `lint`,
+Use `MODULES=". automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel"` (or a single module directory) with `lint`,
 `tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
 exercise a specific installed Go toolchain (for example Go `1.25.0`; modules declaring
-a higher Go floor (currently all four optional adapters at Go `1.26.0`) are skipped on
+a higher Go floor (currently all five optional adapters at Go `1.26.0`) are skipped on
 older toolchains).
 
 By default the optional modules are vetted, tested and linted against root source
 without changing tracked files. After updating an adapter to a published root, set
 `FASTKIT_ROOT_MODE=pinned` for an additional test with its real dependency pin.
-Tidy and tidy-check inspect the tracked published pins. The legacy local fallback
-for a pin with neither an archive checksum nor a local tag is not release evidence.
+Explicit pinned mode also applies to tidy and tidy-check; it never falls
+back to local source. The local source-mode fallback
+for a pending root pin with neither an archive checksum nor a local tag is not release evidence.
+The new `observe/otel` module deliberately pins the pending root v0.3.8; no published
+root checksum exists yet. Source qualification uses the temporary candidate-root binding.
+Run the pinned gate and independent consumer verification after the root is published.
 
 ## Dependency and platform scripts
 
@@ -84,7 +88,7 @@ for a pin with neither an archive checksum nor a local tag is not release eviden
 `golang.org/x/sys`; `geo`: Go `1.26.0+`, depends on `.` and pinned
 `github.com/gaissmai/bart`; `objstore/bbolt`: Go `1.26.0+`, depends on `.` and pinned
 `go.etcd.io/bbolt`; `objstore/etcd`: Go `1.26.0+`, depends on `.` and pinned
-`go.etcd.io/etcd/client/v3`) and committed consumer fixtures under `tools/testdata/`.
+`go.etcd.io/etcd/client/v3`; `observe/otel`: Go `1.26.0+`, depends on `.` and the OTel SDK and OTLP/HTTP exporters) and committed consumer fixtures under `tools/testdata/`.
 The Geo fixture imports only `geo`, so its only direct consumer requirement is the Geo module.
 Geo itself requires the root SDK; this library dependency is distinct from the external consumer’s direct imports.
 Use this single repository policy for new releases; historical policy snapshots remain in their immutable Git tags.

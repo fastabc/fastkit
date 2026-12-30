@@ -11,13 +11,13 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 ## 设计保证
 
 - **根模块绝对零第三方依赖**：`github.com/fastabc/fastkit` 固定 `go 1.25.0` 基线，仅使用 Go 标准库——根 `go.mod` 不包含任何 `require`（连 `golang.org/x/sys` 也不进入根模块）。
-- **重依赖与系统调用严格隔离**：需要 `golang.org/x/sys` 的跨平台内存探针隔离在独立子模块 `automem/sysprobe`（经 `sysprobe.Enable()` 显式注册，无 `init()` 副作用）；需要 `github.com/gaissmai/bart` 的双格式 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）工具隔离在独立子模块 [`geo`](geo/README.zh.md)（Go `1.26.0+`）；需要 `go.etcd.io/bbolt` 的单机大容量 B+Tree 存储驱动隔离在独立子模块 `objstore/bbolt`（Go `1.26.0+`）；需要 `go.etcd.io/etcd/client/v3` 的高可用 etcd 存储驱动隔离在独立子模块 `objstore/etcd`（Go `1.26.0+`），绝不反向污染根模块。
+- **重依赖与系统调用严格隔离**：需要 `golang.org/x/sys` 的跨平台内存探针隔离在独立子模块 `automem/sysprobe`（经 `sysprobe.Enable()` 显式注册，无 `init()` 副作用）；需要 `github.com/gaissmai/bart` 的双格式 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）工具隔离在独立子模块 [`geo`](geo/README.zh.md)（Go `1.26.0+`）；需要 `go.etcd.io/bbolt` 的单机大容量 B+Tree 存储驱动隔离在独立子模块 `objstore/bbolt`（Go `1.26.0+`）；需要 `go.etcd.io/etcd/client/v3` 的高可用 etcd 存储驱动隔离在独立子模块 `objstore/etcd`（Go `1.26.0+`）；OpenTelemetry SDK 及 OTLP/HTTP 导出器隔离在独立子模块 [`observe/otel`](observe/otel/README.zh.md)，绝不反向污染根模块。
 - **热路径零分配**：`domainmatch`、`ruleset` 与 `netx.TrustedProxyMatcher` 的规范化查询路径均保持 `0 allocs/op`。
 - **显式持久化与默认 fail-closed**：原子写显式区分无 `fsync` 与 `SyncFile`/`SyncDir` 保证（`WriteResult.Durable`）；HTTP JSON 入口（`httpx.DecodeJSON`/`DecodeOptionalJSON`）已统一收口至 `jsonx.DecodeOne`，默认拒绝精确重复键、无效 UTF-8/孤立代理项、未知字段、多值和超限请求，并可显式启用结构体折叠、null 和 object 策略。拒绝的 CORS 预检不会授予跨域访问权限，但 CORS 不等于鉴权或 CSRF；SSRF 保持 fail-closed，规则集不混淆来源与目标 CIDR。
 
 ## 环境要求与安装
 
-- 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的四个可选子模块均需要 Go `1.26.0` 及以上。
+- 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的五个可选子模块均需要 Go `1.26.0` 及以上。
 
 ```bash
 go get github.com/fastabc/fastkit
@@ -47,6 +47,8 @@ go get github.com/fastabc/fastkit/objstore/bbolt
 go get github.com/fastabc/fastkit/objstore/etcd
 ```
 
+需要直接导出 OTLP/HTTP 指标与链路追踪时，使用独立 [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.zh.md)（Go `1.26.0+`）。该子模块尚在开发、未发布；仅需 Prometheus 抓取时无需引入。
+
 ## 包一览
 
 ### 主模块（`github.com/fastabc/fastkit`）
@@ -59,6 +61,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `iox` | 有界全量读取 `ReadAllMax` 与容量封顶池（`BufferPool`、`BytesPool`、4 档 `TieredBytesPool`）。 |
 | `jsonx` | 传输无关单值 JSON 解码（`DecodeOne`、`DecodeBytes`）、完整字节/深度/EOF 限制、Unicode 校验、顶层 object/null 策略、精确重复键与结构体 Unicode SimpleFold 等价键拒绝、可选拒绝未知字段、脱敏错误。 |
 | `syncx` | 双抖动模式 `Backoff`（`JitterHalf` / `JitterPlusHalf`、`ResetIfHealthy`）、支持 `MaxLag`/`SwapHint` 的按 key 事件合并 `Coalescer`、`context` 感知 `Gate`、支持等待者独立取消与 panic 恢复的泛型 `Singleflight[K, V]`、动态 `TokenBucket` 与 250 ms 粗粒度时钟 `CoarseNowNano`。 |
+| [`observe`](observe/) | 各实例独立的计数器、仪表值和直方图；可在进程内读取快照，也可供 Prometheus 抓取。 |
 | `lifecycle` | `SignalContext`、幂等阶段追踪 `Shutdown`、带优雅排空 `Close(ctx)` 的两阶段原子热切 `TwoPhase[T]`、`PreparedChange`、panic 安全周期循环 `RunPeriodic`。 |
 | `systemd` | 跨平台校验和渲染服务单元，在 Linux 上通过 `systemctl` 安装、查询和卸载。 |
 | `systemd/daemon` | Linux 服务通知、健康探针与看门狗心跳，跨平台解析凭据路径。 |
@@ -80,6 +83,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | 子模块 | 最低 Go | 依赖 | 职责说明 |
 | --- | --- | --- | --- |
+| [`observe/otel`](observe/otel/README.zh.md) | 1.26.0 | `fastkit`、OpenTelemetry SDK 与 OTLP/HTTP 导出器 | 独立 OTLP/HTTP 指标（含 `observe.Source`）与追踪导出运行时；由宿主管理生命周期，不安装全局 Provider。 |
 | `automem/sysprobe` | 1.26.0 | `fastkit`、`golang.org/x/sys` | 通过 `sysprobe.Enable()` 显式注册 `darwin`、`ios`（系统内存）、BSD（`freebsd`/`openbsd`/`netbsd`/`dragonfly`）、`windows`（Job Object / `GlobalMemoryStatusEx`）以及 Linux `sysinfo`/`statfs` 回退探针。 |
 | [`geo`](geo/README.zh.md) | 1.26.0 | `fastkit`、`github.com/gaissmai/bart` | 无 `mmap` 防 `SIGBUS` 的 GeoIP（MMDB v2 + `bart.Table` 流式 `GeoIP.dat`）与 GeoSite（`domainmatch.ACMatcher` `GeoSite.dat`），含 30s 前缀缓存、无锁 `atomic.Pointer` 热重载与 SSRF 安全流式更新器。 |
 | `objstore/bbolt` | 1.26.0 | `fastkit`、`go.etcd.io/bbolt` | 嵌入式单文件 bbolt B+Tree 存储实现（`objstore.Store`、`objstore.MetaLister`、`objstore.LeaseStore`、`objstore.ResumeWatcher`），具备私有根锚定排他锁、零载荷 `ListMeta`、同事务原子租约围栏、`OpenReadOnly` 与 `CompactTo`。 |
@@ -133,6 +137,27 @@ Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接�
 服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接凭据目录和文件名，调用者负责检查和打开文件。
 
 ## 快速示例
+
+### 暴露应用指标（`observe`）
+
+启动时注册一次指标序列，之后每完成一个任务调用一次 `done.Inc()`。标签只使用队列名等数量有限的值，不要使用任务 ID 或用户输入。
+
+```go
+func registerMetrics(admin *http.ServeMux) (*observe.Counter, error) {
+	r := observe.NewRegistry()
+	done, err := r.Counter("jobs_completed_total", "Jobs completed successfully.",
+		observe.Label{Name: "queue", Value: "default"})
+	if err != nil {
+		return nil, err
+	}
+	admin.Handle("/metrics", observe.PrometheusHandler(r))
+	return done, nil
+}
+```
+
+将处理器挂在私有管理端口，而非公开业务路由。监听地址、访问控制和关闭顺序由宿主管理；同机抓取可绑定回环地址（如 `127.0.0.1:9464`）。包不会自动创建全局注册表、监听端口或启动后台导出任务。
+
+Prometheus 可以直接抓取 `/metrics`。如使用同一网络命名空间内的 [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/)，将其 `prometheus` 接收器的抓取目标设为 `127.0.0.1:9464`，并在 metrics pipeline 中启用该接收器。后续转发由 Collector 负责；直接推送 OTLP/HTTP 指标或使用链路追踪时，显式引入 [`observe/otel`](observe/otel/README.zh.md)；根包不引入 OTel SDK。
 
 ### 热加载已签发的证书（`tlsstore`）
 
@@ -301,7 +326,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-本轮 [v0.3.7](CHANGELOG.md) 五个 SDK 模块分三阶段交付：根模块先发布，再发布 `geo` 与 `objstore/bbolt`，最后发布 `automem/sysprobe` 与 `objstore/etcd`。四个可选模块分别固定已发布的根 v0.3.7。仅升级根模块不会安装或更新可选模块，各模块以实际发布的标签为准。
+本轮 [v0.3.7](CHANGELOG.md) 五个 SDK 模块分三阶段交付：根模块先发布，再发布 `geo` 与 `objstore/bbolt`，最后发布 `automem/sysprobe` 与 `objstore/etcd`。上述四个可选模块分别固定已发布的根 v0.3.7。新增 `observe/otel` 不在该版本交付范围内，须先发布并验证其待定根依赖，再发布子模块。仅升级根模块不会安装或更新可选模块，各模块以实际发布的标签为准。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

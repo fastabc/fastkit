@@ -185,7 +185,7 @@ class RepoFixture(unittest.TestCase):
 
 class CommandsTest(RepoFixture):
     def test_optional_module_floors_govern_shell_gates(self):
-        for name in ("automem/sysprobe", "geo", "objstore/bbolt", "objstore/etcd"):
+        for name in ("automem/sysprobe", "geo", "objstore/bbolt", "objstore/etcd", "observe/otel"):
             self.write(f"{name}/go.mod", f"module {MODULE}/{name}\n\ngo 1.26.10\n")
             self.write(f"{name}/go.sum", "")
         go = self.stub(
@@ -203,7 +203,7 @@ class CommandsTest(RepoFixture):
             """,
         )
         for ver in ("go1.25.0", "go1.26.9", "go1.26rc1"):
-            for name in ("sysprobe", "geo", "bbolt", "etcd"):
+            for name in ("sysprobe", "geo", "bbolt", "etcd", "otel"):
                 out = self.invoke("sh", "tools/check-deps.sh", name, GO=str(go), TEST_GO=ver)
                 self.assertIn(f"requires go 1.26.10, active {ver}", out)
             out = self.invoke("sh", "tools/check-platforms.sh", "linux/amd64", GO=str(go), TEST_GO=ver)
@@ -214,6 +214,9 @@ class CommandsTest(RepoFixture):
             compiled = {line.split()[-1] for line in out.splitlines() if line.startswith("==> compile-only")}
             self.assertEqual(compiled, set(fk.discover(self.repo)))
             self.assertIn("entered sysprobe build", out)
+        self.write("observe/otel/go.mod", f"module {MODULE}/observe/otel\n\ngo 1.26.0\nrequire go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.48.0\n")
+        out = self.invoke("sh", "tools/check-deps.sh", "otel", GO=str(go), TEST_GO="go1.27.0", code=1)
+        self.assertIn("uses OTLP/HTTP metrics and traces only", out)
         self.invoke("sh", "tools/check-deps.sh", "root", GO=str(go), TEST_GO="go1.24.0", code=90)
         # Unknown toolchains and malformed/missing manifests cannot count as skips.
         self.invoke("sh", "tools/check-deps.sh", "sysprobe", GO=str(go), TEST_GO="unparseable", code=2)
@@ -284,6 +287,28 @@ class CommandsTest(RepoFixture):
         self.cli("modules", "test", "automem/sysprobe", GO=str(go), FASTKIT_ROOT_MODE="invalid", code=2)
         tidy = self.cli("modules", "tidy-check", "automem/sysprobe", GO=str(go))
         self.assertNotIn("-modfile=", tidy)
+
+    def test_pending_pin_never_falls_back_in_explicit_pinned_tidy(self):
+        self.write("observe/otel/go.mod", f"module {MODULE}/observe/otel\n\ngo 1.25.0\nrequire {MODULE} v0.3.8\n")
+        go = self.stub(
+            self.bin / "go",
+            """
+            args = sys.argv[1:]
+            print("go-args:", args)
+            if args in (["mod", "tidy"], ["mod", "tidy", "-diff"]):
+                sys.exit(17)
+            """,
+        )
+        for action in ("tidy", "tidy-check"):
+            source = self.cli("modules", action, "observe/otel", GO=str(go))
+            self.assertIn("temporary candidate-root binding", source)
+            self.assertIn("-modfile=", source)
+            pinned = self.cli(
+                "modules", action, "observe/otel", GO=str(go), FASTKIT_ROOT_MODE="pinned", code=1
+            )
+            self.assertNotIn("temporary candidate-root binding", pinned)
+            self.assertNotIn("-modfile=", pinned)
+            self.cli("modules", action, "observe/otel", GO=str(go), FASTKIT_ROOT_MODE="invalid", code=2)
 
     def test_fastrelease_targets_and_external_evidence(self):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")

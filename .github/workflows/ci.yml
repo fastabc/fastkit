@@ -93,6 +93,7 @@ jobs:
           ./tools/check-deps.sh geo
           ./tools/check-deps.sh bbolt
           ./tools/check-deps.sh etcd
+          ./tools/check-deps.sh otel
       - name: Locate native C compiler for Windows race builds
         if: runner.os == 'Windows'
         shell: pwsh
@@ -110,8 +111,8 @@ jobs:
         run: |
           go vet ./...
           go test -race -count=1 ./...
-          python3 -B tools/fk.py modules vet automem/sysprobe geo objstore/bbolt objstore/etcd
-          python3 -B tools/fk.py modules test automem/sysprobe geo objstore/bbolt objstore/etcd
+          python3 -B tools/fk.py modules vet automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel
+          python3 -B tools/fk.py modules test automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel
       - name: Zero-allocation hot-path benchmark guard
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
         run: make bench-guard

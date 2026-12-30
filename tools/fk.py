@@ -197,15 +197,16 @@ def use_source_root(root, directory, root_mod_path, action):
 
     A source change may intentionally require a new root API before the root
     is published. Do not rewrite real pins/checksums to simulate publication.
-    Tidy always checks tracked metadata independently of source qualification.
+    In explicit pinned mode every action uses the tracked dependency.
+    Source-mode tidy uses a temporary binding only for an unpublished pin.
     """
-    if action in ("tidy", "tidy-check"):
-        return needs_local_root_override(root, directory, root_mod_path)
     mode = os.environ.get("FASTKIT_ROOT_MODE", "source")
     if mode not in ("source", "pinned"):
         raise ValueError("FASTKIT_ROOT_MODE must be source or pinned")
     if mode == "pinned" or directory == ".":
         return False
+    if action in ("tidy", "tidy-check"):
+        return needs_local_root_override(root, directory, root_mod_path)
     _, _, _, requires = parse_module_meta(root / directory / "go.mod")
     return root_mod_path in requires
 
@@ -373,6 +374,7 @@ def repo(action, *args):
             run("sh", str(ROOT / "tools/check-deps.sh"), "bbolt", env=env)
         if (ROOT / "objstore/etcd/go.mod").is_file():
             run("sh", str(ROOT / "tools/check-deps.sh"), "etcd", env=env)
+        run("sh", str(ROOT / "tools/check-deps.sh"), "otel", env=env)
     elif action == "purity":
         names = (
             subprocess.check_output(

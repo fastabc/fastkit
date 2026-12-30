@@ -11,13 +11,13 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 ## Design Guarantees
 
 - **Zero external dependencies in the root module**: `github.com/fastabc/fastkit` targets Go `1.25.0` and uses the Go standard library exclusively — zero `require` entries (not even `golang.org/x/sys`).
-- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), dual-format GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) toolkit (`github.com/gaissmai/bart`, Go `1.26.0+`) lives in standalone [`geo`](geo/README.md), the single-file bbolt `objstore` backend (`go.etcd.io/bbolt`, Go `1.26.0+`) lives in standalone `objstore/bbolt`, and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd` — keeping heavy third-party dependencies completely out of the root module.
+- **Isolated optional submodules**: platform syscall probes (`golang.org/x/sys`) live in standalone `automem/sysprobe` (explicit `sysprobe.Enable()`), dual-format GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) toolkit (`github.com/gaissmai/bart`, Go `1.26.0+`) lives in standalone [`geo`](geo/README.md), the single-file bbolt `objstore` backend (`go.etcd.io/bbolt`, Go `1.26.0+`) lives in standalone `objstore/bbolt`, and the etcd v3 `objstore` backend (`go.etcd.io/etcd/client/v3`, Go `1.26.0+`) lives in standalone `objstore/etcd`; the OpenTelemetry SDK and OTLP/HTTP exporters live in standalone [`observe/otel`](observe/otel/README.md) — keeping heavy third-party dependencies completely out of the root module.
 - **Zero-allocation hot paths**: normalized lookups in `domainmatch`, `ruleset`, and `netx.TrustedProxyMatcher` perform `0 allocs/op`.
 - **Explicit durability and fail-closed defaults**: atomic writes distinguish unsynced vs `SyncFile`/`SyncDir` guarantees (`WriteResult.Durable`), HTTP JSON helpers (`httpx.DecodeJSON`/`DecodeOptionalJSON`) run on `jsonx.DecodeOne` to reject duplicate keys, invalid UTF-8/surrogates, unknown fields, trailing values and oversized requests by default; `jsonx` offers explicit struct-fold, null and object policies. Denied CORS preflights grant no CORS permission; CORS is not authorization/CSRF. SSRF remains fail-closed and rule-set importers never conflate source and destination CIDRs.
 
 ## Requirements & Installation
 
-- Root SDK: Go `1.25.0` or newer. The four optional modules in this source tree require Go `1.26.0` or newer.
+- Root SDK: Go `1.25.0` or newer. The five optional modules in this source tree require Go `1.26.0` or newer.
 
 ```bash
 go get github.com/fastabc/fastkit
@@ -47,6 +47,8 @@ Optional etcd v3 `objstore.Store` & `objstore.LeaseStore` submodule (requires Go
 go get github.com/fastabc/fastkit/objstore/etcd
 ```
 
+For direct OTLP/HTTP metrics and trace export, use the optional [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.md) module (Go `1.26.0+`). This module is in development and not yet released; root `observe` is sufficient for Prometheus scraping.
+
 ## Packages
 
 ### Core Module (`github.com/fastabc/fastkit`)
@@ -59,6 +61,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `iox` | Bounded `ReadAllMax` reader and capacity-capped pools (`BufferPool`, `BytesPool`, 4-tier `TieredBytesPool`). |
 | `jsonx` | Transport-independent single-value JSON decoding (`DecodeOne`, `DecodeBytes`), full byte/depth/EOF bounds, Unicode validity, top-level object/null policy, exact duplicate rejection or Unicode simple-fold collision rejection for typed structs, optional unknown-field rejection and safe error sentinels. |
 | `syncx` | Jittered `Backoff` (`JitterHalf` / `JitterPlusHalf`, `ResetIfHealthy`), per-key `Coalescer` with `MaxLag`/`SwapHint`, context-aware `Gate`, panic-safe generic `Singleflight[K, V]` with independent waiter cancellation, dynamic `TokenBucket`, and 250 ms `CoarseNowNano`. |
+| [`observe`](observe/) | Per-instance counters, gauges and histograms; snapshot the values in process or expose them for Prometheus scraping. |
 | `lifecycle` | `SignalContext`, idempotent phase-tracking `Shutdown`, two-phase atomic reload `TwoPhase[T]` with draining `Close(ctx)`, `PreparedChange`, panic-safe `RunPeriodic`. |
 | `systemd` | Validate and render service units on any platform. Install, inspect and uninstall units on Linux using `systemctl`. |
 | `systemd/daemon` | Linux service notifications, health probes and watchdog heartbeats. Resolve credential paths on any platform. |
@@ -80,6 +83,7 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 | Submodule | Minimum Go | Dependencies | Summary |
 | --- | --- | --- | --- |
+| [`observe/otel`](observe/otel/README.md) | 1.26.0 | `fastkit`, OpenTelemetry SDK and OTLP/HTTP exporters | Explicit runtime for optional OTLP/HTTP metrics (including `observe.Source`) and traces; host-owned lifecycle, no global provider installation. |
 | `automem/sysprobe` | 1.26.0 | `fastkit`, `golang.org/x/sys` | Registers OS syscall memory probes for `darwin`, `ios` (system memory), BSD (`freebsd`/`openbsd`/`netbsd`/`dragonfly`), `windows` (Job Object / `GlobalMemoryStatusEx`), and Linux `sysinfo`/`statfs` fallbacks via `sysprobe.Enable()`. |
 | [`geo`](geo/README.md) | 1.26.0 | `fastkit`, `github.com/gaissmai/bart` | Zero-`mmap`, SIGBUS-safe GeoIP (MaxMind MMDB v2 + streaming `GeoIP.dat` with `bart.Table`) and GeoSite (`GeoSite.dat` with `domainmatch.ACMatcher`), 30s prefix cache, lock-free `atomic.Pointer` hot reload, and SSRF-safe streaming updater with curated presets. |
 | `objstore/bbolt` | 1.26.0 | `fastkit`, `go.etcd.io/bbolt` | Embedded single-file bbolt B+Tree implementation of `objstore.Store`, `objstore.MetaLister`, `objstore.LeaseStore`, and `objstore.ResumeWatcher` with pinned private-root locking, zero-payload `ListMeta`, atomic lease fencing, `OpenReadOnly`, and `CompactTo`. |
@@ -131,6 +135,27 @@ On Linux the zero-value `Manager` uses `/etc/systemd/system`. Reserve `InstallRa
 Inside the service, import `github.com/fastabc/fastkit/systemd/daemon`. Use `NotifyReady`, `NotifyReloading`, `NotifyStopping` and `NotifyStatus` for status updates. Reserve `NotifyRaw` for trusted protocol fields. `WatchdogTimeout()` reports the full timeout. `stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` attempts a heartbeat every half timeout. Probes must honor cancellation. False or late probes suppress that heartbeat. Failed sends call `OnError` and retry on the next tick. Callbacks run serially and must return promptly. Call `stop()` outside callbacks to wait for exit. Notifications and watchdogs are no-ops outside Linux. `CredentialPath` only resolves the filename under the credential directory. The caller checks and opens the file.
 
 ## Quick Examples
+
+### Expose application metrics (`observe`)
+
+Register each series once at startup; call `done.Inc()` when a job finishes. Use a finite set of label values such as queue names, never job IDs or user input.
+
+```go
+func registerMetrics(admin *http.ServeMux) (*observe.Counter, error) {
+	r := observe.NewRegistry()
+	done, err := r.Counter("jobs_completed_total", "Jobs completed successfully.",
+		observe.Label{Name: "queue", Value: "default"})
+	if err != nil {
+		return nil, err
+	}
+	admin.Handle("/metrics", observe.PrometheusHandler(r))
+	return done, nil
+}
+```
+
+Mount the handler on a private admin server, not the public application mux. The host owns the listener, access control and shutdown. For a same-host scraper, bind to loopback (e.g. `127.0.0.1:9464`); no global registry, listener or background exporter starts automatically.
+
+Prometheus can scrape `/metrics` directly. For an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/) on the same network namespace, point its `prometheus` receiver's scrape job at `127.0.0.1:9464` and enable that receiver in the metrics pipeline. The Collector, not the application, handles onward export. For direct OTLP/HTTP metrics or tracing, opt into [`observe/otel`](observe/otel/README.md); the root package does not import the OTel SDK.
 
 ### Serve a rotating certificate (`tlsstore`)
 
@@ -300,7 +325,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
 ```
 
-The [v0.3.7 release](CHANGELOG.md) publishes all five SDK modules in three stages: root first, then `geo` and `objstore/bbolt`, then `automem/sysprobe` and `objstore/etcd`. Each optional module independently pins the published root v0.3.7. Upgrading only the root does not install or upgrade optional modules. Check each published tag before upgrading.
+The [v0.3.7 release](CHANGELOG.md) publishes all five SDK modules in three stages: root first, then `geo` and `objstore/bbolt`, then `automem/sysprobe` and `objstore/etcd`. Each of those four optional modules independently pins the published root v0.3.7. The new `observe/otel` adapter is not part of that release; its pending root pin must be published and verified before the adapter can be released. Upgrading only the root does not install or upgrade optional modules. Check each published tag before upgrading.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

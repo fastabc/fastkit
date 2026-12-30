@@ -53,6 +53,7 @@ check-submodule-deps:
 	@if [ -f geo/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh geo; fi
 	@if [ -f objstore/bbolt/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh bbolt; fi
 	@if [ -f objstore/etcd/go.mod ]; then GO="$(GO)" ./tools/check-deps.sh etcd; fi
+	GO="$(GO)" ./tools/check-deps.sh otel
 
 deps-check:
 	GO="$(GO)" python3 -B tools/fk.py repo deps $(SUBMODULES)

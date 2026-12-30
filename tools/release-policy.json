@@ -5,7 +5,8 @@
     "automem/sysprobe": "sdk",
     "geo": "sdk",
     "objstore/bbolt": "sdk",
-    "objstore/etcd": "sdk"
+    "objstore/etcd": "sdk",
+    "observe/otel": "sdk"
   },
   "root_requires": [],
   "exact_dependencies": {
@@ -20,6 +21,9 @@
       "."
     ],
     "objstore/etcd": [
+      "."
+    ],
+    "observe/otel": [
       "."
     ]
   },
@@ -38,6 +42,16 @@
     "objstore/etcd": [
       "modernc.org/sqlite",
       "go.etcd.io/bbolt"
+    ],
+    "observe/otel": [
+      "modernc.org/sqlite",
+      "go.etcd.io/bbolt",
+      "go.etcd.io/etcd/client/v3",
+      "github.com/prometheus/client_golang",
+      "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc",
+      "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
+      "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc",
+      "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
     ]
   },
   "fixtures": {
@@ -45,7 +59,8 @@
     "automem/sysprobe": "tools/testdata/sysprobe_test.go",
     "geo": "tools/testdata/geo_test.go",
     "objstore/bbolt": "tools/testdata/bbolt_test.go",
-    "objstore/etcd": "tools/testdata/etcd_test.go"
+    "objstore/etcd": "tools/testdata/etcd_test.go",
+    "observe/otel": "tools/testdata/otel_test.go"
   },
   "fixture_direct_requires": {
     "automem/sysprobe": [
@@ -62,6 +77,10 @@
     "objstore/etcd": [
       ".",
       "objstore/etcd"
+    ],
+    "observe/otel": [
+      ".",
+      "observe/otel"
     ]
   }
 }

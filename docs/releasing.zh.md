@@ -11,6 +11,13 @@ FastKit 仅发布 Go SDK，没有 CLI、容器镜像或二进制制品。[CI](..
 | `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7` 对比 `objstore/bbolt/v0.3.5`；驱动未发 v0.3.6。 |
 | `automem/sysprobe`、`objstore/etcd` | 1.26.0 | 各自发布 v0.3.7，历史 API 基线为对应 v0.3.5。 |
 
+上表及下方命令记录已经完成的 v0.3.7 批次。新增 `observe/otel` 不属于该批次，
+需要含新 `observe` API 的待发布根 v0.3.8；当前不假定存在标签或根校验和。
+源码验收使用临时 modfile/workspace，不污染清单。后续正式发布时先验收真正发布的根模块，
+再固定子模块的真实根版本及两条校验和、进行 pinned vet/race/tidy，最后使用精确 Go 下限
+严格验收 `observe/otel` 的独立消费者。首次发布建立 API 基线，不把临时源码绑定或跳过
+的 API 比较视为正式发布证据。
+
 ## 冻结前
 
 将 `GO125`、`GO126` 设为精确下限版本的可执行文件。PATH 使用项目工具链、etcd 和 FastRelease v0.1.5。冻结前核对两份 README、变更记录、策略、清单及校验和。正式根模块可验收前，可选模块维持公开的根依赖，不提前写入未来版本的校验和。

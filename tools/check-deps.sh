@@ -98,12 +98,39 @@ $0 !~ /^golang[.]org\/x\/(net|sys|text)(\/|$)/ { print; bad=1 }
 END { exit bad }'
 }
 
+check_otel() {
+    if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "$repo/observe/otel/go.mod"; then
+        printf 'observe/otel/go.mod must not contain replace directives\n' >&2
+        exit 1
+    fi
+    if grep -Eq 'modernc[.]org/sqlite|go[.]etcd[.]io/(bbolt|etcd)|github[.]com/(prometheus|fastabc/fast(mesh|cert|iam|gate)|fastabc/fastkit/(automem/sysprobe|geo|objstore/(bbolt|etcd)))' "$repo/observe/otel/go.mod"; then
+        printf 'observe/otel/go.mod contains forbidden dependency\n' >&2
+        exit 1
+    fi
+    if grep -Eq 'go[.]opentelemetry[.]io/otel/exporters/otlp/(otlpmetric/otlpmetricgrpc|otlptrace/otlptracegrpc|otlplog/)' "$repo/observe/otel/go.mod"; then
+        printf 'observe/otel uses OTLP/HTTP metrics and traces only\n' >&2
+        exit 1
+    fi
+    deps="$(driver_deps observe/otel)"
+    # OTLP/HTTP exporters use the upstream SDK, generated OTLP messages,
+    # and their protocol/transport helpers even without OTLP/gRPC export.
+    printf '%s\n' "$deps" | awk '
+NF &&
+$0 !~ /^github[.]com\/fastabc\/fastkit(\/|[.]test$|$)/ &&
+$0 !~ /^go[.]opentelemetry[.]io\/(otel|auto\/sdk|proto\/(otlp|slim\/otlp))(\/|$)/ &&
+$0 !~ /^google[.]golang[.]org\/(grpc|protobuf|genproto)(\/|$)/ &&
+$0 !~ /^github[.]com\/(go-logr\/(logr|stdr)|cespare\/xxhash|cenkalti\/backoff|google\/uuid|grpc-ecosystem\/grpc-gateway)(\/|$)/ &&
+$0 !~ /^golang[.]org\/x\/(net|sys|text)(\/|$)/ { print; bad=1 }
+END { exit bad }'
+}
+
 # The root always runs. Only a known lower Go version can skip an optional
 # module; malformed manifests, unavailable tools and graph failures are errors.
 case "${1:-root}" in
     sysprobe) module=automem/sysprobe ;;
     geo) module=geo ;;
     bbolt|etcd) module=objstore/$1 ;;
+    otel) module=observe/otel ;;
     *) module= ;;
 esac
 if [ -n "$module" ]; then
@@ -128,5 +155,8 @@ case "${1:-root}" in
     etcd)
         check_etcd
         ;;
-    *) echo 'usage: check-deps.sh root|sysprobe|geo|bbolt|etcd' >&2; exit 2 ;;
+    otel)
+        check_otel
+        ;;
+    *) echo 'usage: check-deps.sh root|sysprobe|geo|bbolt|etcd|otel' >&2; exit 2 ;;
 esac
