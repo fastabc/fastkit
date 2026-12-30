@@ -65,28 +65,29 @@ type revisionWatcher struct {
 // Engine implements objstore.Store, objstore.MetaLister, objstore.LeaseStore,
 // and objstore.ResumeWatcher.
 type Engine struct {
-	mu                  sync.RWMutex
-	closed              bool
-	version             int64
-	logSeq              int64
-	objects             map[objstore.Key]objstore.Object
-	byScope             map[string]map[objstore.Key]struct{}
-	byKind              map[string]map[objstore.Key]struct{}
-	byScopeKind         map[scopeKindKey][]string // sorted object Names for O(log N + K) prefix scans
-	leases              map[string]objstore.Lease
-	objectLeases        map[objstore.LeaseID]*objectLease
-	leaseHeap           leaseExpiryHeap
-	persistedLeases     map[objstore.LeaseID]time.Duration
-	nextLeaseID         int64
-	nextWatcherID       uint64
-	watchers            map[uint64]revisionWatcher
-	history             revisionRing
-	droppedWatchEvents  int64
-	earliestLeaseExpiry time.Time
-	leaseTimer          *time.Timer
-	expiryErr           error
-	expiryRetryAt       time.Time
-	expiryBackoff       time.Duration
+	mu                   sync.RWMutex
+	closed               bool
+	version              int64
+	logSeq               int64
+	objects              map[objstore.Key]objstore.Object
+	byScope              map[string]map[objstore.Key]struct{}
+	byKind               map[string]map[objstore.Key]struct{}
+	byScopeKind          map[scopeKindKey][]string // sorted object Names for O(log N + K) prefix scans
+	leases               map[string]objstore.Lease
+	objectLeases         map[objstore.LeaseID]*objectLease
+	leaseHeap            leaseExpiryHeap
+	persistedLeases      map[objstore.LeaseID]time.Duration
+	nextLeaseID          int64
+	leaseReservedThrough int64
+	nextWatcherID        uint64
+	watchers             map[uint64]revisionWatcher
+	history              revisionRing
+	droppedWatchEvents   int64
+	earliestLeaseExpiry  time.Time
+	leaseTimer           *time.Timer
+	expiryErr            error
+	expiryRetryAt        time.Time
+	expiryBackoff        time.Duration
 
 	persist         func(Mutation, func() Snapshot) error
 	beforeWriteLock func() func()
@@ -161,7 +162,7 @@ func (e *Engine) SnapshotLocked() Snapshot {
 // CaptureLocked copies owned data and its WAL position under the engine lock.
 // The caller can order this independent copy after releasing the lock.
 func CaptureLocked(e *Engine) Snapshot {
-	snap := Snapshot{Version: e.version, LogSeq: e.logSeq}
+	snap := Snapshot{Version: e.version, LogSeq: e.logSeq, LeaseReservedThrough: e.leaseReservedThrough}
 	if len(e.objects) > 0 {
 		snap.Objects = make([]objstore.Object, 0, len(e.objects))
 		for _, obj := range e.objects {
@@ -218,6 +219,8 @@ func NewFrozen(snap Snapshot) *Engine {
 }
 
 func (e *Engine) load(snap Snapshot, now time.Time, frozen bool) {
+	e.leaseReservedThrough = snap.LeaseReservedThrough
+	e.nextLeaseID = max(e.nextLeaseID, snap.LeaseReservedThrough)
 	e.version = snap.Version
 	e.logSeq = max(snap.LogSeq, snap.Version)
 	e.history.reset(snap.Version)

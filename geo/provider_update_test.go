@@ -305,3 +305,48 @@ func TestUpdateTelemetryOmitsSensitiveURL(t *testing.T) {
 	}
 	assertSafe("success log", logBuf.String())
 }
+
+func TestUpdateRestoresActiveSnapshotOnValid304(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "geo.dat")
+	hits := 0
+	p := testURLProvider(t, ProviderConfig{Path: path}, func(req *http.Request) (*http.Response, error) {
+		hits++
+		if req.Header.Get("If-None-Match") == "v1" {
+			return updateReply(304, nil), nil
+		}
+		r := updateReply(200, updateFixture("US"))
+		r.Header.Set("ETag", "v1")
+		return r, nil
+	})
+	if _, err := p.UpdateNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, updateFixture("FR"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := p.Reload(t.Context()); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	old := p.Status()
+	addr := netip.MustParseAddr("203.0.113.1")
+	if p.LookupCountry(addr) != "FR" {
+		t.Fatal("wrong intermediate snapshot")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".old", path); err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.UpdateNow(t.Context())
+	if err != nil || !res.NotModified || hits != 2 || p.LookupCountry(addr) != "US" || !p.Status().LastReload.After(old.LastReload) {
+		t.Fatalf("restore: %+v %v, hits=%d active=%s", res, err, hits, p.LookupCountry(addr))
+	}
+	activated := p.Status().LastReload
+	if res, err = p.UpdateNow(t.Context()); err != nil || !res.NotModified || !p.Status().LastReload.Equal(activated) {
+		t.Fatal("ordinary 304 reloaded", res, err)
+	}
+}

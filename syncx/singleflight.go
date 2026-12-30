@@ -2,10 +2,14 @@ package syncx
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/fastabc/fastkit/errx"
 )
+
+// ErrGoexit means the shared function exited its goroutine without returning.
+var ErrGoexit = errors.New("syncx: shared function exited without returning")
 
 // Singleflight suppresses duplicate concurrent work per key while allowing
 // each waiter to honor its own context cancellation independently. The shared
@@ -49,9 +53,12 @@ func (g *Singleflight[K, V]) Do(ctx context.Context, key K, fn func(context.Cont
 	g.mu.Unlock()
 
 	go func() {
+		returned := false
 		defer func() {
 			if r := recover(); r != nil {
 				c.err = errx.RecoverPanic(r)
+			} else if !returned {
+				c.err = ErrGoexit
 			}
 			g.mu.Lock()
 			if g.calls[key] == c {
@@ -62,6 +69,7 @@ func (g *Singleflight[K, V]) Do(ctx context.Context, key K, fn func(context.Cont
 			close(c.done)
 		}()
 		c.val, c.err = fn(callCtx)
+		returned = true
 	}()
 
 	return g.await(ctx, key, c, false)

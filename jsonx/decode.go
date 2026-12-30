@@ -73,6 +73,15 @@ var (
 	ErrInvalidValue       = errors.New("jsonx: invalid destination value")
 )
 
+// StrictObject returns a policy for typed request or configuration objects.
+// It rejects null, unknown struct fields and ambiguous struct-key aliases.
+// Map keys stay case-sensitive. MaxDepth follows Options (zero uses the
+// default; invalid depths are reported by DecodeOne or DecodeBytes).
+func StrictObject(maxDepth int) Options {
+	return Options{RequireObject: true, RejectNull: true, DisallowUnknownFields: true,
+		DuplicateKeys: StructFold, MaxDepth: maxDepth}
+}
+
 // DecodeOne reads all of r within maxBytes, then decodes exactly one value.
 // The byte limit includes whitespace, and testing overflow may consume one
 // extra byte. It does not close r or install a deadline. As with encoding/json,

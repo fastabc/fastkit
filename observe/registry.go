@@ -28,11 +28,12 @@ type metricSeries struct {
 }
 
 type family struct {
-	kind   Kind
-	help   string
-	labels []string
-	bounds []float64
-	keys   map[string]struct{}
+	nonNegative bool
+	kind        Kind
+	help        string
+	labels      []string
+	bounds      []float64
+	keys        map[string]struct{}
 }
 
 // Registry owns independent metric families. Its zero value is ready for use.
@@ -43,6 +44,7 @@ type Registry struct {
 	families map[string]*family
 	names    map[string]string // exposed wire name -> owning family
 	series   []metricSeries
+	budget   cost
 }
 
 // NewRegistry returns an empty registry, with no process-global side effects.
@@ -71,6 +73,16 @@ func (r *Registry) Gauge(name, help string, labels ...Label) (*Gauge, error) {
 // bounds, shared across its family. Empty bounds retain just count and sum
 // (and the implicit +Inf bucket).
 func (r *Registry) Histogram(name, help string, bounds []float64, labels ...Label) (*Histogram, error) {
+	return r.histogram(name, help, bounds, labels, false)
+}
+
+// NonNegativeHistogram registers a histogram restricted to non-negative measurements.
+// Its explicit domain allows correct export with a cumulative sum through OTLP.
+func (r *Registry) NonNegativeHistogram(name, help string, bounds []float64, labels ...Label) (*Histogram, error) {
+	return r.histogram(name, help, bounds, labels, true)
+}
+
+func (r *Registry) histogram(name, help string, bounds []float64, labels []Label, nonNegative bool) (*Histogram, error) {
 	if len(bounds) > MaxBuckets {
 		return nil, fmt.Errorf("observe: %q exceeds the limit of %d histogram bounds", name, MaxBuckets)
 	}
@@ -83,7 +95,7 @@ func (r *Registry) Histogram(name, help string, bounds []float64, labels ...Labe
 			return nil, fmt.Errorf("observe: %q histogram bounds must be finite and strictly increasing", name)
 		}
 	}
-	h := &Histogram{bounds: bounds, bins: make([]uint64, len(bounds))}
+	h := &Histogram{nonNegative: nonNegative, bounds: bounds, bins: make([]uint64, len(bounds))}
 	if err := r.register(name, help, HistogramKind, labels, h.bounds, h); err != nil {
 		return nil, err
 	}
@@ -105,6 +117,12 @@ func validIdentifier(s string, allowColon bool) bool {
 }
 
 func (r *Registry) register(name, help string, kind Kind, labels []Label, bounds []float64, value metricReader) error {
+	cost, err := seriesCost(name, help, labels, len(bounds), kind == HistogramKind)
+	if err != nil {
+		return err
+	}
+	h, isHist := value.(*Histogram)
+	nonNegative := isHist && h.nonNegative
 	if !validIdentifier(name, true) || !utf8.ValidString(help) {
 		return fmt.Errorf("observe: invalid metric name or help for %q", name)
 	}
@@ -127,6 +145,10 @@ func (r *Registry) register(name, help string, kind Kind, labels []Label, bounds
 	if len(r.series) >= MaxSeries {
 		return fmt.Errorf("observe: registry limit of %d series reached", MaxSeries)
 	}
+	next := r.budget
+	if !next.add(cost) {
+		return errBudget
+	}
 	f := r.families[name]
 	if f == nil {
 		wire := []string{name}
@@ -142,18 +164,19 @@ func (r *Registry) register(name, help string, kind Kind, labels []Label, bounds
 			r.families = make(map[string]*family)
 			r.names = make(map[string]string)
 		}
-		f = &family{kind: kind, help: help, labels: names, bounds: bounds, keys: make(map[string]struct{})}
+		f = &family{nonNegative: nonNegative, kind: kind, help: help, labels: names, bounds: bounds, keys: make(map[string]struct{})}
 		r.families[name] = f
 		for _, n := range wire {
 			r.names[n] = name
 		}
-	} else if f.kind != kind || f.help != help || !slices.Equal(f.labels, names) || !slices.Equal(f.bounds, bounds) {
+	} else if f.nonNegative != nonNegative || f.kind != kind || f.help != help || !slices.Equal(f.labels, names) || !slices.Equal(f.bounds, bounds) {
 		return fmt.Errorf("observe: conflicting family metadata for %q", name)
 	}
 	if _, exists := f.keys[string(key)]; exists {
 		return fmt.Errorf("observe: duplicate series for %q", name)
 	}
 	f.keys[string(key)] = struct{}{}
+	r.budget = next
 	sample := Sample{Name: name, Help: help, Kind: kind, Labels: labels}
 	if kind != GaugeKind {
 		sample.StartTime = time.Now()

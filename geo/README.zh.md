@@ -14,6 +14,8 @@
 - **依赖严格隔离**：仅依赖 `github.com/fastabc/fastkit` 与无传递依赖的 `github.com/gaissmai/bart`，保持 FastKit 根模块 Go `1.25.0` 零外部依赖。
 - **fail-closed 更新与 LKG 回退**：默认经 `netx/ssrf` 外呼（最多 5 次逐跳校验重定向），密钥文件经 `fsx.ReadProtectedFile` 读取；支持 `ETag`/`If-Modified-Since`（`304 Not Modified`）、`ProbeURLSize`（HEAD / jsDelivr 弱 ETag 长度解码）、O(1) 内存流式 `.dat` 校验与原子落盘、可选 `FallbackToLite` 及限额解包原始/`.gz`/`.tar.gz`。
 
+查询客户端地址时使用 `geo.LookupPublicRemote(raw, city, asn)`：只接受单个公网 IP 或带数字端口的地址，不解析代理链；返回位置、ASN 和是否命中。仅在未配置独立 ASN 源时回退到 City 库，独立源未命中不回退。条件更新会核对校验记录、磁盘文件和内存快照；普通 304 不推进重载时间，重新激活恢复的文件才推进。
+
 ## 安装
 
 ```bash

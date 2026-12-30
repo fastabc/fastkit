@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fastabc/fastkit/fsx"
@@ -49,10 +50,21 @@ type Config struct {
 
 // Store persists versioned objects and leases in etcd v3.
 type Store struct {
+	lifecycle   *storeLifetime
 	client      *clientv3.Client
 	prefix      string
 	maxTxnOps   int
 	watchBuffer int
+}
+
+// Kept behind a pointer: the published Store type is comparable, and handles
+// copying a Store value must observe the same lifecycle and idempotent Close.
+type storeLifetime struct {
+	borrowed  bool
+	ctx       context.Context
+	stop      context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
 }
 
 type fencedStore struct {
@@ -204,13 +216,29 @@ func loadTLSConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
 	return cfg, nil
 }
 
-// New wraps an existing etcd client. The caller retains client ownership.
+// New transfers ownership of the client to the store (the historical Close
+// behavior). Use NewBorrowed to share one client across stores.
 func New(client *clientv3.Client, prefix string) *Store {
+	return newStore(client, prefix, false)
+}
+
+// NewBorrowed wraps a caller-owned client. Close cancels this wrapper's operations
+// and watches without closing the shared client. The caller must close the client.
+func NewBorrowed(client *clientv3.Client, prefix string) *Store {
+	return newStore(client, prefix, true)
+}
+
+func newStore(client *clientv3.Client, prefix string, borrowed bool) *Store {
 	trimmed := strings.TrimRight(prefix, "/")
 	if trimmed == "" {
 		trimmed = defaultPrefix
 	}
-	return &Store{
+	parent := context.Background()
+	if client != nil && client.Ctx() != nil {
+		parent = client.Ctx()
+	}
+	life, stop := context.WithCancel(parent)
+	return &Store{lifecycle: &storeLifetime{ctx: life, stop: stop, borrowed: borrowed},
 		client:      client,
 		prefix:      trimmed,
 		maxTxnOps:   txnOpLimit,
@@ -244,12 +272,41 @@ func (s *Store) Client() *clientv3.Client { return s.client }
 // Prefix returns the root key prefix for this store's objects and leases.
 func (s *Store) Prefix() string { return s.prefix }
 
-// Close closes the underlying etcd client.
+// Close cancels the store's operations. It closes the underlying client when
+// created with Open or New, but not with NewBorrowed.
 func (s *Store) Close() error {
-	if s.client == nil {
-		return nil
+	life := s.lifecycle
+	if life == nil {
+		return nil // zero-value Store has no client
 	}
-	return s.client.Close()
+	life.closeOnce.Do(func() {
+		life.stop()
+		if !life.borrowed && s.client != nil {
+			life.closeErr = s.client.Close()
+		}
+	})
+	return life.closeErr
+}
+
+// requestContext wires the lifetime of a borrowed store into each outbound
+// operation. An owned client's own Close already cancels its RPCs.
+func (s *Store) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if s.lifecycle == nil || !s.lifecycle.borrowed {
+		return ctx, func() {}
+	}
+	return s.lifetimeContext(ctx)
+}
+
+func (s *Store) lifetimeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	merged, cancel := context.WithCancel(ctx)
+	if s.lifecycle == nil {
+		return merged, cancel
+	}
+	stop := context.AfterFunc(s.lifecycle.ctx, cancel)
+	if s.lifecycle.ctx.Err() != nil {
+		cancel()
+	}
+	return merged, func() { stop(); cancel() }
 }
 
 // Fenced returns an etcd-native fenced Store view validating lease ownership
@@ -287,10 +344,18 @@ func (s *Store) readLease(ctx context.Context, key string) (observedLease, error
 }
 
 func (s fencedStore) fenceToken(ctx context.Context) (objstore.FenceToken, error) {
+	ctx, done := s.lifetimeContext(ctx)
+	defer done()
+	if err := ctx.Err(); err != nil {
+		return objstore.FenceToken{}, err
+	}
 	if s.source == nil {
 		return objstore.FenceToken{}, &objstore.FenceError{}
 	}
 	token := s.source(ctx)
+	if err := ctx.Err(); err != nil {
+		return objstore.FenceToken{}, err
+	}
 	if token.Name == "" || token.Holder == "" || token.Token <= 0 {
 		if token.Name != "" {
 			if lease, err := s.GetLease(ctx, token.Name); err == nil {

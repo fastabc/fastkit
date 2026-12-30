@@ -12,6 +12,8 @@ import (
 
 // GrantLease implements objstore.Store using native etcd leases.
 func (s *Store) GrantLease(ctx context.Context, ttl time.Duration) (objstore.LeaseID, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if ttl <= 0 {
 		return 0, objstore.ErrInvalidLeaseTTL
 	}
@@ -25,6 +27,8 @@ func (s *Store) GrantLease(ctx context.Context, ttl time.Duration) (objstore.Lea
 // KeepAlive implements objstore.Store via KeepAliveOnce, refreshing the TTL in
 // etcd's lessor without touching MVCC or advancing ModRevision.
 func (s *Store) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if id <= 0 {
 		return objstore.ErrLeaseNotFound
 	}
@@ -43,6 +47,8 @@ func (s *Store) KeepAlive(ctx context.Context, id objstore.LeaseID) error {
 
 // RevokeLease implements objstore.Store.
 func (s *Store) RevokeLease(ctx context.Context, id objstore.LeaseID) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if id <= 0 {
 		return objstore.ErrLeaseNotFound
 	}
@@ -72,6 +78,8 @@ func (s *Store) CreateWithLease(ctx context.Context, obj objstore.Object, lease 
 }
 
 func (s fencedStore) verifyFence(ctx context.Context) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	token, err := s.fenceToken(ctx)
 	if err != nil {
 		return err

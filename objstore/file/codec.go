@@ -27,35 +27,38 @@ type objectHeader struct {
 }
 
 type binaryMutationMeta struct {
-	Version           int64                         `json:"v"`
-	LogSeq            int64                         `json:"seq,omitempty"`
-	PutObjects        []objectHeader                `json:"put,omitempty"`
-	DeleteObjects     []objstore.Key                `json:"del,omitempty"`
-	PutLease          *objstore.Lease               `json:"pl,omitempty"`
-	DeleteLease       string                        `json:"dl,omitempty"`
-	PutObjectLease    *memengine.StoredObjectLease  `json:"pol,omitempty"`
-	PutObjectLeases   []memengine.StoredObjectLease `json:"pols,omitempty"`
-	DeleteObjectLease objstore.LeaseID              `json:"dol,omitempty"`
+	LeaseReservedThrough int64                         `json:"leaseReservedThrough,omitempty"`
+	Version              int64                         `json:"v"`
+	LogSeq               int64                         `json:"seq,omitempty"`
+	PutObjects           []objectHeader                `json:"put,omitempty"`
+	DeleteObjects        []objstore.Key                `json:"del,omitempty"`
+	PutLease             *objstore.Lease               `json:"pl,omitempty"`
+	DeleteLease          string                        `json:"dl,omitempty"`
+	PutObjectLease       *memengine.StoredObjectLease  `json:"pol,omitempty"`
+	PutObjectLeases      []memengine.StoredObjectLease `json:"pols,omitempty"`
+	DeleteObjectLease    objstore.LeaseID              `json:"dol,omitempty"`
 }
 
 type binarySnapshotMeta struct {
-	Version      int64                         `json:"version"`
-	LogSeq       int64                         `json:"logSeq,omitempty"`
-	Objects      []objectHeader                `json:"objects,omitempty"`
-	Leases       []objstore.Lease              `json:"leases,omitempty"`
-	ObjectLeases []memengine.StoredObjectLease `json:"objectLeases,omitempty"`
+	LeaseReservedThrough int64                         `json:"leaseReservedThrough,omitempty"`
+	Version              int64                         `json:"version"`
+	LogSeq               int64                         `json:"logSeq,omitempty"`
+	Objects              []objectHeader                `json:"objects,omitempty"`
+	Leases               []objstore.Lease              `json:"leases,omitempty"`
+	ObjectLeases         []memengine.StoredObjectLease `json:"objectLeases,omitempty"`
 }
 
 func encodeMutation(mut memengine.Mutation) ([]byte, error) {
 	meta := binaryMutationMeta{
-		Version:           mut.Version,
-		LogSeq:            mut.LogSeq,
-		DeleteObjects:     mut.DeleteObjects,
-		PutLease:          mut.PutLease,
-		DeleteLease:       mut.DeleteLease,
-		PutObjectLease:    mut.PutObjectLease,
-		PutObjectLeases:   mut.PutObjectLeases,
-		DeleteObjectLease: mut.DeleteObjectLease,
+		LeaseReservedThrough: mut.LeaseReservedThrough,
+		Version:              mut.Version,
+		LogSeq:               mut.LogSeq,
+		DeleteObjects:        mut.DeleteObjects,
+		PutLease:             mut.PutLease,
+		DeleteLease:          mut.DeleteLease,
+		PutObjectLease:       mut.PutObjectLease,
+		PutObjectLeases:      mut.PutObjectLeases,
+		DeleteObjectLease:    mut.DeleteObjectLease,
 	}
 	var payloadBytes int64
 	if len(mut.PutObjects) > 0 {
@@ -104,15 +107,19 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
 		return memengine.Mutation{}, err
 	}
+	if meta.LeaseReservedThrough < 0 {
+		return memengine.Mutation{}, errors.New("invalid lease reservation")
+	}
 	mut := memengine.Mutation{
-		Version:           meta.Version,
-		LogSeq:            meta.LogSeq,
-		DeleteObjects:     meta.DeleteObjects,
-		PutLease:          meta.PutLease,
-		DeleteLease:       meta.DeleteLease,
-		PutObjectLease:    meta.PutObjectLease,
-		PutObjectLeases:   meta.PutObjectLeases,
-		DeleteObjectLease: meta.DeleteObjectLease,
+		LeaseReservedThrough: meta.LeaseReservedThrough,
+		Version:              meta.Version,
+		LogSeq:               meta.LogSeq,
+		DeleteObjects:        meta.DeleteObjects,
+		PutLease:             meta.PutLease,
+		DeleteLease:          meta.DeleteLease,
+		PutObjectLease:       meta.PutObjectLease,
+		PutObjectLeases:      meta.PutObjectLeases,
+		DeleteObjectLease:    meta.DeleteObjectLease,
 	}
 	// Single-bind records retain their established WAL field; Apply uses
 	// the plural form for multiple bindings in the same atomic frame.
@@ -161,10 +168,11 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 
 func encodeSnapshot(snap memengine.Snapshot, maxBytes int64) ([]byte, error) {
 	meta := binarySnapshotMeta{
-		Version:      snap.Version,
-		LogSeq:       snap.LogSeq,
-		Leases:       snap.Leases,
-		ObjectLeases: snap.ObjectLeases,
+		LeaseReservedThrough: snap.LeaseReservedThrough,
+		Version:              snap.Version,
+		LogSeq:               snap.LogSeq,
+		Leases:               snap.Leases,
+		ObjectLeases:         snap.ObjectLeases,
 	}
 	var payloadBytes int64
 	if len(snap.Objects) > 0 {
@@ -217,11 +225,15 @@ func decodeSnapshot(raw []byte) (memengine.Snapshot, error) {
 	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
 		return memengine.Snapshot{}, err
 	}
+	if meta.LeaseReservedThrough < 0 {
+		return memengine.Snapshot{}, errors.New("invalid lease reservation")
+	}
 	snap := memengine.Snapshot{
-		Version:      meta.Version,
-		LogSeq:       meta.LogSeq,
-		Leases:       meta.Leases,
-		ObjectLeases: meta.ObjectLeases,
+		LeaseReservedThrough: meta.LeaseReservedThrough,
+		Version:              meta.Version,
+		LogSeq:               meta.LogSeq,
+		Leases:               meta.Leases,
+		ObjectLeases:         meta.ObjectLeases,
 	}
 	off := 8 + metaLen
 	if len(meta.Objects) > 0 {

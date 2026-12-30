@@ -128,12 +128,16 @@ type Log struct {
 	writing bool
 	closed  bool
 
+	// viewMu protects segment names and the root during streamed Replay.
+	// Destructive operations acquire viewMu before ioMu. Ordinary appends do not.
+	viewMu     sync.RWMutex
 	ioMu       sync.Mutex
 	ioClosed   bool
 	segments   []SegmentMeta
 	activeFile *os.File
 	activeSize int64
 	dirSynced  bool
+	pathSynced bool // durable reachability of the WAL directory itself
 	lastSeq    uint64
 	nextSeq    uint64
 	writeBuf   []byte
@@ -142,8 +146,13 @@ type Log struct {
 // Open opens or initializes a WAL inside dir (must be an absolute, non-symlink
 // path with mode 0700 on Unix). Existing segments are verified before returning;
 // an incomplete or zero-filled trailing frame at EOF of the active tail segment
-// is truncated.
+// is truncated. SyncAlways establishes the private directory chain before
+// any record can be acknowledged. Keep its ancestors trusted and stable;
+// the enclosing pre-existing non-private ancestor must already be durable.
 func Open(dir string, opts Options) (*Log, error) {
+	if opts.SyncMode != SyncAlways && opts.SyncMode != SyncNone {
+		return nil, errors.New("wal: invalid sync mode")
+	}
 	root, resolved, err := fsx.OpenPrivateRoot(dir, fsx.PrivateRootOptions{
 		Create: true,
 		Owner:  fsx.OwnerCurrentUser,
@@ -178,6 +187,11 @@ func Open(dir string, opts Options) (*Log, error) {
 		nextSeq: max(uint64(1), cfg.NextSeq),
 	}
 	l.qCond = sync.NewCond(&l.qMu)
+	if cfg.SyncMode == SyncAlways {
+		if err := l.syncOpenPath(); err != nil {
+			return nil, err
+		}
+	}
 	if err := l.recoverLocked(); err != nil {
 		if l.activeFile != nil {
 			_ = l.activeFile.Close()
@@ -232,7 +246,9 @@ func (l *Log) lockIO() error {
 	return nil
 }
 
-// LastSeq returns the highest durably committed sequence (0 if empty).
+// LastSeq returns the current visible sequence watermark (0 if empty). It
+// is not a durability receipt: SyncNone skips fsync, and a failed directory
+// sync may advance it even though the caller receives ErrCommitUncertain.
 func (l *Log) LastSeq() uint64 {
 	if l == nil {
 		return 0
@@ -287,6 +303,8 @@ func (l *Log) Close() error {
 	}
 	l.qMu.Unlock()
 
+	l.viewMu.Lock()
+	defer l.viewMu.Unlock()
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
 	if l.ioClosed {

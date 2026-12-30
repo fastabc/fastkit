@@ -139,16 +139,10 @@ type Snapshot struct {
 // Monitor periodically samples container/process RSS alongside Go runtime metrics
 // against LimitBytes (and optional bare-metal host MemAvailable floors),
 // enforcing three-tier self-protection and pre-OOM heap dumps.
-// 64-bit atomic fields are placed first for safe alignment across 32-bit architectures.
 type Monitor struct {
-	heapDumpsTotal atomic.Uint64
-	lastHostAvail  atomic.Uint64
-	lastInUse      atomic.Uint64
-	lastUsagePct   atomic.Uint64
-	lastPrivateRSS atomic.Uint64
-	lastRSS        atomic.Uint64
-	lastRtInUse    atomic.Uint64
-	reliefTotal    atomic.Uint64
+	// Readers take only this short copy lock, never the sampling or dump lock.
+	viewMu sync.RWMutex
+	view   Snapshot
 
 	parents             []cgroupLevel
 	inactiveKey         string
@@ -167,7 +161,6 @@ type Monitor struct {
 	hostAvailWarn       uint64
 	interval            time.Duration
 	isRAMDir            func(string) bool
-	lastDumpPath        atomic.Value // string
 	lastDumpTime        time.Time
 	lastFreeOS          time.Time
 	lastRelief          time.Time
@@ -298,6 +291,7 @@ func NewMonitor(cfg MonitorConfig) *Monitor {
 		warningReliefRepeat: warnRepeat,
 		writeProfile:        writeProf,
 	}
+	m.view = Snapshot{LimitBytes: limit, Source: source}
 	m.dangerCh.Store(make(chan struct{}))
 	m.samples[0].Name = "/memory/classes/total:bytes"
 	m.samples[1].Name = "/memory/classes/heap/released:bytes"
@@ -350,7 +344,9 @@ func (m *Monitor) HeapDumpsTotal() uint64 {
 	if m == nil {
 		return 0
 	}
-	return m.heapDumpsTotal.Load()
+	m.viewMu.RLock()
+	defer m.viewMu.RUnlock()
+	return m.view.HeapDumpsTotal
 }
 
 // dangerSignal lets blocked callers observe the next danger transition.
@@ -385,7 +381,9 @@ func (m *Monitor) ReliefTotal() uint64 {
 	if m == nil {
 		return 0
 	}
-	return m.reliefTotal.Load()
+	m.viewMu.RLock()
+	defer m.viewMu.RUnlock()
+	return m.view.ReliefTotal
 }
 
 // Run polls CheckOnce at the configured interval until ctx is cancelled.
@@ -411,26 +409,9 @@ func (m *Monitor) Snapshot() Snapshot {
 	if m == nil {
 		return Snapshot{}
 	}
-	inUse := m.lastInUse.Load()
-	pct := int(m.lastUsagePct.Load())
-	var lastDump string
-	if v := m.lastDumpPath.Load(); v != nil {
-		lastDump, _ = v.(string)
-	}
-	return Snapshot{
-		HeapDumpsTotal:    m.heapDumpsTotal.Load(),
-		HostAvailBytes:    m.lastHostAvail.Load(),
-		InUseBytes:        inUse,
-		LastHeapDumpPath:  lastDump,
-		LimitBytes:        m.limitBytes,
-		PrivateRSSBytes:   m.lastPrivateRSS.Load(),
-		ReliefTotal:       m.reliefTotal.Load(),
-		RSSBytes:          m.lastRSS.Load(),
-		RuntimeInUseBytes: m.lastRtInUse.Load(),
-		Source:            m.source,
-		State:             State(m.state.Load()),
-		UsagePct:          pct,
-	}
+	m.viewMu.RLock()
+	defer m.viewMu.RUnlock()
+	return m.view
 }
 
 // State returns the latest watermark State lock-free.

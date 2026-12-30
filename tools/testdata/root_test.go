@@ -36,6 +36,10 @@ import (
 	"github.com/fastabc/fastkit/objstore/encrypted"
 	"github.com/fastabc/fastkit/objstore/file"
 	"github.com/fastabc/fastkit/observe"
+	"github.com/fastabc/fastkit/observe/prom"
+	"github.com/fastabc/fastkit/observe/trace"
+	"github.com/fastabc/fastkit/systemd"
+	"github.com/fastabc/fastkit/systemd/daemon"
 	"github.com/fastabc/fastkit/tlsstore"
 	"github.com/fastabc/fastkit/wal"
 )
@@ -54,8 +58,7 @@ func TestStrictConfigurationConsumer(t *testing.T) {
 		Listen string `json:"listen"`
 	}
 	var cfg config
-	opt := jsonx.Options{RequireObject: true, RejectNull: true, DisallowUnknownFields: true,
-		MaxDepth: 16, DuplicateKeys: jsonx.StructFold}
+	opt := jsonx.StrictObject(16)
 	check(t, jsonx.DecodeBytes(raw, 4096, &cfg, opt))
 	if err := jsonx.DecodeOne(strings.NewReader(`{"server":"one","ſerver":"two"}`), 4096, &config{}, opt); err == nil {
 		t.Fatal("accepted Unicode-equivalent duplicate struct field")
@@ -447,8 +450,42 @@ func TestObserveScrape(t *testing.T) {
 	}
 	counter.Inc()
 	w := httptest.NewRecorder()
-	observe.PrometheusHandler(r).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	prom.Handler(r).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "fixture_total{result=\"ok\"} 1\n") {
 		t.Fatalf("unexpected scrape: %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestServiceAndTraceConsumer(t *testing.T) {
+	rendered, err := systemd.Render(systemd.ServiceSpec{Name: "example-dev.service", ExecStart: "/usr/bin/example"})
+	check(t, err)
+	if !strings.Contains(rendered, "ExecStart=/usr/bin/example") {
+		t.Fatal("missing custom service command")
+	}
+	tc := trace.New()
+	header := make(http.Header)
+	tc.Inject(header)
+	next, ok := trace.Extract(header)
+	if !ok || next.TraceID() != tc.TraceID() || next.SpanID() != tc.SpanID() {
+		t.Fatal("invalid trace propagation")
+	}
+	dir := t.TempDir()
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	name := "fixture"
+	f := filepath.Join(dir, name)
+	check(t, os.WriteFile(f, []byte("ok"), 0600))
+	data, err := daemon.ReadCredential(name, 2)
+	check(t, err)
+	if string(data) != "ok" {
+		t.Fatal("credential did not round trip")
+	}
+	if _, err = daemon.ReadCredential(name, 1); err == nil {
+		t.Fatal("credential size not enforced")
+	}
+	if runtime.GOOS != "windows" {
+		check(t, os.Chmod(f, 0666))
+		if _, err = daemon.ReadCredential(name, 2); err == nil {
+			t.Fatal("credential permissions not enforced")
+		}
 	}
 }

@@ -16,7 +16,9 @@ func (s *Store) Watch(ctx context.Context, ranges ...objstore.Range) (<-chan obj
 		return nil, err
 	}
 	prefix := s.watchPrefix(ranges)
-	resp, err := s.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
+	rpcCtx, done := s.requestContext(ctx)
+	resp, err := s.client.Get(rpcCtx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
+	done()
 	if err != nil {
 		out := make(chan objstore.RevisionBatch)
 		close(out)
@@ -47,7 +49,7 @@ func (s *Store) WatchFrom(ctx context.Context, afterRevision int64, ranges ...ob
 	default:
 	}
 	prefix := s.watchPrefix(ranges)
-	watchCtx, cancel := context.WithCancel(ctx)
+	watchCtx, cancel := s.lifetimeContext(ctx)
 	watch := s.client.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(afterRevision+1))
 	filter := slices.Clone(ranges)
 	go func() {

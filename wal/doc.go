@@ -9,5 +9,7 @@
 // Recovery truncates only incomplete trailing writes (fewer bytes than the
 // declared frame length at EOF of the active tail segment). Header corruption,
 // checksum mismatches on complete frames, sequence regressions, or non-tail
-// truncations fail closed with ErrCorrupt.
+// truncations fail closed with ErrCorrupt. BatchCount is record metadata, not
+// a cross-frame transaction marker: a crash may leave a complete prefix of a
+// multi-record AppendBatch. Use a single bounded record for a logical atomic unit.
 package wal

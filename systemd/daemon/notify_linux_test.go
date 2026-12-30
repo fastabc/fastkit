@@ -104,3 +104,15 @@ func TestNotifyRawAndWatchdogErrors(t *testing.T) {
 		t.Fatalf("absent socket: %t %v", ok, err)
 	}
 }
+
+func TestReloadingClockErrorDoesNotSend(t *testing.T) {
+	called := false
+	send := func(string, string) error { called = true; return nil }
+	now := func() (uint64, error) { return 0, os.ErrInvalid }
+	if ok, err := notifyReloading("restart", "@fixture", now, send); ok || err != os.ErrInvalid || called {
+		t.Fatalf("sent=%v %v called=%v", ok, err, called)
+	}
+	if ok, err := notifyReloading("restart", "", now, send); ok || err != nil || called {
+		t.Fatalf("absent socket=%v %v", ok, err)
+	}
+}

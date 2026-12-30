@@ -1,4 +1,4 @@
-package observe_test
+package trace_test
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/fastabc/fastkit/observe"
+	"github.com/fastabc/fastkit/observe/trace"
 )
 
 func TestParseTraceParentVectors(t *testing.T) {
@@ -39,11 +39,11 @@ func TestParseTraceParentVectors(t *testing.T) {
 			flags:   0x00,
 		},
 		{
-			name:    "v00_other_flags_preserved",
+			name:    "v00_unknown_flags_masked",
 			raw:     "00-" + validTrace + "-" + validSpan + "-ff",
-			wantTP:  "00-" + validTrace + "-" + validSpan + "-ff",
+			wantTP:  "00-" + validTrace + "-" + validSpan + "-01",
 			sampled: true,
-			flags:   0xff,
+			flags:   0x01,
 		},
 		{
 			name:    "future_v01_with_extension",
@@ -62,12 +62,12 @@ func TestParseTraceParentVectors(t *testing.T) {
 	}
 	for _, tc := range validCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := observe.ParseTraceParent(tc.raw)
+			got, err := trace.ParseTraceParent(tc.raw)
 			if err != nil {
 				t.Fatalf("ParseTraceParent(%q) error = %v", tc.raw, err)
 			}
 			if !got.Valid() {
-				t.Fatal("expected valid TraceContext")
+				t.Fatal("expected valid Context")
 			}
 			if got.TraceID() != validTrace || got.SpanID() != validSpan {
 				t.Fatalf("ids = (%q, %q), want (%q, %q)", got.TraceID(), got.SpanID(), validTrace, validSpan)
@@ -104,7 +104,7 @@ func TestParseTraceParentVectors(t *testing.T) {
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := observe.ParseTraceParent(tc.raw)
+			got, err := trace.ParseTraceParent(tc.raw)
 			if err == nil || got.Valid() {
 				t.Fatalf("ParseTraceParent(%q) = (%v, %v), want invalid error", tc.raw, got, err)
 			}
@@ -118,24 +118,24 @@ func TestExtractInjectAndTraceState(t *testing.T) {
 
 	t.Run("multiple_traceparent_rejected", func(t *testing.T) {
 		h := http.Header{
-			observe.TraceParentHeader: {validTP, validTP},
-			observe.TraceStateHeader:  {"vendor=ok"},
+			trace.ParentHeader: {validTP, validTP},
+			trace.StateHeader:  {"vendor=ok"},
 		}
-		if _, ok := observe.ExtractTraceContext(h); ok {
+		if _, ok := trace.Extract(h); ok {
 			t.Fatal("multiple traceparent headers must be rejected")
 		}
-		started := observe.ExtractOrStartTrace(h)
+		started := trace.ExtractOrStart(h)
 		if !started.Valid() || started.TraceParent() == validTP || started.TraceState() != "" {
-			t.Fatalf("ExtractOrStartTrace fallback = (%q, state=%q), want fresh root without tracestate", started.TraceParent(), started.TraceState())
+			t.Fatalf("ExtractOrStart fallback = (%q, state=%q), want fresh root without tracestate", started.TraceParent(), started.TraceState())
 		}
 	})
 
 	t.Run("multiple_tracestate_merged", func(t *testing.T) {
 		h := http.Header{
-			observe.TraceParentHeader: {validTP},
-			observe.TraceStateHeader:  {" rojo=00f067aa0ba902b7 , ", "congo=t61rcWkgMzE, tenant1@sys=v1"},
+			trace.ParentHeader: {validTP},
+			trace.StateHeader:  {" rojo=00f067aa0ba902b7 , ", "congo=t61rcWkgMzE, tenant1@sys=v1"},
 		}
-		tc, ok := observe.ExtractTraceContext(h)
+		tc, ok := trace.Extract(h)
 		if !ok {
 			t.Fatal("expected valid extraction")
 		}
@@ -148,7 +148,7 @@ func TestExtractInjectAndTraceState(t *testing.T) {
 	t.Run("invalid_tracestate_dropped_preserving_traceparent", func(t *testing.T) {
 		oversized := "k=" + strings.Repeat("a", 250) + ",k2=" + strings.Repeat("b", 260)
 		var tooMany []string
-		for i := range observe.MaxTraceStateMembers + 1 {
+		for i := range trace.MaxStateMembers + 1 {
 			tooMany = append(tooMany, fmt.Sprintf("k%d=v", i))
 		}
 		for _, bad := range []string{
@@ -164,29 +164,29 @@ func TestExtractInjectAndTraceState(t *testing.T) {
 			strings.Join(tooMany, ","),
 		} {
 			h := http.Header{
-				observe.TraceParentHeader: {validTP},
-				observe.TraceStateHeader:  {bad},
+				trace.ParentHeader: {validTP},
+				trace.StateHeader:  {bad},
 			}
-			tc, ok := observe.ExtractTraceContext(h)
+			tc, ok := trace.Extract(h)
 			if !ok {
 				t.Fatalf("valid traceparent rejected due to bad tracestate %q", bad)
 			}
-			if tc.TraceState() != "" {
-				t.Fatalf("invalid tracestate %q was not dropped: got %q", bad, tc.TraceState())
+			if tc.TraceState() != "" || !tc.StateDropped() {
+				t.Fatalf("invalid tracestate %q was not marked dropped: got %q", bad, tc.TraceState())
 			}
 		}
 	})
 
 	t.Run("inject_clears_stale_tracestate", func(t *testing.T) {
 		h := http.Header{
-			observe.TraceStateHeader: {"stale=old"},
+			trace.StateHeader: {"stale=old"},
 		}
-		tc := observe.NewTraceContext()
+		tc := trace.New()
 		tc.Inject(h)
-		if got := h.Get(observe.TraceParentHeader); got != tc.TraceParent() {
+		if got := h.Get(trace.ParentHeader); got != tc.TraceParent() {
 			t.Fatalf("Traceparent = %q, want %q", got, tc.TraceParent())
 		}
-		if got := h.Get(observe.TraceStateHeader); got != "" {
+		if got := h.Get(trace.StateHeader); got != "" {
 			t.Fatalf("stale Tracestate not cleared: %q", got)
 		}
 
@@ -195,7 +195,7 @@ func TestExtractInjectAndTraceState(t *testing.T) {
 			t.Fatalf("WithTraceState error = %v", err)
 		}
 		tcWithState.Inject(h)
-		if got := h.Get(observe.TraceStateHeader); got != "rojo=1,congo=2" {
+		if got := h.Get(trace.StateHeader); got != "rojo=1,congo=2" {
 			t.Fatalf("injected Tracestate = %q", got)
 		}
 		cleared, err := tcWithState.WithTraceState(" \t ")
@@ -210,9 +210,9 @@ func TestExtractInjectAndTraceState(t *testing.T) {
 
 func TestTraceContextZeroChildAndContext(t *testing.T) {
 	t.Parallel()
-	var zero observe.TraceContext
+	var zero trace.Context
 	if zero.Valid() || zero.TraceID() != "" || zero.SpanID() != "" || zero.TraceParent() != "" {
-		t.Fatalf("zero TraceContext unexpectedly valid: %+v", zero)
+		t.Fatalf("zero Context unexpectedly valid: %+v", zero)
 	}
 	h := http.Header{}
 	zero.Inject(h)
@@ -230,7 +230,7 @@ func TestTraceContextZeroChildAndContext(t *testing.T) {
 	}
 
 	// ChildSpan on valid context preserves TraceID, flags, and TraceState with a fresh SpanID.
-	parent, err := observe.ParseTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	parent, err := trace.ParseTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,39 +244,40 @@ func TestTraceContextZeroChildAndContext(t *testing.T) {
 	}
 
 	// Context propagation.
-	if _, ok := observe.TraceContextFrom(nil); ok {
+	var nilCtx context.Context
+	if _, ok := trace.FromContext(nilCtx); ok {
 		t.Fatal("nil context should not contain trace")
 	}
-	if _, ok := observe.TraceContextFrom(context.Background()); ok {
+	if _, ok := trace.FromContext(context.Background()); ok {
 		t.Fatal("empty context should not contain trace")
 	}
-	ctx := observe.WithTraceContext(nil, parent)
-	got, ok := observe.TraceContextFrom(ctx)
+	ctx := trace.WithContext(nilCtx, parent)
+	got, ok := trace.FromContext(ctx)
 	if !ok || got != parent {
-		t.Fatalf("TraceContextFrom = (%+v, %v), want %+v", got, ok, parent)
+		t.Fatalf("FromContext = (%+v, %v), want %+v", got, ok, parent)
 	}
-	ctxBG := observe.WithTraceContext(context.Background(), parent)
-	if gotBG, ok := observe.TraceContextFrom(ctxBG); !ok || gotBG != parent {
-		t.Fatalf("TraceContextFrom(ctxBG) = (%+v, %v), want %+v", gotBG, ok, parent)
+	ctxBG := trace.WithContext(context.Background(), parent)
+	if gotBG, ok := trace.FromContext(ctxBG); !ok || gotBG != parent {
+		t.Fatalf("FromContext(ctxBG) = (%+v, %v), want %+v", gotBG, ok, parent)
 	}
-	// Invalid TraceContext must not clobber existing valid context.
-	ctx2 := observe.WithTraceContext(ctx, zero)
-	if got2, ok := observe.TraceContextFrom(ctx2); !ok || got2 != parent {
-		t.Fatalf("invalid WithTraceContext clobbered existing context: (%+v, %v)", got2, ok)
+	// Invalid Context must not clobber existing valid context.
+	ctx2 := trace.WithContext(ctx, zero)
+	if got2, ok := trace.FromContext(ctx2); !ok || got2 != parent {
+		t.Fatalf("invalid WithContext clobbered existing context: (%+v, %v)", got2, ok)
 	}
 
-	// NewTraceContextFromParts validation.
-	if _, ok := observe.NewTraceContextFromParts([16]byte{}, parent.SpanIDBytes(), 1, ""); ok {
+	// FromParts validation.
+	if _, ok := trace.FromParts([16]byte{}, parent.SpanIDBytes(), 1, ""); ok {
 		t.Fatal("zero traceID accepted")
 	}
-	if _, ok := observe.NewTraceContextFromParts(parent.TraceIDBytes(), [8]byte{}, 1, ""); ok {
+	if _, ok := trace.FromParts(parent.TraceIDBytes(), [8]byte{}, 1, ""); ok {
 		t.Fatal("zero spanID accepted")
 	}
-	if _, ok := observe.NewTraceContextFromParts(parent.TraceIDBytes(), parent.SpanIDBytes(), 1, "bad\nstate"); ok {
+	if _, ok := trace.FromParts(parent.TraceIDBytes(), parent.SpanIDBytes(), 1, "bad\nstate"); ok {
 		t.Fatal("invalid tracestate accepted")
 	}
-	rebuilt, ok := observe.NewTraceContextFromParts(parent.TraceIDBytes(), parent.SpanIDBytes(), parent.TraceFlags(), parent.TraceState())
-	if !ok || rebuilt != parent {
+	rebuilt, ok := trace.FromParts(parent.TraceIDBytes(), parent.SpanIDBytes(), parent.TraceFlags(), parent.TraceState())
+	if !ok || rebuilt.WithRemote(parent.IsRemote()) != parent {
 		t.Fatalf("rebuilt = (%+v, %v), want %+v", rebuilt, ok, parent)
 	}
 }
@@ -292,7 +293,7 @@ func TestTraceContextConcurrentGeneration(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range perG {
-				tc := observe.NewTraceContext()
+				tc := trace.New()
 				if !tc.Valid() {
 					errs <- fmt.Errorf("invalid root trace")
 					return
@@ -309,5 +310,33 @@ func TestTraceContextConcurrentGeneration(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestStateDroppedDiagnostic(t *testing.T) {
+	parent := trace.New()
+	for _, optional := range []string{"bad-key", "k=" + strings.Repeat("a", 257), strings.Repeat(",", trace.MaxStateBytes*4+1)} {
+		result := parent.WithOptionalTraceState(optional)
+		if result.TraceIDBytes() != parent.TraceIDBytes() || result.SpanIDBytes() != parent.SpanIDBytes() ||
+			result.TraceState() != "" || !result.StateDropped() {
+			t.Fatal("optional invalid state must retain IDs and report the drop")
+		}
+		if !result.ChildSpan().StateDropped() {
+			t.Fatal("local child lost diagnostic")
+		}
+		cleared, err := result.WithTraceState("")
+		if err != nil || cleared.StateDropped() || cleared.TraceState() != "" {
+			t.Fatal("explicit clear must clear the diagnostic", err)
+		}
+	}
+	for _, values := range [][]string{nil, {""}, {" , , "}, {" 	"}} {
+		got, ok := trace.Extract(http.Header{trace.ParentHeader: {parent.TraceParent()}, trace.StateHeader: values})
+		if !ok || got.StateDropped() || got.TraceState() != "" {
+			t.Fatal("empty optional state is not a rejected state")
+		}
+	}
+	state := parent.WithOptionalTraceState("a=1, b=2")
+	if state.StateDropped() || state.TraceState() != "a=1,b=2" {
+		t.Fatal("normalized valid optional state marked dropped")
 	}
 }

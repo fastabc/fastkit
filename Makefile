@@ -17,6 +17,11 @@ API_PREFETCH ?= 0
 API_SKIP_PIN_ONLY ?= 0
 API_JOBS ?= 0
 
+RELEASE_SHA ?=
+# A newer project toolchain can compile the pinned apidiff tool while Go floor
+# consumers are still built with GO. Override FASTRELEASE_APIDIFF for offline use.
+API_GO ?= $(GO)
+
 FASTRELEASE ?= fastrelease
 FASTRELEASE_POLICY_PATH ?= tools/release-policy.json
 FASTRELEASE_VERSION ?= auto
@@ -117,11 +122,11 @@ api-check:
 		echo "api-check: skipped (BASE=none; previous SDK compatibility was not evaluated)"; \
 	else \
 		if [ "$(API_PREFETCH)" = "1" ]; then \
-			"$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+			"$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" $(if $(RELEASE_SHA),--ref "$(RELEASE_SHA)") \
 				$(if $(API_BASE_POLICY),,--base "$(BASE)") \
 				$(if $(API_TARGET),--target "$(API_TARGET)",--target all) --network --go "$(GO)"; \
 		fi; \
-		"$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+		"$(FASTRELEASE)" api-check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" $(if $(RELEASE_SHA),--ref "$(RELEASE_SHA)") \
 			$(if $(API_BASE_POLICY),--base-policy "$(API_BASE_POLICY)") \
 			--base "$(BASE)" --version "$(API_VERSION)" \
 			$(if $(API_TARGET),--target "$(API_TARGET)") \
@@ -131,11 +136,29 @@ api-check:
 			--trust-source --go "$(GO)"; \
 	fi
 
-# Read-only release gates via fastrelease (reads committed HEAD policy).
-release-check: check-root-deps check-submodule-deps fastrelease-check fastrelease-candidate
+# Qualification is intentionally sequential: reject an unfrozen/ambiguous
+# candidate before prefetch or fixture execution. Never accept diagnostic skips.
+release-check:
+	@python3 -B tools/release_guard.py qualify "$(FASTRELEASE_TARGET)" --sha "$(RELEASE_SHA)" --base "$(BASE)" --version "$(FASTRELEASE_VERSION)"
+	@if [ "$(BASE)" = first ]; then \
+		echo "$(FASTRELEASE_TARGET): first release; no historical API exists"; \
+	else \
+		$(MAKE) api-check FASTRELEASE_POLICY_PATH=tools/release-policy.json GO="$(API_GO)" API_TARGET="$(FASTRELEASE_TARGET)" API_VERSION="$(FASTRELEASE_VERSION)" API_SKIP_PIN_ONLY=0 API_BASE_POLICY=; \
+	fi
+	@set -eu; target="$(FASTRELEASE_TARGET)"; \
+		floor="$$(awk '$$1 == "go" { print $$2 }' "$$target/go.mod")"; active="$$("$(GO)" env GOVERSION)"; \
+		if [ "$$active" != "go$$floor" ]; then echo "release-check: $$target requires exact Go $$floor, got $$active" >&2; exit 1; fi; \
+		case "$$target" in .) name=root ;; *) name="$${target##*/}" ;; esac; \
+		FASTKIT_ROOT_MODE=pinned GO="$(GO)" ./tools/check-deps.sh "$$name"; \
+		FASTKIT_ROOT_MODE=pinned GO="$(GO)" python3 -B tools/fk.py modules tidy-check "$$target"; \
+		FASTKIT_ROOT_MODE=pinned GO="$(GO)" python3 -B tools/fk.py modules vet "$$target"; \
+		FASTKIT_ROOT_MODE=pinned GO="$(GO)" python3 -B tools/fk.py modules test "$$target"
+	@$(MAKE) fastrelease-check FASTRELEASE_POLICY_PATH=tools/release-policy.json RELEASE_CHECK=1 PUBLISHED=0
+	@$(MAKE) fastrelease-candidate FASTRELEASE_POLICY_PATH=tools/release-policy.json
+	@python3 -B tools/release_guard.py qualify "$(FASTRELEASE_TARGET)" --sha "$(RELEASE_SHA)" --base "$(BASE)" --version "$(FASTRELEASE_VERSION)"
 
 fastrelease-check:
-	@"$(FASTRELEASE)" check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+	@"$(FASTRELEASE)" check --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" $(if $(RELEASE_SHA),--ref "$(RELEASE_SHA)") \
 		$(if $(filter-out all match-go,$(FASTRELEASE_TARGET)),--target "$(FASTRELEASE_TARGET)") \
 		$(if $(filter 1,$(PUBLISHED)),--published --version "$(VERSION)",$(if $(filter 1,$(RELEASE_CHECK)),--strict --version "$(FASTRELEASE_VERSION)"))
 
@@ -150,14 +173,14 @@ fastrelease-status:
 		$(if $(filter-out all match-go,$(FASTRELEASE_TARGET)),--target "$(FASTRELEASE_TARGET)")
 
 fastrelease-prefetch:
-	@"$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+	@"$(FASTRELEASE)" prefetch --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" $(if $(RELEASE_SHA),--ref "$(RELEASE_SHA)") \
 		$(if $(FASTRELEASE_EVIDENCE),--version "$(FASTRELEASE_VERSION)" --evidence-out "$(FASTRELEASE_EVIDENCE)") \
 		$(if $(FASTRELEASE_BASE),--base "$(FASTRELEASE_BASE)") \
 		$(if $(filter match-go,$(FASTRELEASE_TARGET)),--match-go,$(if $(FASTRELEASE_TARGET),--target "$(FASTRELEASE_TARGET)",--match-go)) \
 		--network --go "$(GO)"
 
 fastrelease-candidate:
-	@"$(FASTRELEASE)" candidate --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" \
+	@"$(FASTRELEASE)" candidate --repo . --policy-path "$(FASTRELEASE_POLICY_PATH)" $(if $(RELEASE_SHA),--ref "$(RELEASE_SHA)") \
 		--version "$(FASTRELEASE_VERSION)" \
 		$(if $(filter match-go,$(FASTRELEASE_TARGET)),--match-go,$(if $(FASTRELEASE_TARGET),--target "$(FASTRELEASE_TARGET)",--match-go)) \
 		$(if $(FASTRELEASE_EVIDENCE),--evidence "$(FASTRELEASE_EVIDENCE)" --evidence-sha256 "$(FASTRELEASE_EVIDENCE_SHA256)") \

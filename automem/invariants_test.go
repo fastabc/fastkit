@@ -122,3 +122,37 @@ func TestProcCounterOverflow(t *testing.T) {
 		t.Errorf("overflowing availability suppressed fallback: %d,%t", avail, ok)
 	}
 }
+
+func TestSnapshotExcludesInFlightSample(t *testing.T) {
+	used := uint64(10)
+	entered, release := make(chan struct{}), make(chan struct{})
+	m := NewMonitor(MonitorConfig{
+		LimitBytes: 100, ReadOSUsed: func() uint64 { return used }, ReadRtUsed: func() uint64 { return 0 },
+		HostAvailWarningBytes: 1, FreeOS: func() {}, ReadHostAvail: func() (uint64, bool) {
+			if used == 95 {
+				close(entered)
+				<-release
+			}
+			return 100, true
+		},
+	})
+	m.CheckOnce()
+	before := m.Snapshot()
+	if before.UsagePct != 10 || before.State != StateNormal {
+		t.Fatal(before)
+	}
+	used = 95
+	done := make(chan struct{})
+	go func() { defer close(done); m.CheckOnce() }()
+	<-entered
+	during := m.Snapshot()
+	close(release)
+	<-done
+	after := m.Snapshot()
+	if during != before {
+		t.Fatalf("torn snapshot: before=%+v during=%+v", before, during)
+	}
+	if after.InUseBytes != 95 || after.UsagePct != 95 || after.State != StateDanger || after.ReliefTotal != 1 {
+		t.Fatalf("new snapshot: %+v", after)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/fastabc/fastkit/observe"
+	"github.com/fastabc/fastkit/observe/prom"
 )
 
 func TestValidateLabels(t *testing.T) {
@@ -106,7 +107,7 @@ func TestWithLabels(t *testing.T) {
 		}
 
 		rec := httptest.NewRecorder()
-		observe.PrometheusHandler(wrapped).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		prom.Handler(wrapped).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 		}
@@ -130,7 +131,7 @@ func TestWithLabels(t *testing.T) {
 			t.Fatal("expected duplicate label collision to fail ValidateSnapshot")
 		}
 		rec := httptest.NewRecorder()
-		observe.PrometheusHandler(wrapped).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		prom.Handler(wrapped).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want 500 on duplicate label collision", rec.Code)
 		}

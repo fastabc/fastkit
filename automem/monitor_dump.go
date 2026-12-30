@@ -50,8 +50,10 @@ func (m *Monitor) maybeWriteHeapProfile(pct int) string {
 	}
 
 	m.lastDumpTime = now
-	m.lastDumpPath.Store(finalPath)
-	m.heapDumpsTotal.Add(1)
+	m.viewMu.Lock()
+	m.view.LastHeapDumpPath = finalPath
+	m.view.HeapDumpsTotal++
+	m.viewMu.Unlock()
 	pruneHeapProfiles(m.dumpDir, m.dumpMaxFiles)
 	return finalPath
 }

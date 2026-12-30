@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/fastabc/fastkit/observe"
 	fkotel "github.com/fastabc/fastkit/observe/otel"
+	fktrace "github.com/fastabc/fastkit/observe/trace"
 	sdkotel "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -19,7 +19,7 @@ func TestTraceContextOTelBridgeRoundTripAndNoGlobals(t *testing.T) {
 	beforeMP := sdkotel.GetMeterProvider()
 	beforeProp := sdkotel.GetTextMapPropagator()
 
-	parent, err := observe.ParseTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	parent, err := fktrace.ParseTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +47,8 @@ func TestTraceContextOTelBridgeRoundTripAndNoGlobals(t *testing.T) {
 	// Verify equivalence with PropagatorOf(nil) (W3C TraceContext propagator).
 	prop := fkotel.PropagatorOf(nil)
 	ctx := fkotel.ContextWithTraceContext(context.Background(), parent)
-	if gotObs, ok := observe.TraceContextFrom(ctx); !ok || gotObs != parent {
-		t.Fatalf("observe.TraceContextFrom = (%+v, %v), want %+v", gotObs, ok, parent)
+	if gotObs, ok := fktrace.FromContext(ctx); !ok || gotObs != parent {
+		t.Fatalf("fktrace.FromContext = (%+v, %v), want %+v", gotObs, ok, parent)
 	}
 	if gotSC := trace.SpanContextFromContext(ctx); !gotSC.Equal(sc) {
 		t.Fatalf("trace.SpanContextFromContext = %+v, want %+v", gotSC, sc)
@@ -56,9 +56,9 @@ func TestTraceContextOTelBridgeRoundTripAndNoGlobals(t *testing.T) {
 
 	carrier := propagation.HeaderCarrier(http.Header{})
 	prop.Inject(ctx, carrier)
-	extractedObs, ok := observe.ExtractTraceContext(http.Header(carrier))
+	extractedObs, ok := fktrace.Extract(http.Header(carrier))
 	if !ok || extractedObs != parent {
-		t.Fatalf("propagator -> observe.ExtractTraceContext = (%+v, %v), want %+v", extractedObs, ok, parent)
+		t.Fatalf("propagator -> fktrace.Extract = (%+v, %v), want %+v", extractedObs, ok, parent)
 	}
 
 	// Start a real local OTel SDK child span under ContextWithTraceContext.
@@ -86,18 +86,19 @@ func TestTraceContextOTelBridgeRoundTripAndNoGlobals(t *testing.T) {
 func TestTraceContextOTelBridgeInvalidInputs(t *testing.T) {
 	t.Parallel()
 
-	var zero observe.TraceContext
+	var zero fktrace.Context
 	if sc := fkotel.SpanContextFromTraceContext(zero); sc.IsValid() {
 		t.Fatalf("invalid TraceContext yielded valid SpanContext: %+v", sc)
 	}
 	if tc, ok := fkotel.TraceContextFromSpanContext(trace.SpanContext{}); ok || tc.Valid() {
 		t.Fatalf("invalid SpanContext yielded valid TraceContext: (%+v, %v)", tc, ok)
 	}
-	ctx := fkotel.ContextWithTraceContext(nil, zero)
+	var nilCtx context.Context
+	ctx := fkotel.ContextWithTraceContext(nilCtx, zero)
 	if ctx == nil {
 		t.Fatal("ContextWithTraceContext(nil, zero) returned nil")
 	}
-	if _, ok := observe.TraceContextFrom(ctx); ok {
+	if _, ok := fktrace.FromContext(ctx); ok {
 		t.Fatal("invalid TraceContext stored in context")
 	}
 	if trace.SpanContextFromContext(ctx).IsValid() {

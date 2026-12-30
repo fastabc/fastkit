@@ -17,6 +17,8 @@ import (
 // whole seconds without rounding up. Re-read the lease key linearly to
 // ensure the observed TTL still belongs to the same current term.
 func (s *Store) GetLease(ctx context.Context, name string) (objstore.Lease, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if name == "" {
 		return objstore.Lease{}, objstore.ErrInvalidLeaseRequest
 	}
@@ -93,6 +95,8 @@ func (s *Store) sameLeaseRevision(ctx context.Context, key string, current obser
 // AcquireLease implements objstore.LeaseStore. Ownership expiry is strictly
 // governed by etcd's server-side Raft lease TTL rather than client wall clocks.
 func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (objstore.Lease, bool, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := req.Validate(); err != nil {
 		return objstore.Lease{}, false, err
 	}
@@ -160,6 +164,8 @@ func (s *Store) AcquireLease(ctx context.Context, req objstore.LeaseRequest) (ob
 
 // RenewLease implements objstore.LeaseStore using etcd's server-side KeepAliveOnce.
 func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objstore.Lease, bool, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := req.Validate(); err != nil {
 		return objstore.Lease{}, false, err
 	}
@@ -225,6 +231,8 @@ func (s *Store) RenewLease(ctx context.Context, req objstore.LeaseRequest) (objs
 
 // ReleaseLease implements objstore.LeaseStore.
 func (s *Store) ReleaseLease(ctx context.Context, req objstore.LeaseRequest) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := req.ValidateIdentity(); err != nil {
 		return err
 	}

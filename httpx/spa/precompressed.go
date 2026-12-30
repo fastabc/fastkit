@@ -48,13 +48,15 @@ func servePrecompressed(w http.ResponseWriter, r *http.Request, fsys fs.FS, clea
 		http.Error(w, "invalid compressed asset", http.StatusInternalServerError)
 		return true
 	}
-	w.Header().Add("Vary", "Accept-Encoding")
+	useGzip, acceptable := chooseEncoding(r, true)
+	if !varyEncoding(w, acceptable) {
+		return true
+	}
 	if headers != nil {
 		headers(w.Header())
 	} else if ct := contentTypeForPath(cleanPath); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	useGzip := acceptsGzip(r)
 	if enableETag {
 		variant := "identity"
 		if useGzip {
@@ -114,55 +116,4 @@ func contentTypeForPath(cleanPath string) string {
 		}
 		return "application/octet-stream"
 	}
-}
-
-func acceptsGzip(r *http.Request) bool {
-	for _, hdr := range r.Header.Values("Accept-Encoding") {
-		for part := range strings.SplitSeq(hdr, ",") {
-			enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-			if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
-				continue
-			}
-			if !positiveEncodingQuality(params) {
-				return false
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// A malformed or repeated q parameter is not evidence that compression is
-// acceptable. RFC 9110 qvalues have at most three fractional digits.
-func positiveEncodingQuality(params string) bool {
-	seen, positive := false, true
-	for p := range strings.SplitSeq(params, ";") {
-		k, v, hasValue := strings.Cut(strings.TrimSpace(p), "=")
-		if !strings.EqualFold(strings.TrimSpace(k), "q") {
-			continue
-		}
-		if seen || !hasValue {
-			return false
-		}
-		seen = true
-		v = strings.TrimSpace(v)
-		if len(v) == 0 || len(v) > 5 || v[0] != '0' && v[0] != '1' {
-			return false
-		}
-		positive = v[0] == '1'
-		if len(v) > 1 {
-			if v[1] != '.' {
-				return false
-			}
-			for _, digit := range v[2:] {
-				if digit < '0' || digit > '9' || v[0] == '1' && digit != '0' {
-					return false
-				}
-				if digit != '0' {
-					positive = true
-				}
-			}
-		}
-	}
-	return positive
 }

@@ -1,6 +1,7 @@
 package otel
 
 import (
+	"github.com/fastabc/fastkit/observe/internal/nilcheck"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -30,7 +31,7 @@ var (
 
 // MeterProvider returns p.Meter, or a local no-op when p.Meter is nil.
 func (p Providers) MeterProvider() metric.MeterProvider {
-	if nilInterface(p.Meter) {
+	if nilcheck.Missing(p.Meter) {
 		return metricnoop.NewMeterProvider()
 	}
 	return p.Meter
@@ -38,7 +39,7 @@ func (p Providers) MeterProvider() metric.MeterProvider {
 
 // TracerProvider returns p.Tracer, or a local no-op when p.Tracer is nil.
 func (p Providers) TracerProvider() trace.TracerProvider {
-	if nilInterface(p.Tracer) {
+	if nilcheck.Missing(p.Tracer) {
 		return tracenoop.NewTracerProvider()
 	}
 	return p.Tracer
@@ -47,10 +48,10 @@ func (p Providers) TracerProvider() trace.TracerProvider {
 // MeterProviderOf returns p.MeterProvider(), or a local no-op when p or its
 // returned provider is nil. Process-global providers are never consulted.
 func MeterProviderOf(p Provider) metric.MeterProvider {
-	if nilInterface(p) {
+	if nilcheck.Missing(p) {
 		return metricnoop.NewMeterProvider()
 	}
-	if mp := p.MeterProvider(); !nilInterface(mp) {
+	if mp := p.MeterProvider(); !nilcheck.Missing(mp) {
 		return mp
 	}
 	return metricnoop.NewMeterProvider()
@@ -59,10 +60,10 @@ func MeterProviderOf(p Provider) metric.MeterProvider {
 // TracerProviderOf returns p.TracerProvider(), or a local no-op when p or its
 // returned provider is nil. Process-global providers are never consulted.
 func TracerProviderOf(p Provider) trace.TracerProvider {
-	if nilInterface(p) {
+	if nilcheck.Missing(p) {
 		return tracenoop.NewTracerProvider()
 	}
-	if tp := p.TracerProvider(); !nilInterface(tp) {
+	if tp := p.TracerProvider(); !nilcheck.Missing(tp) {
 		return tp
 	}
 	return tracenoop.NewTracerProvider()
@@ -70,16 +71,16 @@ func TracerProviderOf(p Provider) trace.TracerProvider {
 
 // PropagatorOf returns p's propagator when p implements
 // interface{ Propagator() propagation.TextMapPropagator } and returns a non-nil
-// value, or W3C Trace Context otherwise. Global propagators are never read.
+// value, or FastKit W3C Trace Context Level 1 otherwise. Global propagators are never read.
 func PropagatorOf(p Provider) propagation.TextMapPropagator {
-	if !nilInterface(p) {
+	if !nilcheck.Missing(p) {
 		if pp, ok := p.(interface {
 			Propagator() propagation.TextMapPropagator
 		}); ok {
-			if prop := pp.Propagator(); !nilInterface(prop) {
+			if prop := pp.Propagator(); !nilcheck.Missing(prop) {
 				return prop
 			}
 		}
 	}
-	return propagation.TraceContext{}
+	return level1Propagator{}
 }

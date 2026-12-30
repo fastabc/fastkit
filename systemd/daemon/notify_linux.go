@@ -12,13 +12,13 @@ import (
 
 const clockMonotonic = 1 // CLOCK_MONOTONIC on Linux
 
-func monotonicMicros() uint64 {
+func monotonicMicros() (uint64, error) {
 	var ts syscall.Timespec
 	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, uintptr(clockMonotonic), uintptr(unsafe.Pointer(&ts)), 0)
 	if errno != 0 {
-		return 0
+		return 0, errno
 	}
-	return uint64(ts.Sec)*1_000_000 + uint64(ts.Nsec)/1_000
+	return uint64(ts.Sec)*1_000_000 + uint64(ts.Nsec)/1_000, nil
 }
 
 // NotifyRaw sends a raw sd_notify datagram to $NOTIFY_SOCKET.
@@ -45,7 +45,21 @@ func NotifyReady(status string) (bool, error) {
 
 // NotifyReloading emits RELOADING=1 with MONOTONIC_USEC for systemd Type=notify-reload.
 func NotifyReloading(status string) (bool, error) {
-	return NotifyRaw(formatNotifyReloading(monotonicMicros(), status), false)
+	return notifyReloading(status, os.Getenv("NOTIFY_SOCKET"), monotonicMicros, sendUnixgram)
+}
+
+func notifyReloading(status, socket string, now func() (uint64, error), send func(string, string) error) (bool, error) {
+	if socket == "" {
+		return false, nil
+	}
+	usec, err := now()
+	if err != nil {
+		return false, err
+	}
+	if err := send(socket, formatNotifyReloading(usec, status)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // NotifyStopping signals STOPPING=1 with an optional STATUS string before draining.

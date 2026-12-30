@@ -244,6 +244,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !allowIdentity(w, r) {
+		return
+	}
 	body, etag, err := h.renderIndex(r)
 	if err != nil {
 		http.Error(w, "invalid SPA index", http.StatusInternalServerError)
@@ -284,6 +287,9 @@ func (h *handler) tryServeAsset(w http.ResponseWriter, r *http.Request, prefix s
 	}
 	if err != nil {
 		http.Error(w, "invalid static asset", http.StatusInternalServerError)
+		return true
+	}
+	if !allowIdentity(w, r) {
 		return true
 	}
 	headers(w.Header())

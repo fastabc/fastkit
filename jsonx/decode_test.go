@@ -354,3 +354,24 @@ func checkNilRecursivePointerSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictObjectPreset(t *testing.T) {
+	type object struct{ Labels map[string]int }
+	for _, tc := range []struct {
+		depth int
+		input string
+		want  error
+	}{
+		{0, `{"Labels":{"a":1,"A":2}}`, nil},
+		{0, "null", jsonx.ErrNull}, {0, "[]", jsonx.ErrObjectRequired},
+		{0, `{"Labels":{},"labels":{}}`, jsonx.ErrDuplicateKey},
+		{0, `{"other":42}`, jsonx.ErrUnknownField}, {1, `{"Labels":{}}`, jsonx.ErrDepth},
+		{-1, "{}", jsonx.ErrInvalidOptions},
+	} {
+		var got object
+		err := jsonx.DecodeBytes([]byte(tc.input), 100, &got, jsonx.StrictObject(tc.depth))
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%d %s: %v, want %v", tc.depth, tc.input, err, tc.want)
+		}
+	}
+}

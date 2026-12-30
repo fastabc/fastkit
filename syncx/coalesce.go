@@ -53,6 +53,7 @@ type burst struct {
 	deadline time.Time
 	fireAt   time.Time
 	reasons  []string
+	seen     map[string]struct{}
 	swapSeen bool
 }
 
@@ -91,7 +92,7 @@ func (c *Coalescer) Push(key, reason string, swapCommit bool) {
 		b = &burst{deadline: now.Add(c.opts.MaxLag)}
 		c.bursts[key] = b
 	}
-	b.reasons = append(b.reasons, reason)
+	b.addReason(reason)
 	if !b.swapSeen || swapCommit {
 		window := c.opts.Quiet
 		if swapCommit {
@@ -107,7 +108,7 @@ func (c *Coalescer) Push(key, reason string, swapCommit bool) {
 		}
 	}
 	if fireEvicted {
-		c.callbacks.Go(func() { c.fn(key, joinUniqueReasons(evictedReasons)) })
+		c.callbacks.Go(func() { c.fn(key, strings.Join(evictedReasons, ",")) })
 	}
 	c.mu.Unlock()
 }
@@ -133,7 +134,7 @@ func (c *Coalescer) flush(key string, self *burst) {
 	if len(reasons) == 0 {
 		return
 	}
-	c.fn(key, joinUniqueReasons(reasons))
+	c.fn(key, strings.Join(reasons, ","))
 }
 
 // Stop disarms pending bursts and waits for dispatched callbacks to complete.
@@ -150,18 +151,20 @@ func (c *Coalescer) Stop() {
 	c.callbacks.Wait()
 }
 
-func joinUniqueReasons(in []string) string {
-	if len(in) <= 1 {
-		return strings.Join(in, ",")
+// addReason keeps the first-seen order. Single-reason bursts never need a map.
+func (b *burst) addReason(reason string) {
+	if len(b.reasons) == 0 {
+		b.reasons = append(b.reasons, reason)
+		return
 	}
-	seen := make(map[string]struct{}, len(in))
-	out := in[:0]
-	for _, s := range in {
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
+	if b.reasons[0] == reason {
+		return
 	}
-	return strings.Join(out, ",")
+	if b.seen == nil {
+		b.seen = make(map[string]struct{})
+	} else if _, exists := b.seen[reason]; exists {
+		return
+	}
+	b.seen[reason] = struct{}{}
+	b.reasons = append(b.reasons, reason)
 }

@@ -16,49 +16,53 @@ type StoredObjectLease struct {
 
 // Snapshot is the full serialized state handed to Persist on checkpoint/compaction.
 type Snapshot struct {
-	Version      int64               `json:"version"`
-	LogSeq       int64               `json:"logSeq,omitempty"`
-	Objects      []objstore.Object   `json:"objects,omitempty"`
-	Leases       []objstore.Lease    `json:"leases,omitempty"`
-	ObjectLeases []StoredObjectLease `json:"objectLeases,omitempty"`
+	LeaseReservedThrough int64               `json:"leaseReservedThrough,omitempty"`
+	Version              int64               `json:"version"`
+	LogSeq               int64               `json:"logSeq,omitempty"`
+	Objects              []objstore.Object   `json:"objects,omitempty"`
+	Leases               []objstore.Lease    `json:"leases,omitempty"`
+	ObjectLeases         []StoredObjectLease `json:"objectLeases,omitempty"`
 }
 
 // Mutation captures one atomic state delta for O(mutation) WAL persistence.
 type Mutation struct {
-	Version           int64               `json:"v"`
-	LogSeq            int64               `json:"seq,omitempty"`
-	PutObjects        []objstore.Object   `json:"put,omitempty"`
-	DeleteObjects     []objstore.Key      `json:"del,omitempty"`
-	PutLease          *objstore.Lease     `json:"pl,omitempty"`
-	DeleteLease       string              `json:"dl,omitempty"`
-	PutObjectLease    *StoredObjectLease  `json:"pol,omitempty"`
-	PutObjectLeases   []StoredObjectLease `json:"pols,omitempty"`
-	DeleteObjectLease objstore.LeaseID    `json:"dol,omitempty"`
+	LeaseReservedThrough int64               `json:"leaseReservedThrough,omitempty"`
+	Version              int64               `json:"v"`
+	LogSeq               int64               `json:"seq,omitempty"`
+	PutObjects           []objstore.Object   `json:"put,omitempty"`
+	DeleteObjects        []objstore.Key      `json:"del,omitempty"`
+	PutLease             *objstore.Lease     `json:"pl,omitempty"`
+	DeleteLease          string              `json:"dl,omitempty"`
+	PutObjectLease       *StoredObjectLease  `json:"pol,omitempty"`
+	PutObjectLeases      []StoredObjectLease `json:"pols,omitempty"`
+	DeleteObjectLease    objstore.LeaseID    `json:"dol,omitempty"`
 }
 
 // Replayer incrementally folds WAL mutations onto a base Snapshot in O(live keys)
 // memory without buffering the full mutation history slice.
 type Replayer struct {
-	baseVersion int64
-	baseLogSeq  int64
-	ver         int64
-	logSeq      int64
-	objs        map[objstore.Key]objstore.Object
-	leases      map[string]objstore.Lease
-	objLeases   map[objstore.LeaseID]time.Duration
-	applied     int
+	leaseReservedThrough int64
+	baseVersion          int64
+	baseLogSeq           int64
+	ver                  int64
+	logSeq               int64
+	objs                 map[objstore.Key]objstore.Object
+	leases               map[string]objstore.Lease
+	objLeases            map[objstore.LeaseID]time.Duration
+	applied              int
 }
 
 // NewReplayer initializes a streaming mutation folder from base.
 func NewReplayer(base Snapshot) *Replayer {
 	r := &Replayer{
-		baseVersion: base.Version,
-		baseLogSeq:  base.LogSeq,
-		ver:         base.Version,
-		logSeq:      base.LogSeq,
-		objs:        make(map[objstore.Key]objstore.Object, len(base.Objects)),
-		leases:      make(map[string]objstore.Lease, len(base.Leases)),
-		objLeases:   make(map[objstore.LeaseID]time.Duration, len(base.ObjectLeases)),
+		leaseReservedThrough: base.LeaseReservedThrough,
+		baseVersion:          base.Version,
+		baseLogSeq:           base.LogSeq,
+		ver:                  base.Version,
+		logSeq:               base.LogSeq,
+		objs:                 make(map[objstore.Key]objstore.Object, len(base.Objects)),
+		leases:               make(map[string]objstore.Lease, len(base.Leases)),
+		objLeases:            make(map[objstore.LeaseID]time.Duration, len(base.ObjectLeases)),
 	}
 	for _, o := range base.Objects {
 		o.Key = o.Key.Normalized()
@@ -82,6 +86,7 @@ func (r *Replayer) Apply(m Mutation) bool {
 	if m.LogSeq == 0 && m.Version <= r.baseVersion {
 		return false
 	}
+	r.leaseReservedThrough = max(r.leaseReservedThrough, m.LeaseReservedThrough)
 	if m.LogSeq > r.logSeq {
 		r.logSeq = m.LogSeq
 	}
@@ -119,7 +124,7 @@ func (r *Replayer) Applied() int { return r.applied }
 
 // Build materializes the deterministically sorted Snapshot.
 func (r *Replayer) Build() Snapshot {
-	out := Snapshot{Version: r.ver, LogSeq: r.logSeq}
+	out := Snapshot{Version: r.ver, LogSeq: r.logSeq, LeaseReservedThrough: r.leaseReservedThrough}
 	if len(r.objs) > 0 {
 		out.Objects = make([]objstore.Object, 0, len(r.objs))
 		for _, o := range r.objs {

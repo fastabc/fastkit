@@ -100,6 +100,7 @@ class RepoFixture(unittest.TestCase):
             "tools/check-platforms.sh",
             "tools/go-floor.sh",
             "tools/release-policy.json",
+            "tools/release_guard.py",
         ):
             shutil.copy2(ROOT / name, self.repo / name)
         self.env = dict(
@@ -133,6 +134,8 @@ class RepoFixture(unittest.TestCase):
             "FASTRELEASE_APIDIFF",
             "FASTRELEASE_EVIDENCE",
             "FASTRELEASE_EVIDENCE_SHA256",
+            "RELEASE_SHA",
+            "API_GO",
             "RELEASE_CHECK",
             "PUBLISHED",
             "MAKEFLAGS",
@@ -398,6 +401,72 @@ class CommandsTest(RepoFixture):
         self.assertEqual(verify_tag[verify_tag.index("--tag") + 1], "automem/sysprobe/v0.2.0")
         self.assertNotIn("--version", verify_tag)
         self.assertNotIn("--target", verify_tag)
+
+    def test_release_qualification_requires_identity_and_historical_base(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        self.git("tag", "v0.3.7")
+        sha = self.git("rev-parse", "HEAD")
+
+        def qualify(tag=".", base="v0.3.7", version="v0.4.0", commit=sha, code=0):
+            return self.invoke(sys.executable, "-B", "tools/release_guard.py", "qualify", tag,
+                               "--base", base, "--version", version, "--sha", commit, code=code)
+
+        self.assertIn("target=.", qualify())
+        for bad in ["none", "", "latest", "first", "v0.3.6"]:
+            self.assertIn("expected explicit BASE", qualify(base=bad, code=1))
+        self.assertIn("full frozen HEAD", qualify(commit=sha[:7], code=1))
+        self.assertIn("unused explicit stable", qualify(version="auto", code=1))
+        self.assertIn("unused explicit stable", qualify(version="v0.3.7", code=1))
+        self.assertIn("newer", qualify(version="v0.3.6", code=1))
+        self.write("unfrozen.txt", "new")
+        self.assertIn("clean checkout", qualify(code=1))
+
+    def test_release_check_pins_ref_and_refuses_head_or_dirty_drift(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "candidate")
+        self.git("tag", "v0.3.7")
+        sha = self.git("rev-parse", "HEAD")
+        go = self.stub(self.bin / "go-floor", """
+            if sys.argv[1:] == ["env", "GOVERSION"]:
+                print("go1.25.0")
+            elif "-m" in sys.argv:
+                print("github.com/fastabc/fastkit")
+        """)
+        fr = self.stub(self.bin / "fastrelease", """
+            args = sys.argv[1:]
+            assert args[args.index("--ref") + 1] == os.environ["RELEASE_SHA"], args
+            if args[0] == "candidate":
+                if os.environ["DRIFT"] == "head":
+                    subprocess.run(["git", "commit", "--allow-empty", "-qm", "changed concurrently"], check=True)
+                if os.environ["DRIFT"] == "worktree":
+                    Path("untracked.txt").touch()
+        """)
+        env = dict(FASTRELEASE=str(fr), GO=str(go), RELEASE_SHA=sha, FASTRELEASE_TARGET=".",
+                   FASTRELEASE_VERSION="v0.4.0", BASE="v0.3.7", API_PREFETCH="1")
+        self.invoke("make", "-s", "release-check", DRIFT="", **env)
+        self.assertIn("clean checkout", self.invoke("make", "-s", "release-check", DRIFT="worktree", code=2, **env))
+        (self.repo / "untracked.txt").unlink()
+        self.assertIn("full frozen HEAD", self.invoke("make", "-s", "release-check", DRIFT="head", code=2, **env))
+
+    def test_first_adapter_source_stage_is_not_a_candidate(self):
+        self.write("observe/otel/go.mod", f"module {MODULE}/observe/otel\n\ngo 1.26.0\nrequire {MODULE} v0.4.0\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "root candidate")
+        self.git("tag", "v0.3.7")
+        args = [sys.executable, "-B", "tools/release_guard.py"]
+        self.assertEqual(self.invoke(*args, "baseline", "observe/otel").strip(), "first")
+        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "source-before-root")
+        self.assertIn("before the root", self.invoke(*args, "qualify", "observe/otel", "--sha", self.git("rev-parse", "HEAD"),
+                                                      "--base", "first", "--version", "v0.4.0", code=1))
+        self.git("tag", "v0.4.0")
+        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "source-before-root")
+        self.git("commit", "--allow-empty", "-qm", "adapter candidate")
+        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "pinned")
+        self.assertIn("base=first", self.invoke(*args, "qualify", "observe/otel", "--sha", self.git("rev-parse", "HEAD"),
+                                                "--base", "first", "--version", "v0.4.0"))
+        self.git("tag", "observe/otel/v0.4.0")
+        self.assertEqual(self.invoke(*args, "baseline", "observe/otel").strip(), "v0.4.0")
 
     def test_api_check_fastrelease_flags(self):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")

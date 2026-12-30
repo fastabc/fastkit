@@ -15,6 +15,7 @@ func Render(spec ServiceSpec) (string, error) {
 	}
 	s.Name = strings.TrimSuffix(s.Name, ".service")
 	var b strings.Builder
+	b.WriteString(managedMarker)
 	for _, comment := range s.HeaderComments {
 		b.WriteString("# ")
 		b.WriteString(strings.TrimSpace(comment))
@@ -81,6 +82,9 @@ func Render(spec ServiceSpec) (string, error) {
 	if s.KillSignal != "" {
 		writeKV(&b, "KillSignal", s.KillSignal)
 	}
+	if s.StartTimeout > 0 {
+		writeKV(&b, "TimeoutStartSec", formatDuration(s.StartTimeout))
+	}
 	if s.StopTimeout > 0 {
 		writeKV(&b, "TimeoutStopSec", formatDuration(s.StopTimeout))
 	}
@@ -90,14 +94,7 @@ func Render(spec ServiceSpec) (string, error) {
 	if s.UMask != "" {
 		writeKV(&b, "UMask", s.UMask)
 	}
-	if s.ManagedDirectories {
-		writeKV(&b, "StateDirectory", s.Name)
-		writeKV(&b, "StateDirectoryMode", s.DirectoryMode)
-		writeKV(&b, "ConfigurationDirectory", s.Name)
-		writeKV(&b, "ConfigurationDirectoryMode", s.DirectoryMode)
-		writeKV(&b, "LogsDirectory", s.Name)
-		writeKV(&b, "LogsDirectoryMode", s.DirectoryMode)
-	}
+	s.Dirs.render(&b)
 	switch s.HardeningMode {
 	case HardeningDefault:
 		if s.Type != TypeOneShot {

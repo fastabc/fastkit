@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -220,5 +222,57 @@ func TestTokenBucketInvalidRateFailsClosedAndRecovers(t *testing.T) {
 	b := NewTokenBucket(0, 1, now)
 	if !b.AllowAt(now) || b.AllowAt(now.Add(time.Hour)) {
 		t.Fatal("valid zero-rate finite initial burst changed")
+	}
+}
+
+func TestSingleflightGoexitSharedAndRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Singleflight[string, int]
+		started, finish := make(chan struct{}), make(chan struct{})
+		exited := make(chan error, 2)
+		go func() {
+			_, _, err := g.Do(t.Context(), "one", func(context.Context) (int, error) {
+				close(started)
+				<-finish
+				runtime.Goexit()
+				return 0, nil
+			})
+			exited <- err
+		}()
+		<-started
+		go func() {
+			_, shared, err := g.Do(t.Context(), "one", func(context.Context) (int, error) { return 0, errors.New("unexpected new leader") })
+			if !shared {
+				t.Error("lost shared call")
+			}
+			exited <- err
+		}()
+		synctest.Wait()
+		close(finish)
+		for range 2 {
+			if err := <-exited; !errors.Is(err, ErrGoexit) {
+				t.Fatalf("Goexit result = %v", err)
+			}
+		}
+		value, shared, err := g.Do(t.Context(), "one", func(context.Context) (int, error) { return 0, nil })
+		if err != nil || value != 0 || shared {
+			t.Fatalf("retry = (%d, %t, %v)", value, shared, err)
+		}
+	})
+}
+
+func TestCoalesceRetainsUniqueReasonsOnIngress(t *testing.T) {
+	var b burst
+	for range 100_000 {
+		b.addReason("alpha")
+	}
+	if len(b.reasons) != 1 || b.seen != nil {
+		t.Fatalf("duplicate storage: reasons=%d seen=%d", len(b.reasons), len(b.seen))
+	}
+	for _, r := range []string{"beta", "alpha", "", "beta", "gamma", ""} {
+		b.addReason(r)
+	}
+	if got := strings.Join(b.reasons, ","); got != "alpha,beta,,gamma" {
+		t.Fatalf("first-seen order = %q", got)
 	}
 }

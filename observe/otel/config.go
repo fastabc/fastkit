@@ -1,25 +1,29 @@
 package otel
 
 import (
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/fastabc/fastkit/observe/internal/nilcheck"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func prepareConfig(cfg *Config) (*url.URL, map[string]string, *resource.Resource, *http.Client, error) {
-	if cfg.Source != nil && nilInterface(cfg.Source) {
+	if cfg.Source != nil && nilcheck.Missing(cfg.Source) {
 		return nil, nil, nil, nil, errors.New("observe/otel: nil metrics source")
 	}
-	if cfg.Sampler != nil && nilInterface(cfg.Sampler) {
+	if cfg.Sampler != nil && nilcheck.Missing(cfg.Sampler) {
 		return nil, nil, nil, nil, errors.New("observe/otel: nil trace sampler")
 	}
 	if !cfg.Metrics && cfg.Source == nil && !cfg.Traces {
@@ -118,6 +122,16 @@ func validHeader(name, value string) bool {
 	return true
 }
 
+// A process-local UUID distinguishes cumulative streams from simultaneous replicas.
+// A host may explicitly provide a different service.instance.id per producer.
+var processInstanceID = sync.OnceValue(func() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+})
+
 func buildResource(cfg *Config) (*resource.Resource, error) {
 	if strings.TrimSpace(cfg.ServiceName) == "" || !utf8.ValidString(cfg.ServiceName) || !utf8.ValidString(cfg.ServiceVersion) {
 		return nil, errors.New("observe/otel: service name required and service metadata must be valid UTF-8")
@@ -132,8 +146,17 @@ func buildResource(cfg *Config) (*resource.Resource, error) {
 		if !attr.Valid() || seen[attr.Key] || !utf8.ValidString(string(attr.Key)) {
 			return nil, errors.New("observe/otel: invalid, duplicate or reserved resource attribute")
 		}
+		if attr.Key == "service.instance.id" && (attr.Value.Type() != attribute.STRING || strings.TrimSpace(attr.Value.AsString()) == "") {
+			return nil, errors.New("observe/otel: invalid service.instance.id")
+		}
 		seen[attr.Key] = true
 		attrs = append(attrs, attr)
+	}
+	if !seen["service.instance.id"] {
+		// Preserve the explicit SDK environment resource when it supplies an identity.
+		if id, ok := resource.Environment().Set().Value("service.instance.id"); !ok || strings.TrimSpace(id.AsString()) == "" {
+			attrs = append(attrs, attribute.String("service.instance.id", processInstanceID()))
+		}
 	}
 	// No extra host detectors. The official SDK merges standard environment
 	// resource attributes with this explicit resource.

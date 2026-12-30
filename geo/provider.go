@@ -244,6 +244,23 @@ func (p *Provider) UpdateNow(ctx context.Context) (UpdateResult, error) {
 	}
 
 	res, snap, err := p.updater.fetchAndCommit(ctx, p.cfg.Path)
+	if err == nil && res.NotModified {
+		cur := p.snap.Load()
+		if cur == nil || !cur.stamp.matches(p.updater.stamp) {
+			// A local reload may have installed B, then the original inode A
+			// may have returned. The server validated A, not our active B.
+			db, stamp, readErr := openFileWithStamp(p.cfg.Path, p.openOpts...)
+			if readErr == nil && stamp.matches(p.updater.stamp) && p.updater.matchesDestination(p.cfg.Path) {
+				snap = &snapshot{db: db, stamp: stamp}
+				err = ctx.Err()
+			} else if err = ctx.Err(); err == nil {
+				// The validated artifact no longer exists or cannot be used.
+				// Only a full validated download may replace the old snapshot.
+				p.updater.etagURL = ""
+				res, snap, err = p.updater.fetchAndCommit(ctx, p.cfg.Path)
+			}
+		}
+	}
 	if err != nil {
 		p.recordError(err)
 		return res, err

@@ -70,11 +70,13 @@ func NewModuleBundleHandler(opts ModuleBundleOptions) http.Handler {
 			http.Error(w, "invalid module asset", http.StatusInternalServerError)
 			return
 		}
+		if !allowIdentity(w, r) {
+			return
+		}
 		applyHeaders(w.Header())
 		if opts.EnableETag {
 			w.Header().Set("ETag", strongETag(data))
 		}
 		http.ServeContent(w, r, path.Base(assetPath), time.Time{}, bytes.NewReader(data))
-
 	})
 }

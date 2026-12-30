@@ -5,11 +5,12 @@ package fsx
 import (
 	"errors"
 	"os"
+	"syscall"
 )
 
 // SyncDir flushes directory metadata for dir to durable storage on Unix.
 func SyncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}

@@ -2,12 +2,12 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/fastabc/fastkit/observe"
+	"github.com/fastabc/fastkit/observe/internal/nilcheck"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -20,6 +20,7 @@ const observeScope = "github.com/fastabc/fastkit/observe"
 
 type metricsProducer struct {
 	source observe.Source
+	state  *deliveryState
 }
 
 func newProducer(src observe.Source) sdkmetric.Producer {
@@ -27,10 +28,27 @@ func newProducer(src observe.Source) sdkmetric.Producer {
 }
 
 func (p *metricsProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
+	out, err := p.produce(ctx)
+	if err == nil || ctx.Err() != nil {
+		return out, err
+	}
+	if errors.Is(err, errHistogramDomain) {
+		if p.state != nil {
+			p.state.domain.Store(true)
+		}
+		return nil, errHistogramDomain
+	}
+	if p.state != nil {
+		p.state.source.Store(true)
+	}
+	return nil, errMetricSource
+}
+
+func (p *metricsProducer) produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if nilInterface(p.source) {
+	if nilcheck.Missing(p.source) {
 		return nil, fmt.Errorf("observe/otel: missing metrics source")
 	}
 
@@ -39,7 +57,8 @@ func (p *metricsProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetric
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := observe.ValidateSnapshot(samples); err != nil {
+	samples, err := observe.Prepare(samples)
+	if err != nil {
 		return nil, err
 	}
 	if len(samples) == 0 {
@@ -47,15 +66,15 @@ func (p *metricsProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetric
 	}
 
 	metrics := make([]metricdata.Metrics, 0)
-	families := make(map[string]int)
+
 	for _, sample := range samples {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		idx, ok := families[sample.Name]
-		if !ok {
+		idx := len(metrics) - 1
+		if idx < 0 || metrics[idx].Name != sample.Name {
 			idx = len(metrics)
-			families[sample.Name] = idx
+
 			m := metricdata.Metrics{Name: sample.Name, Description: sample.Help}
 			switch sample.Kind {
 			case observe.CounterKind:
@@ -90,11 +109,14 @@ func (p *metricsProducer) Produce(ctx context.Context) ([]metricdata.ScopeMetric
 			})
 			metrics[idx].Data = data
 		case metricdata.Histogram[float64]:
+			if !sample.Histogram.NonNegative {
+				return nil, errHistogramDomain
+			}
 			data.DataPoints = append(data.DataPoints, metricHistogram(sample.Histogram, attrs, start, now))
 			metrics[idx].Data = data
 		}
 	}
-	slices.SortFunc(metrics, func(a, b metricdata.Metrics) int { return strings.Compare(a.Name, b.Name) })
+
 	return []metricdata.ScopeMetrics{{Scope: instrumentation.Scope{Name: observeScope}, Metrics: metrics}}, nil
 }
 

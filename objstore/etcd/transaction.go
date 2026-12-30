@@ -23,6 +23,8 @@ func (s fencedStore) Apply(ctx context.Context, changes []objstore.Change) (int6
 }
 
 func (s *Store) applyChanges(ctx context.Context, changes []objstore.Change, token *objstore.FenceToken) (int64, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := objstore.ValidateChanges(changes); err != nil {
 		return 0, err
 	}

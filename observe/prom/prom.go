@@ -1,4 +1,5 @@
-package observe
+// Package prom exposes explicitly mounted Prometheus text metrics.
+package prom
 
 import (
 	"bufio"
@@ -8,20 +9,22 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/fastabc/fastkit/observe"
+	"github.com/fastabc/fastkit/observe/internal/nilcheck"
 )
 
 const promContentType = "text/plain; version=0.0.4; charset=utf-8"
 
-// WritePrometheus writes the Prometheus text exposition format, version 0.0.4.
+// Write writes the Prometheus text exposition format, version 0.0.4.
 // Custom snapshots use the same MaxSeries and MaxBuckets limits as Registry.
 // Families and label sets are sorted without modifying samples. Invalid snapshots
 // return an error before any bytes are written. Output errors may leave partial data.
-func WritePrometheus(w io.Writer, samples []Sample) error {
-	if isNilValue(w) {
+func Write(w io.Writer, samples []observe.Sample) error {
+	if nilcheck.Missing(w) {
 		return errors.New("observe: nil Prometheus writer")
 	}
 	series, err := promPrepare(samples)
@@ -31,19 +34,31 @@ func WritePrometheus(w io.Writer, samples []Sample) error {
 	return promWrite(w, series)
 }
 
-// PrometheusHandler serves an explicitly supplied source for GET and HEAD. It
+// Handler serves an explicitly supplied source for GET and HEAD. It
 // registers no routes and starts no listener; mount it on the desired mux. Invalid
 // snapshots return HTTP 500 rather than a partial, apparently successful scrape.
-func PrometheusHandler(src Source) http.Handler {
+func Handler(src observe.Source) http.Handler {
+	slots := make(chan struct{}, 4) // per mounted endpoint, no process-global limit
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "scrape concurrency exceeded", http.StatusServiceUnavailable)
+			}
+			return
+		}
 		var series []promSeries
 		var err error
-		if !isNilValue(src) {
+		if !nilcheck.Missing(src) {
 			series, err = promPrepare(src.Snapshot())
 		} else {
 			err = errors.New("nil metrics source")
@@ -65,19 +80,8 @@ func PrometheusHandler(src Source) http.Handler {
 	})
 }
 
-func isNilValue(v any) bool {
-	if v == nil {
-		return true
-	}
-	switch t := reflect.ValueOf(v); t.Kind() {
-	case reflect.Pointer, reflect.Func, reflect.Interface:
-		return t.IsNil()
-	}
-	return false
-}
-
 type promSeries struct {
-	sample Sample
+	sample observe.Sample
 	labels string // escaped label pairs, without braces; also a unique sorting key
 }
 
@@ -86,8 +90,8 @@ var (
 	promLabelEscaper = strings.NewReplacer("\\", "\\\\", "\n", "\\n", "\"", "\\\"")
 )
 
-func promPrepare(samples []Sample) ([]promSeries, error) {
-	normalized, err := prepareSnapshot(samples)
+func promPrepare(samples []observe.Sample) ([]promSeries, error) {
+	normalized, err := observe.Prepare(samples)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +168,7 @@ func promWrite(w io.Writer, series []promSeries) error {
 				return err
 			}
 		}
-		if s.Kind != HistogramKind {
+		if s.Kind != observe.HistogramKind {
 			if err := emit(s.Name, p.labels, "", promFloat(s.Value)); err != nil {
 				return err
 			}

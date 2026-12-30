@@ -93,9 +93,9 @@ func TestProducerOTLPProtobuf(t *testing.T) {
 		{Name: "requests_total", Help: "request count", Kind: observe.CounterKind, Labels: []observe.Label{{Name: "region", Value: "b"}, {Name: "role", Value: "网关"}}, Value: 5},
 		{Name: "active", Kind: observe.GaugeKind, Value: -2.5},
 		{Name: "latency", Kind: observe.HistogramKind, StartTime: start, Histogram: &observe.HistogramSnapshot{
-			Count: large, Sum: 47.5, Buckets: []observe.Bucket{{UpperBound: 0.1, Count: 2}, {UpperBound: 1, Count: 5}},
+			NonNegative: true, Count: large, Sum: 47.5, Buckets: []observe.Bucket{{UpperBound: 0.1, Count: 2}, {UpperBound: 1, Count: 5}},
 		}},
-		{Name: "hist_no_bounds", Kind: observe.HistogramKind, Histogram: &observe.HistogramSnapshot{Count: 3, Sum: 3}},
+		{Name: "hist_no_bounds", Kind: observe.HistogramKind, Histogram: &observe.HistogramSnapshot{NonNegative: true, Count: 3, Sum: 3}},
 	}
 
 	// This endpoint is loopback-only; the official exporter encodes the actual
@@ -234,7 +234,7 @@ func TestProducerLabelIdentity(t *testing.T) {
 	if len(dp) != 2 || dp[0].Attributes.Equivalent() == dp[1].Attributes.Equivalent() {
 		t.Fatal("mashed label identity")
 	}
-	if v, ok := dp[0].Attributes.Value(attribute.Key("a")); !ok || v.AsString() != "a|b" {
+	if v, ok := dp[1].Attributes.Value(attribute.Key("a")); !ok || v.AsString() != "a|b" {
 		t.Fatal("incorrect labels")
 	}
 }

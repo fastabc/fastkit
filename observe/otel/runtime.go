@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"reflect"
 	"sync"
 	"time"
 
@@ -63,13 +62,18 @@ type Config struct {
 // It never sets process-global providers or propagators. Do not copy it.
 type Runtime struct {
 	mp        *sdkmetric.MeterProvider
+	reader    *sdkmetric.PeriodicReader
 	native    bool
 	tp        *sdktrace.TracerProvider
 	processor sdktrace.SpanProcessor
 
 	mu           sync.Mutex
+	flushers     sync.WaitGroup
 	shutdownDone chan struct{}
 	shutdownErr  error
+	stopBudget   time.Duration
+	delivery     deliveryState
+	traceStopped chan struct{}
 }
 
 // New creates the enabled pipelines. It starts exporter workers but opens no
@@ -83,7 +87,7 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Runtime{native: cfg.Metrics}
+	r := &Runtime{native: cfg.Metrics, stopBudget: 2 * min(cfg.Timeout, time.Minute)}
 	if cfg.Traces {
 		exp, err := otlptracehttp.New(ctx,
 			otlptracehttp.WithEndpointURL(base.JoinPath("v1", "traces").String()),
@@ -96,7 +100,8 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 		if err != nil {
 			return nil, errors.New("observe/otel: could not initialize trace exporter")
 		}
-		r.processor = sdktrace.NewBatchSpanProcessor(exp,
+		r.traceStopped = make(chan struct{})
+		r.processor = sdktrace.NewBatchSpanProcessor(&traceExporter{SpanExporter: exp, state: &r.delivery, stopped: r.traceStopped},
 			sdktrace.WithExportTimeout(cfg.Timeout),
 			sdktrace.WithMaxQueueSize(2048),
 			sdktrace.WithMaxExportBatchSize(512),
@@ -125,15 +130,16 @@ func New(ctx context.Context, cfg Config) (*Runtime, error) {
 			return nil, errors.Join(errors.New("observe/otel: could not initialize metrics exporter"), r.Shutdown(cleanup))
 		}
 		opts := []sdkmetric.PeriodicReaderOption{
-			sdkmetric.WithInterval(cfg.Interval), sdkmetric.WithTimeout(cfg.Timeout),
+			sdkmetric.WithInterval(cfg.Interval), sdkmetric.WithTimeout(cfg.Timeout), sdkmetric.WithMaxExportBatchSize(1024),
 		}
 		if cfg.Source != nil {
-			opts = append(opts, sdkmetric.WithProducer(newProducer(cfg.Source)))
+			opts = append(opts, sdkmetric.WithProducer(&metricsProducer{source: cfg.Source, state: &r.delivery}))
 		}
+		r.reader = sdkmetric.NewPeriodicReader(&metricsExporter{Exporter: exp, state: &r.delivery}, opts...)
 		r.mp = sdkmetric.NewMeterProvider(
 			sdkmetric.WithResource(res),
 			sdkmetric.WithCardinalityLimit(2000),
-			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp, opts...)),
+			sdkmetric.WithReader(r.reader),
 		)
 	}
 	if err := ctx.Err(); err != nil {
@@ -163,10 +169,10 @@ func (r *Runtime) TracerProvider() trace.TracerProvider {
 	return r.tp
 }
 
-// Propagator returns a W3C Trace Context propagator for explicit host
+// Propagator returns a W3C Trace Context Level 1 propagator for explicit host
 // extraction and injection. It does not add baggage or change global state.
 func (r *Runtime) Propagator() propagation.TextMapPropagator {
-	return propagation.TraceContext{}
+	return level1Propagator{}
 }
 
 // ForceFlush requests both enabled pipelines to export pending telemetry.
@@ -179,19 +185,23 @@ func (r *Runtime) ForceFlush(ctx context.Context) error {
 		return errors.New("observe/otel: nil runtime")
 	}
 	r.mu.Lock()
-	closing := r.shutdownDone != nil
-	r.mu.Unlock()
-	if closing {
+	if r.shutdownDone != nil {
+		r.mu.Unlock()
 		return errors.New("observe/otel: runtime is shutting down or stopped")
 	}
-	return r.both(ctx, false)
+	r.flushers.Add(1)
+	r.mu.Unlock()
+	defer r.flushers.Done()
+	return errors.Join(r.both(ctx, false), r.delivery.err())
 }
 
-// Shutdown stops both pipelines and flushes pending telemetry. The first
-// non-cancelled call owns shutdown; concurrent callers may wait using their
-// own contexts. Subsequent calls return the first shutdown's result. If the
-// initiating context expires, pending exports may be lost even though the
-// shutdown sequence has been initiated.
+// Shutdown begins a single owned shutdown and waits according to ctx. Canceling a
+// waiter does not cancel other waiters or discard their terminal result. Each
+// signal has an independent final-drain budget (twice Timeout, capped at two
+// minutes). Completion means the owned pipelines stopped; any observed export
+// failure is reported, and no collector persistence guarantee is implied. A
+// host-provided Source or Transport must cooperate; callers can time out while
+// a non-cooperative hook is still running.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("observe/otel: nil context")
@@ -200,31 +210,44 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 		return ctx.Err()
 	}
 	r.mu.Lock()
-	if done := r.shutdownDone; done != nil {
-		r.mu.Unlock()
-		select {
-		case <-done:
-			return r.shutdownErr
-		default:
+	if r.shutdownDone == nil {
+		if e := ctx.Err(); e != nil {
+			r.mu.Unlock()
+			return e
 		}
-		select {
-		case <-done:
-			return r.shutdownErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		r.shutdownDone = make(chan struct{})
+		go r.stop(r.shutdownDone)
 	}
-	if err := ctx.Err(); err != nil {
-		r.mu.Unlock()
-		return err
-	}
-	done := make(chan struct{})
-	r.shutdownDone = done
+	done := r.shutdownDone
 	r.mu.Unlock()
+	select {
+	case <-done:
+		return r.shutdownErr
+	default:
+	}
+	select {
+	case <-done:
+		return r.shutdownErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-	r.shutdownErr = r.both(ctx, true)
+func (r *Runtime) stop(done chan struct{}) {
+	// No new flush is admitted after shutdownDone is set. Let admitted calls
+	// finish before dismantling their providers.
+	r.flushers.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), r.stopBudget)
+	defer cancel()
+	e := r.both(ctx, true)
+	// The trace SDK may return when the caller's budget expires before its
+	// internal drain worker terminates. Its final exporter shutdown acknowledges
+	// the end of every pending batch, including a late transport completion.
+	if r.traceStopped != nil {
+		<-r.traceStopped
+	}
+	r.shutdownErr = errors.Join(e, r.delivery.err())
 	close(done)
-	return r.shutdownErr
 }
 
 func (r *Runtime) both(ctx context.Context, shutdown bool) error {
@@ -239,24 +262,28 @@ func (r *Runtime) both(ctx context.Context, shutdown bool) error {
 				return
 			}
 			traceErr = r.tp.Shutdown(ctx)
-			if traceErr != nil {
-				// The SDK provider may stop admitting spans yet return on
-				// ctx cancellation before it stops its span processor.
-				// Explicitly stop our owned processor too (idempotent).
-				traceErr = errors.Join(traceErr, r.processor.Shutdown(ctx))
-			}
+			// The SDK provider can return before starting the processor's
+			// shutdown (e.g. cancelled admission wait), or return nil after
+			// an earlier shutdown. Always start our owned processor's drain.
+			traceErr = errors.Join(traceErr, r.processor.Shutdown(ctx))
 		})
 	}
 	var metricErr error
 	if r.mp != nil {
 		if shutdown {
 			metricErr = r.mp.Shutdown(ctx)
+			// The owned reader's shutdownOnce synchronizes even if the
+			// provider was already stopped. It waits for its periodic worker
+			// and then synchronously shuts down its exporter.
+			if e := r.reader.Shutdown(ctx); !errors.Is(e, sdkmetric.ErrReaderShutdown) {
+				metricErr = errors.Join(metricErr, e)
+			}
 		} else {
 			metricErr = r.mp.ForceFlush(ctx)
 		}
 	}
 	wg.Wait()
-	return errors.Join(metricErr, traceErr)
+	return errors.Join(safeError(metricErr, errMetricDelivery), safeError(traceErr, errTraceDelivery))
 }
 
 func checkContext(ctx context.Context) error {
@@ -264,15 +291,4 @@ func checkContext(ctx context.Context) error {
 		return errors.New("observe/otel: nil context")
 	}
 	return ctx.Err()
-}
-
-func nilInterface(v any) bool {
-	if v == nil {
-		return true
-	}
-	switch x := reflect.ValueOf(v); x.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Interface, reflect.Slice:
-		return x.IsNil()
-	}
-	return false
 }

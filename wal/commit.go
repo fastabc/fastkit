@@ -71,8 +71,11 @@ func (l *Log) Append(ctx context.Context, payload []byte, flags uint16, batchCou
 	return first, err
 }
 
-// AppendBatch durably commits one or more records atomically in a single
-// sequential write+fsync, returning the first and last assigned sequences.
+// AppendBatch validates all records before enqueue and assigns contiguous
+// sequence numbers in one group write. SyncAlways syncs the group before
+// acknowledging success. WAL v1 has per-frame, not multi-frame, recovery:
+// an interrupted write can leave a complete prefix. Encode an atomic logical
+// transaction into one record within MaxRecordBytes.
 func (l *Log) AppendBatch(ctx context.Context, records []Record) (uint64, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err

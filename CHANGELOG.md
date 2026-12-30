@@ -1,5 +1,13 @@
 # FastKit changelog
 
+## v0.4.0
+
+- **Root SDK** (Go 1.25.0, no external requirements): introduce `observe` (bounded pure metric registry), `observe/prom` (Prometheus exposition), `observe/trace` (W3C propagation), and `systemd` / `systemd/daemon` (explicit unit, independent managed directories, readiness/watchdog). Add `jsonx.StrictObject` for common strict object decoding; retain established root API signatures.
+- **Correctness and durability**: reserve persistent file lease IDs across reopen, preserve FKS1 snapshots and WAL v1 complete-prefix recovery, document visibility vs durability and allow read-only replay callbacks to inspect state. Synchronize newly created parent directories for atomic filesystem writes. Publish coherent memory snapshots and bound duplicate coalescing reasons; distinguish exceptional singleflight exits.
+- **HTTP and rules**: honor explicit identity/gzip exclusions and wildcard negotiation for SPA representations; strict Clash parsing recognizes top-level sections rather than importing metadata as rules.
+- **Optional modules** (Go 1.26.0): prepare `geo/v0.4.0` (public-remote location/ASN helper and validator/active snapshot consistency), `objstore/etcd/v0.4.0` (explicit borrowed-client construction and bounded fixed-revision reads), and first `observe/otel/v0.4.0` (OTLP/HTTP, explicit source/trace domains and shutdown). Each qualifies separately after the actual root tag. OTel pins `golang.org/x/net v0.64.0` to pick up dependency security fixes. Unchanged bbolt and sysprobe remain independently versioned.
+- **Upgrade boundary**: quiesce old file-store writers and invalidate outstanding legacy lease handles before upgrading, restoring, or downgrading; old snapshots cannot reconstruct retired IDs. WAL v1 retains complete-record prefix recovery, not crash-atomic multi-frame batches. New Observe/systemd packages are first-release APIs, with no draft-name shims. Published modules keep their own immutable tags and checksums.
+
 ## v0.3.7
 
 - **Root**: stays on Go 1.25.0 with zero external requirements. The Geo package is a separate module: upgrading the root does not pull in its prefix-table dependency.

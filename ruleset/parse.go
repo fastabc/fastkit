@@ -1,7 +1,6 @@
 package ruleset
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -113,24 +112,14 @@ func detectFormat(data []byte) Format {
 		return FormatCanonicalJSON
 	}
 
-	sc := bufio.NewScanner(bytes.NewReader(trimmed))
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	ipCount := 0
-	domainCount := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || line == "payload:" {
-			continue
+	var ipCount, domainCount int
+	mixed := io.EOF // callback stops detection once mixed/classical is certain
+	err := clashLines(data, func(_ int, line, problem string) error {
+		if problem != "" {
+			return nil
 		}
-		if strings.HasPrefix(line, "-") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "-"))
-		}
-		line = unquoteRuleValue(stripInlineComment(line))
-		if line == "" {
-			continue
-		}
-		if strings.IndexByte(line, ',') >= 0 {
-			return FormatClashClassical
+		if strings.Contains(line, ",") {
+			return mixed
 		}
 		if _, err := netip.ParsePrefix(line); err == nil {
 			ipCount++
@@ -140,9 +129,14 @@ func detectFormat(data []byte) Format {
 			domainCount++
 		}
 		if ipCount > 0 && domainCount > 0 {
-			return FormatClashClassical
+			return mixed
 		}
+		return nil
+	})
+	if err == mixed {
+		return FormatClashClassical
 	}
+	// A scanner error is reported on the authoritative parse pass.
 	if ipCount > 0 {
 		return FormatClashIPCIDR
 	}

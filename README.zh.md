@@ -47,7 +47,7 @@ go get github.com/fastabc/fastkit/objstore/bbolt
 go get github.com/fastabc/fastkit/objstore/etcd
 ```
 
-需要直接导出 OTLP/HTTP 指标与链路追踪时，使用独立 [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.zh.md)（Go `1.26.0+`）。该子模块尚在开发、未发布；仅需 Prometheus 抓取时无需引入。
+需要直接导出 OTLP/HTTP 指标与链路追踪时，使用独立 [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.zh.md)（Go `1.26.0+`）。该子模块在所需根版本可用后独立验收发布；仅需 Prometheus 抓取时使用 `observe/prom` 即可。
 
 ## 包一览
 
@@ -61,7 +61,9 @@ go get github.com/fastabc/fastkit/objstore/etcd
 | `iox` | 有界全量读取 `ReadAllMax` 与容量封顶池（`BufferPool`、`BytesPool`、4 档 `TieredBytesPool`）。 |
 | `jsonx` | 传输无关单值 JSON 解码（`DecodeOne`、`DecodeBytes`）、完整字节/深度/EOF 限制、Unicode 校验、顶层 object/null 策略、精确重复键与结构体 Unicode SimpleFold 等价键拒绝、可选拒绝未知字段、脱敏错误。 |
 | `syncx` | 双抖动模式 `Backoff`（`JitterHalf` / `JitterPlusHalf`、`ResetIfHealthy`）、支持 `MaxLag`/`SwapHint` 的按 key 事件合并 `Coalescer`、`context` 感知 `Gate`、支持等待者独立取消与 panic 恢复的泛型 `Singleflight[K, V]`、动态 `TokenBucket` 与 250 ms 粗粒度时钟 `CoarseNowNano`。 |
-| [`observe`](observe/) | 各实例独立的计数器、仪表值和直方图、常量标签源装饰器（`ValidateLabels`、`WithLabels`）与纯标准库 W3C Trace Context（`TraceContext`）；可在进程内读取快照，也可供 Prometheus 抓取。 |
+| [`observe`](observe/) | 纯指标注册表、计数器、Gauge、可声明非负的直方图、有界快照与 Source 组合。 |
+| `observe/prom` | Prometheus 文本与 HTTP 抓取，不引入 OpenTelemetry。 |
+| `observe/trace` | 标准库 W3C Trace Context 解析、传播及本地子 span。 |
 | `lifecycle` | `SignalContext`、幂等阶段追踪 `Shutdown`、带优雅排空 `Close(ctx)` 的两阶段原子热切 `TwoPhase[T]`、`PreparedChange`、panic 安全周期循环 `RunPeriodic`。 |
 | `systemd` | 跨平台校验和渲染服务单元，在 Linux 上通过 `systemctl` 安装、查询和卸载。 |
 | `systemd/daemon` | Linux 服务通知、健康探针与看门狗心跳，跨平台解析凭据路径（`CredentialPath`）与经 `fsx` 保护的凭据读取（`ReadCredential`）。 |
@@ -116,14 +118,15 @@ go get github.com/fastabc/fastkit/objstore/etcd
 
 ### systemd 服务
 
-`systemd.Render` 可跨平台渲染，路径须为规范的 Linux 绝对路径。时长须为非负整数微秒，零值省略相应指令。`ManagedDirectories` 同时生成状态、配置和日志目录。默认对常驻服务应用 `DefaultHardening()`，对 `TypeOneShot` 省略沙箱指令。显式关闭时用 `HardeningDisabled`。定制时把 `HardeningMode` 设为 `HardeningCustom` 并提供非空 `Hardening`，只渲染所选选项。如需微调默认值，可先复制 `DefaultHardening()`。
+`systemd.Render` 可跨平台渲染，路径须为规范的 Linux 绝对路径。时长须为非负整数微秒，零值省略相应指令。`Dirs` 独立选择状态、配置和日志目录，每项默认权限为 `0750`。默认对常驻服务应用 `DefaultHardening()`，对 `TypeOneShot` 省略沙箱指令。显式关闭时用 `HardeningDisabled`。定制时把 `HardeningMode` 设为 `HardeningCustom` 并提供非空 `Hardening`，只渲染所选选项。如需微调默认值，可先复制 `DefaultHardening()`。
 
 ```go
 spec := systemd.ServiceSpec{
     Name: "example", Type: systemd.TypeNotify,
     ExecStart: "/usr/bin/example", Restart: "on-failure",
     RestartDelay: 3 * time.Second, StopTimeout: time.Minute,
-    WatchdogTimeout: 30 * time.Second, ManagedDirectories: true,
+    WatchdogTimeout: 30 * time.Second,
+    Dirs: systemd.ManagedDirs{State: systemd.ManagedDir{Name: "myapp"}},
 }
 mgr := systemd.Manager{}
 result, err := mgr.Install(ctx, spec, systemd.InstallOptions{Enable: true, Start: true})
@@ -132,7 +135,7 @@ if err != nil {
 }
 ```
 
-Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接收可信的已渲染内容。自定义 `UnitDir` 时，通过绝对路径执行 `link` 或 `enable`，按名称操作前核对 `FragmentPath`。同一单元的变更须串行执行。`Install` 和 `Uninstall` 出错时也返回已完成的步骤，后续失败不会回滚写入。停止或禁用失败会保留文件，文件已不存在时卸载直接成功且 `Removed` 为假。`WriteStatus` 分别转发标准输出和错误输出。
+Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接收可信的已渲染内容。所有 `UnitDir` 均在按名称操作前核对已加载的 `FragmentPath`。自定义目录先 link 并 reload，再启用；默认拒绝接管非本库管理的文件，显式接管须指定准确 `AdoptFragment`。写入或移除成功但 reload 失败时可单独调用 `Manager.Reload` 收尾。同一单元的变更须串行执行。`Install` 和 `Uninstall` 出错时也返回已完成的步骤，后续失败不会回滚写入。停止或禁用失败会保留文件，文件已不存在时卸载直接成功且 `Removed` 为假。`WriteStatus` 分别转发标准输出和错误输出。
 
 服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接 `CREDENTIALS_DIRECTORY` 与文件名；读取凭据时优先使用 `ReadCredential(name, maxBytes)`，统一经 `fsx.ReadProtectedFile`（`GroupReadable`、`OwnerCurrentUserOrRoot`）防范软链、FIFO、越界大小与异常权限。
 
@@ -140,7 +143,7 @@ Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接�
 
 ### 暴露应用指标（`observe`）
 
-启动时注册一次指标序列，之后每完成一个任务调用一次 `done.Inc()`。标签只使用队列名等数量有限的值，不要使用任务 ID 或用户输入。
+核心注册表导入 `github.com/fastabc/fastkit/observe`；仅需 Prometheus 暴露时再导入 `github.com/fastabc/fastkit/observe/prom`，W3C 传播由独立 `observe/trace` 提供，不引入 OTel SDK。启动时注册一次指标序列，之后每完成一个任务调用一次 `done.Inc()`。标签只使用队列名等数量有限的值，不要使用任务 ID 或用户输入。
 
 ```go
 func registerMetrics(admin *http.ServeMux) (*observe.Counter, error) {
@@ -150,7 +153,7 @@ func registerMetrics(admin *http.ServeMux) (*observe.Counter, error) {
 	if err != nil {
 		return nil, err
 	}
-	admin.Handle("/metrics", observe.PrometheusHandler(r))
+	admin.Handle("/metrics", prom.Handler(r))
 	return done, nil
 }
 ```

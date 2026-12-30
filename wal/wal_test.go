@@ -241,7 +241,7 @@ func TestWALRecoveryTruncatesTornTailAndFailsClosedOnCorruption(t *testing.T) {
 
 		failDir.Store(true)
 		seq, err := l.Append(ctx, []byte("uncertain-dir"), 1, 1)
-		if !errors.Is(err, ErrCommitUncertain) || seq != 1 {
+		if !errors.Is(err, ErrCommitUncertain) || seq != 1 || l.LastSeq() != seq {
 			t.Fatalf("expected ErrCommitUncertain with seq=1, got (%d, %v)", seq, err)
 		}
 		failDir.Store(false)

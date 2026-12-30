@@ -3,24 +3,33 @@ package wal
 import (
 	"errors"
 	"io/fs"
+	"slices"
 )
 
 // Replay streams committed records with Seq >= fromSeq in ascending order.
-// fn receives an owned Payload slice and must not invoke Log write methods.
+// The segment set and tail sizes are fixed at entry. Each callback receives an
+// owned payload and may call LastSeq, Stats or Segments. Do not recursively
+// Replay, write to, or close this log from fn. Reset, prune and Close wait for
+// the stream; ordinary appends and rotation can continue while it is read.
 func (l *Log) Replay(fromSeq uint64, fn func(Record) error) error {
 	if fn == nil {
 		return errors.New("wal: replay callback required")
 	}
+	if l == nil {
+		return ErrClosed
+	}
+	l.viewMu.RLock()
+	defer l.viewMu.RUnlock()
 	if err := l.lockIO(); err != nil {
 		return err
 	}
-	defer l.ioMu.Unlock()
-
-	for _, seg := range l.segments {
+	segments := slices.Clone(l.segments)
+	l.ioMu.Unlock()
+	for _, seg := range segments {
 		if seg.LastSeq < fromSeq {
 			continue
 		}
-		if err := l.replaySegmentLocked(seg, fromSeq, fn); err != nil {
+		if err := l.replaySegment(seg, fromSeq, fn); err != nil {
 			return err
 		}
 	}
@@ -29,6 +38,7 @@ func (l *Log) Replay(fromSeq uint64, fn func(Record) error) error {
 
 // Sync explicitly flushes the active segment file and pending directory metadata
 // to durable storage (useful with SyncNone or before external checkpoints).
+// A first explicit Sync also establishes reachability of the WAL directory.
 func (l *Log) Sync() error {
 	if err := l.lockIO(); err != nil {
 		return err
@@ -46,6 +56,9 @@ func (l *Log) Sync() error {
 			return errors.Join(ErrCommitUncertain, err)
 		}
 		l.dirSynced = true
+	}
+	if err := l.syncOpenPath(); err != nil {
+		return errors.Join(ErrCommitUncertain, err)
 	}
 	return nil
 }
@@ -84,6 +97,11 @@ func (l *Log) Rotate() error {
 // the directory. An open active tail segment is never removed until sealed via
 // SegmentMaxBytes rotation or Rotate().
 func (l *Log) TruncateBefore(minKeepSeq uint64) (int, error) {
+	if l == nil {
+		return 0, ErrClosed
+	}
+	l.viewMu.Lock()
+	defer l.viewMu.Unlock()
 	if err := l.lockIO(); err != nil {
 		return 0, err
 	}
@@ -119,6 +137,11 @@ func (l *Log) TruncateBefore(minKeepSeq uint64) (int, error) {
 // LastSeq+1 when nextSeq == 0). Call only after a durable checkpoint snapshot
 // covers all prior WAL records.
 func (l *Log) Reset(nextSeq uint64) error {
+	if l == nil {
+		return ErrClosed
+	}
+	l.viewMu.Lock()
+	defer l.viewMu.Unlock()
 	if err := l.lockIO(); err != nil {
 		return err
 	}

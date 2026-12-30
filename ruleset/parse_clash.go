@@ -1,8 +1,6 @@
 package ruleset
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
 	"strings"
 )
@@ -10,52 +8,33 @@ import (
 func parseClashLines(data []byte, format Format, opts ParseOptions) (*RuleSet, *ParseReport, error) {
 	rs := &RuleSet{}
 	rep := &ParseReport{Format: format}
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	lineNo := 0
-	inPayload := false
-	for sc.Scan() {
-		lineNo++
-		raw := strings.TrimSpace(sc.Text())
-		if raw == "" || strings.HasPrefix(raw, "#") {
-			continue
-		}
-		if raw == "payload:" {
-			inPayload = true
-			continue
-		}
-		if strings.HasPrefix(raw, "-") {
-			raw = strings.TrimSpace(strings.TrimPrefix(raw, "-"))
-		} else if inPayload && strings.Contains(raw, ":") && !strings.Contains(raw, "/") && !strings.Contains(raw, ",") {
-			// Another top-level YAML key ended payload:.
-			inPayload = false
-			continue
-		}
-		raw = stripInlineComment(raw)
-		raw = unquoteRuleValue(raw)
-		if raw == "" {
-			continue
+	err := clashLines(data, func(lineNo int, raw, problem string) error {
+		if problem != "" {
+			if opts.Strict {
+				return fmt.Errorf("ruleset: line %d: %s: %q", lineNo, problem, raw)
+			}
+			rep.Skipped = append(rep.Skipped, SkippedRule{Line: lineNo, Raw: raw, Reason: problem})
+			return nil
 		}
 
 		switch format {
 		case FormatClashDomain:
 			if err := addClashDomainEntry(rs, raw); err != nil {
 				if opts.Strict {
-					return nil, nil, fmt.Errorf("ruleset: line %d: %w", lineNo, err)
+					return fmt.Errorf("ruleset: line %d: %w", lineNo, err)
 				}
 				rep.Skipped = append(rep.Skipped, SkippedRule{Line: lineNo, Raw: raw, Reason: err.Error()})
-				continue
+				return nil
 			}
 			rep.Added++
 
 		case FormatClashIPCIDR:
 			if err := rs.AddIPCIDR(raw); err != nil {
 				if opts.Strict {
-					return nil, nil, fmt.Errorf("ruleset: line %d: %w", lineNo, err)
+					return fmt.Errorf("ruleset: line %d: %w", lineNo, err)
 				}
 				rep.Skipped = append(rep.Skipped, SkippedRule{Line: lineNo, Raw: raw, Reason: err.Error()})
-				continue
+				return nil
 			}
 			rep.Added++
 
@@ -63,18 +42,19 @@ func parseClashLines(data []byte, format Format, opts ParseOptions) (*RuleSet, *
 			added, reason, err := addClashClassicalEntry(rs, raw, opts)
 			if err != nil {
 				if opts.Strict {
-					return nil, nil, fmt.Errorf("ruleset: line %d: %w", lineNo, err)
+					return fmt.Errorf("ruleset: line %d: %w", lineNo, err)
 				}
 				rep.Skipped = append(rep.Skipped, SkippedRule{Line: lineNo, Raw: raw, Reason: reason})
-				continue
+				return nil
 			}
 			if added {
 				rep.Added++
 			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, nil, fmt.Errorf("ruleset: scan clash rules: %w", err)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return rs, rep, nil
 }

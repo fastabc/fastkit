@@ -37,6 +37,24 @@ type CredentialBinding struct {
 	SourcePath string
 }
 
+// ParseCredentialBinding parses the CLI form name:/absolute/path. It validates
+// the unit directive syntax, not access to or the trustworthiness of the file.
+// ServiceSpec validates duplicate names when the complete set is known.
+func ParseCredentialBinding(raw string) (CredentialBinding, error) {
+	name, path, ok := strings.Cut(strings.TrimSpace(raw), ":")
+	if !ok {
+		return CredentialBinding{}, fmt.Errorf("systemd: credential must be name:/absolute/path")
+	}
+	name, path = strings.TrimSpace(name), strings.TrimSpace(path)
+	if err := ValidateCredentialName(name); err != nil {
+		return CredentialBinding{}, err
+	}
+	if err := ValidateUnitPath("LoadCredential", path); err != nil {
+		return CredentialBinding{}, err
+	}
+	return CredentialBinding{Name: name, SourcePath: path}, nil
+}
+
 // HardeningMode selects the sandbox directives rendered for a unit.
 type HardeningMode uint8
 
@@ -101,13 +119,13 @@ type ServiceSpec struct {
 	ExecReload          string // omitted when Type == TypeNotifyReload
 	Restart             string
 	RestartDelay        time.Duration
+	StartTimeout        time.Duration
 	StopTimeout         time.Duration
 	WatchdogTimeout     time.Duration
 	KillSignal          string
 	LimitNOFILE         int
 	UMask               string
-	ManagedDirectories  bool   // emit StateDirectory, ConfigurationDirectory and LogsDirectory
-	DirectoryMode       string // defaults to "0750" when ManagedDirectories is true
+	Dirs                ManagedDirs // independently requested systemd-managed directories
 	ReadWritePaths      []string
 	Credentials         []CredentialBinding
 	Capabilities        []string
@@ -237,19 +255,11 @@ func (s ServiceSpec) normalized() ServiceSpec {
 	}
 	s.User = strings.TrimSpace(s.User)
 	s.Group = strings.TrimSpace(s.Group)
-	if s.User != "" && s.Group == "" {
-		s.Group = s.User
-	}
 	s.ExecStart = strings.TrimSpace(s.ExecStart)
 	s.ExecReload = strings.TrimSpace(s.ExecReload)
 	s.Restart = strings.TrimSpace(s.Restart)
 	s.KillSignal = strings.TrimSpace(s.KillSignal)
 	s.UMask = strings.TrimSpace(s.UMask)
-	if s.ManagedDirectories && strings.TrimSpace(s.DirectoryMode) == "" {
-		s.DirectoryMode = "0750"
-	} else {
-		s.DirectoryMode = strings.TrimSpace(s.DirectoryMode)
-	}
 	if strings.TrimSpace(s.WantedBy) == "" {
 		s.WantedBy = "multi-user.target"
 	} else {
@@ -349,10 +359,10 @@ func (s ServiceSpec) validate() error {
 	default:
 		return fmt.Errorf("systemd: invalid Restart policy %q", s.Restart)
 	}
-	if s.RestartDelay < 0 || s.StopTimeout < 0 || s.WatchdogTimeout < 0 {
+	if s.StartTimeout < 0 || s.RestartDelay < 0 || s.StopTimeout < 0 || s.WatchdogTimeout < 0 {
 		return errors.New("systemd: durations must not be negative")
 	}
-	if s.RestartDelay%time.Microsecond != 0 || s.StopTimeout%time.Microsecond != 0 || s.WatchdogTimeout%time.Microsecond != 0 {
+	if s.StartTimeout%time.Microsecond != 0 || s.RestartDelay%time.Microsecond != 0 || s.StopTimeout%time.Microsecond != 0 || s.WatchdogTimeout%time.Microsecond != 0 {
 		return errors.New("systemd: durations must be whole microseconds")
 	}
 	switch s.KillSignal {
@@ -368,8 +378,8 @@ func (s ServiceSpec) validate() error {
 			return err
 		}
 	}
-	if s.ManagedDirectories && !umaskRe.MatchString(s.DirectoryMode) {
-		return fmt.Errorf("systemd: invalid DirectoryMode %q", s.DirectoryMode)
+	if err := s.Dirs.validate(); err != nil {
+		return err
 	}
 	for _, rw := range s.ReadWritePaths {
 		if err := ValidateUnitPath("ReadWritePaths", rw); err != nil {

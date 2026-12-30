@@ -16,7 +16,7 @@ import (
 )
 
 // Manager manages live Linux units using systemctl. The zero value uses
-// DefaultUnitDir. For a custom UnitDir, the loaded FragmentPath must match.
+// DefaultUnitDir. Live actions require the resolved FragmentPath to match.
 // Serialize changes to the same unit and keep its directory trusted and stable.
 type Manager struct {
 	UnitDir string
@@ -28,11 +28,16 @@ type Manager struct {
 type InstallOptions struct {
 	Enable bool
 	Start  bool
+	// AdoptFragment opts in to replacing an existing unmarked unit or
+	// overriding a different loaded fragment. Specify the exact, canonical
+	// absolute source path, not a boolean or a unit name. Never overwrites
+	// an unrelated file already present at a second destination.
+	AdoptFragment string
 }
 
 // InstallResult records completed steps, including on error. Path is the
 // resolved destination. Written indicates atomic replacement, not durability.
-// Linked means an absolute-path link or enable command succeeded for a
+// Linked means an absolute-path link command succeeded for a
 // custom directory. Reloaded records the explicit daemon-reload.
 type InstallResult struct {
 	Path     string
@@ -44,7 +49,8 @@ type InstallResult struct {
 }
 
 // UninstallResult records completed steps, including on error. If the unit
-// file is already absent, only Path is set and no commands are run.
+// file is already absent, only Path is set and no commands are run. Call
+// Manager.Reload to retry a failed reload after a successful removal.
 type UninstallResult struct {
 	Path     string
 	Stopped  bool
@@ -94,31 +100,14 @@ func (m Manager) command(ctx context.Context, args ...string) error {
 	return nil
 }
 
-// A custom directory need not be on systemd's search path. Only a new
-// installation may proceed without a fragment already bound to this name.
-func (m Manager) checkFragment(ctx context.Context, dest string, installing bool) error {
-	if filepath.Dir(dest) == DefaultUnitDir {
-		return nil
+// Reload asks the system manager to reload unit files, without enabling or
+// restarting services. Use this explicit recovery step when removal succeeded
+// but the following daemon-reload failed. It is safe to retry.
+func (m Manager) Reload(ctx context.Context) error {
+	if runtime.GOOS != "linux" && m.run == nil {
+		return ErrUnsupportedOS
 	}
-	unit := filepath.Base(dest)
-	var out, stderr bytes.Buffer
-	err := m.systemctl(ctx, &out, &stderr, "show", "--property=FragmentPath", "--value", unit)
-	if err != nil {
-		return fmt.Errorf("systemd: systemctl show %s failed: %w: %s", unit, err, strings.TrimSpace(stderr.String()))
-	}
-	fragment := strings.TrimSpace(out.String())
-	if fragment == dest || (installing && fragment == "") {
-		return nil
-	}
-	// systemd may report a link in its search path or the resolved target.
-	if filepath.IsAbs(fragment) {
-		actual, aerr := filepath.EvalSymlinks(fragment)
-		expected, eerr := filepath.EvalSymlinks(dest)
-		if aerr == nil && eerr == nil && actual == expected {
-			return nil
-		}
-	}
-	return fmt.Errorf("systemd: %s has FragmentPath %q, expected %q", unit, fragment, dest)
+	return m.command(ctx, "daemon-reload")
 }
 
 // Install validates and renders spec before calling InstallRaw.
@@ -131,20 +120,24 @@ func (m Manager) Install(ctx context.Context, spec ServiceSpec, opts InstallOpti
 }
 
 // InstallRaw atomically replaces the unit file with a trusted, pre-rendered
-// body without validating its contents. Later failures do not undo earlier steps.
+// body with a management comment, without validating the unit directives.
+// Later failures do not undo earlier steps.
 func (m Manager) InstallRaw(ctx context.Context, name, body string, opts InstallOptions) (InstallResult, error) {
 	dest, err := m.unitPath(name)
 	result := InstallResult{Path: dest}
 	if err != nil {
 		return result, err
 	}
-	if err := m.checkFragment(ctx, dest, true); err != nil {
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := m.preflightInstall(ctx, dest, opts.AdoptFragment); err != nil {
 		return result, err
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	staged, err := fsx.StageFileAtomic(dest, []byte(body), fsx.WriteOptions{Perm: 0o644, SyncFile: true})
+	staged, err := fsx.StageFileAtomic(dest, []byte(markManaged(body)), fsx.WriteOptions{Perm: 0o644, SyncFile: true})
 	if err != nil {
 		return result, fmt.Errorf("systemd: stage %s: %w", dest, err)
 	}
@@ -164,31 +157,38 @@ func (m Manager) activate(ctx context.Context, result InstallResult, opts Instal
 	unit := filepath.Base(result.Path)
 	custom := filepath.Dir(result.Path) != DefaultUnitDir
 	if custom {
-		action := "link"
-		if opts.Enable {
-			action = "enable"
-		}
-		if err := m.command(ctx, action, result.Path); err != nil {
+		if err := m.command(ctx, "link", result.Path); err != nil {
 			return result, err
 		}
 		result.Linked = true
-		result.Enabled = opts.Enable
 	}
-	if err := m.command(ctx, "daemon-reload"); err != nil {
+	if err := m.Reload(ctx); err != nil {
 		return result, err
 	}
 	result.Reloaded = true
-	if custom {
-		if err := m.checkFragment(ctx, result.Path, false); err != nil {
-			return result, err
+	if err := m.checkFragment(ctx, result.Path); err != nil {
+		return result, err
+	}
+	if opts.Enable {
+		// Pass the source path to enable for linked units. Some systemd
+		// versions refuse to enable a link by basename. Identity was
+		// verified *before* this mutating operation.
+		arg := unit
+		if custom {
+			arg = result.Path
 		}
-	} else if opts.Enable {
-		if err := m.command(ctx, "enable", unit); err != nil {
+		if err := m.command(ctx, "enable", arg); err != nil {
 			return result, err
 		}
 		result.Enabled = true
 	}
 	if opts.Start {
+		// enable can itself reload the manager, so verify again before start.
+		if opts.Enable {
+			if err := m.checkFragment(ctx, result.Path); err != nil {
+				return result, err
+			}
+		}
 		if err := m.command(ctx, "start", unit); err != nil {
 			return result, err
 		}
@@ -208,19 +208,30 @@ func (m Manager) Uninstall(ctx context.Context, name string) (UninstallResult, e
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if _, err := os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
+	info, err := inspectUnit(dest)
+	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	} else if err != nil {
 		return result, fmt.Errorf("systemd: inspect %s: %w", dest, err)
 	}
-	if err := m.checkFragment(ctx, dest, false); err != nil {
+	if err := m.checkFragment(ctx, dest); err != nil {
 		return result, err
+	}
+	marked, err := hasManagementMarker(dest)
+	if err != nil {
+		return result, err
+	}
+	if !marked {
+		return result, fmt.Errorf("systemd: %s is not a managed unit; refusing removal", dest)
 	}
 	unit := filepath.Base(dest)
 	if err := m.command(ctx, "stop", unit); err != nil {
 		return result, err
 	}
 	result.Stopped = true
+	if err := m.checkFragment(ctx, dest); err != nil {
+		return result, err
+	}
 	if err := m.command(ctx, "disable", unit); err != nil {
 		return result, err
 	}
@@ -228,12 +239,15 @@ func (m Manager) Uninstall(ctx context.Context, name string) (UninstallResult, e
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if current, err := inspectUnit(dest); err != nil || !os.SameFile(info, current) {
+		return result, fmt.Errorf("systemd: %s changed before removal", dest)
+	}
 	if err := os.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, fmt.Errorf("systemd: remove %s: %w", dest, err)
 	} else if err == nil {
 		result.Removed = true
 	}
-	if err := m.command(ctx, "daemon-reload"); err != nil {
+	if err := m.Reload(ctx); err != nil {
 		return result, err
 	}
 	result.Reloaded = true
@@ -248,7 +262,13 @@ func (m Manager) WriteStatus(ctx context.Context, name string, stdout, stderr io
 	if err != nil {
 		return err
 	}
-	if err := m.checkFragment(ctx, dest, false); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := inspectUnit(dest); err != nil {
+		return fmt.Errorf("systemd: inspect %s: %w", dest, err)
+	}
+	if err := m.checkFragment(ctx, dest); err != nil {
 		return err
 	}
 	return m.systemctl(ctx, stdout, stderr, "status", "--no-pager", filepath.Base(dest))

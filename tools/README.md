@@ -46,7 +46,7 @@ target with its exact Go floor and the intended candidate version as described b
 | `make fastrelease-prefetch` / `make fastrelease-candidate` | Warm external caches (with optional authenticated evidence) and run offline SDK candidate checks |
 | `make fastrelease-verify` | Verify published tags via public Go proxy, SumDB, and direct Git provenance |
 | `make api-check` | Release compatibility gate with an explicit published base. Local default `BASE=none` skips it |
-| `make release-check` | Combined local release gate (`check-root-deps`, `check-submodule-deps`, `fastrelease-check`, `fastrelease-candidate`) |
+| `make release-check` | Frozen per-target gate: SHA, explicit API baseline, strict manifest check and independent consumer |
 
 Use `MODULES=". automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel"` (or a single module directory) with `lint`,
 `tidy`, or `tidy-check` to narrow execution. Pass `GO=/absolute/path/to/go` to
@@ -60,7 +60,7 @@ without changing tracked files. After updating an adapter to a published root, s
 Explicit pinned mode also applies to tidy and tidy-check; it never falls
 back to local source. The local source-mode fallback
 for a pending root pin with neither an archive checksum nor a local tag is not release evidence.
-The new `observe/otel` module deliberately pins the pending root v0.3.8; no published
+The new `observe/otel` module deliberately pins the pending root v0.4.0; no published
 root checksum exists yet. Source qualification uses the temporary candidate-root binding.
 Run the pinned gate and independent consumer verification after the root is published.
 
@@ -100,24 +100,27 @@ or use `prepare-checksums`, and has no tag-triggered binary release workflow.
 GitHub Actions installs verified `fastrelease v0.1.5` via its commit-pinned
 composite action with an independently pinned Linux `amd64` archive SHA-256:
 
-- **module discovery (`modules`)**: dynamically derives distinct SDK Go floors
-  from `go.mod` via `fastrelease modules`.
-- **toolchain-free gates (`release-gates`)**: runs `check`, selective (`--target .`)
-  and full `plan`, and `status` without installing Go.
-- **isolated SDK candidates (`fastrelease`)**: runs once per discovered SDK Go
-  floor. First qualifies root (`.`) strictly offline with `GOPROXY=off` and no
-  external evidence (proving zero external dependencies), then warms external
-  dependencies via `fastrelease prefetch --version auto --match-go --network --evidence-out`,
-  verifies the `evidence_sha256` digest, and qualifies all matching SDKs offline
-  with `GOPROXY=off`.
+- **module discovery**: enumerate each committed SDK and its exact `go.mod` floor.
+- **toolchain-free gates**: check manifests, plans and status without publishing.
+- **per-SDK jobs**: compare the last real stable module tag with the current SHA
+  using FastRelease API check and the project toolchain (synthetic next minor).
+  Then prefetch authenticated evidence for this SDK and run its independent
+  consumer offline on its own Go floor. Root also runs with no external
+  evidence. Only the reviewed, first `observe/otel` adapter at the root stage
+  gets a source-only floor job. The adapter stage requires actual pinned sums
+  and consumer success, never a fallback on a failed download.
 
-For release qualification compare the frozen commit with the verified published
-tag of each target. The default `make api-check` reports **skipped**. Select
-a baseline explicitly. Use `API_PREFETCH=1` when the dependency cache needs
-warming, or provide the verified pinned binary via `FASTRELEASE_APIDIFF`.
+`make api-check` remains a diagnostic; its default `BASE=none` prints
+**skipped**. `make release-check` cannot skip a historical comparison. Fetch
+full tags, confirm their remote identities and select exactly one SDK in a
+clean checkout. A first adapter needs explicit `BASE=first` and no existing
+module tags. A strict check always verifies manifests and independent consumers.
+See the release guide for using real optional dependencies.
 
 ```sh
-make api-check BASE=v0.3.6 API_VERSION=v0.3.7 API_TARGET=. API_PREFETCH=1
+make api-check BASE=v0.3.7 API_VERSION=v0.4.0 API_TARGET=. API_PREFETCH=1
+make release-check RELEASE_SHA="$(git rev-parse HEAD)" BASE=v0.3.7 \
+  FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 GO="$GO125" API_GO="$PROJECT_GO"
 ```
 
 A breaking change fails the patch gate. FastRelease reads committed source.

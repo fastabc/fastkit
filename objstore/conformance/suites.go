@@ -3,6 +3,7 @@
 package conformance
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -57,6 +58,30 @@ func RunBackend(t *testing.T, open func(*testing.T) Backend, opts Options) {
 		}
 		if got, err := st.Get(ctx, k); err != nil || got.Lease != 0 || string(got.Data) != "2" {
 			t.Fatalf("after revoke: lease %d, %v", got.Lease, err)
+		}
+	})
+	t.Run("RetiredObjectLeaseCannotAffectLaterGrant", func(t *testing.T) {
+		var st objstore.Store = open(t) // Common consumer contract, not driver maintenance APIs.
+		ctx := t.Context()
+		oldID, err := st.GrantLease(ctx, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = st.RevokeLease(ctx, oldID); err != nil {
+			t.Fatal(err)
+		}
+		newID, err := st.GrantLease(ctx, time.Minute)
+		if err != nil || newID == oldID {
+			t.Fatalf("old=%d new=%d err=%v", oldID, newID, err)
+		}
+		if err = st.RevokeLease(ctx, oldID); !errors.Is(err, objstore.ErrLeaseNotFound) {
+			t.Fatalf("stale revoke: %v", err)
+		}
+		if err = st.KeepAlive(ctx, newID); err != nil {
+			t.Fatalf("current grant invalidated: %v", err)
+		}
+		if err = st.RevokeLease(ctx, newID); err != nil {
+			t.Fatal(err)
 		}
 	})
 	t.Run("Leases", func(t *testing.T) {

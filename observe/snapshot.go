@@ -14,13 +14,33 @@ import (
 // series and wire-name collisions. The snapshot is neither rendered nor
 // mutated. Custom sources obey the same MaxSeries and MaxBuckets as Registry.
 func ValidateSnapshot(samples []Sample) error {
-	_, err := prepareSnapshot(samples)
+	_, err := Prepare(samples)
 	return err
 }
 
-func prepareSnapshot(samples []Sample) ([]Sample, error) {
+// Prepare validates the complete snapshot and returns samples in canonical order.
+// Its label and bucket slices are independent of the input. Limits are checked
+// before cloning or expanding samples; a Source must bound its own allocation.
+func Prepare(samples []Sample) ([]Sample, error) {
 	if len(samples) > MaxSeries {
 		return nil, fmt.Errorf("observe: snapshot exceeds %d series", MaxSeries)
+	}
+	var total cost
+	for _, s := range samples {
+		if s.Kind == rejectedKind {
+			return nil, errBudget
+		}
+		n := 0
+		if s.Histogram != nil {
+			n = len(s.Histogram.Buckets)
+		}
+		unit, err := seriesCost(s.Name, s.Help, s.Labels, n, s.Kind == HistogramKind)
+		if err != nil {
+			return nil, err
+		}
+		if !total.add(unit) {
+			return nil, errBudget
+		}
 	}
 	names := make(map[string]struct{})
 	out := slices.Clone(samples)
@@ -39,6 +59,11 @@ func prepareSnapshot(samples []Sample) ([]Sample, error) {
 		}
 		if err := validateSample(*s); err != nil {
 			return nil, fmt.Errorf("observe: metric %q: %w", s.Name, err)
+		}
+		if s.Histogram != nil {
+			h := *s.Histogram
+			h.Buckets = slices.Clone(h.Buckets)
+			s.Histogram = &h
 		}
 		names[s.Name] = struct{}{}
 	}
@@ -79,7 +104,7 @@ func validateSample(s Sample) error {
 		}
 	case HistogramKind:
 		h := s.Histogram
-		if h == nil || s.Value != 0 || !finite(h.Sum) || (h.Count == 0 && h.Sum != 0) {
+		if h == nil || s.Value != 0 || !finite(h.Sum) || (h.NonNegative && h.Sum < 0) || (h.Count == 0 && h.Sum != 0) {
 			return errors.New("invalid histogram")
 		}
 		if len(h.Buckets) > MaxBuckets {
@@ -88,7 +113,7 @@ func validateSample(s Sample) error {
 		prevBound, prevCount := math.Inf(-1), uint64(0)
 		for _, b := range h.Buckets {
 			if !finite(b.UpperBound) || b.UpperBound <= prevBound ||
-				b.Count < prevCount || b.Count > h.Count {
+				(h.NonNegative && b.UpperBound < 0 && b.Count != 0) || b.Count < prevCount || b.Count > h.Count {
 				return errors.New("invalid histogram bucket bounds or counts")
 			}
 			prevBound, prevCount = b.UpperBound, b.Count
@@ -104,6 +129,6 @@ func sameFamily(a, b Sample) bool {
 		!slices.EqualFunc(a.Labels, b.Labels, func(x, y Label) bool { return x.Name == y.Name }) {
 		return false
 	}
-	return a.Kind != HistogramKind || slices.EqualFunc(a.Histogram.Buckets, b.Histogram.Buckets,
+	return a.Kind != HistogramKind || a.Histogram.NonNegative == b.Histogram.NonNegative && slices.EqualFunc(a.Histogram.Buckets, b.Histogram.Buckets,
 		func(x, y Bucket) bool { return x.UpperBound == y.UpperBound })
 }

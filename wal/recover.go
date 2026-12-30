@@ -289,7 +289,7 @@ func (l *Log) truncateTailLocked(f *os.File, offset int64) error {
 	return nil
 }
 
-func (l *Log) replaySegmentLocked(seg SegmentMeta, fromSeq uint64, fn func(Record) error) error {
+func (l *Log) replaySegment(seg SegmentMeta, fromSeq uint64, fn func(Record) error) error {
 	f, err := l.root.Open(seg.FileName)
 	if err != nil {
 		return err
@@ -299,7 +299,7 @@ func (l *Log) replaySegmentLocked(seg SegmentMeta, fromSeq uint64, fn func(Recor
 	if _, err := f.Seek(segmentHeaderBytes, io.SeekStart); err != nil {
 		return err
 	}
-	br := bufio.NewReaderSize(f, walReadBufSize)
+	br := bufio.NewReaderSize(io.LimitReader(f, seg.Size-segmentHeaderBytes), walReadBufSize)
 	offset := int64(segmentHeaderBytes)
 	var (
 		frameHdr [frameHeaderBytes]byte

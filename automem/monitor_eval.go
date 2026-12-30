@@ -38,11 +38,6 @@ func (m *Monitor) CheckOnce() State {
 	rtBytes := m.readRtUsed()
 	inUse := max(privBytes, rtBytes)
 
-	m.lastPrivateRSS.Store(privBytes)
-	m.lastRSS.Store(totalRSS)
-	m.lastRtInUse.Store(rtBytes)
-	m.lastInUse.Store(inUse)
-
 	usageBp, pct, procState := m.evalProcessStateLocked(inUse)
 	hostAvail, hostState := m.evalHostAvailStateLocked()
 
@@ -50,7 +45,22 @@ func (m *Monitor) CheckOnce() State {
 	if m.lastState == StateDanger && st != StateDanger {
 		m.dangerCh.Store(make(chan struct{}))
 	}
+	var now time.Time
+	relieve := false
+	if st != StateNormal {
+		now = m.now()
+		relieve = m.shouldRelieveLocked(st, now)
+	}
+	m.viewMu.Lock()
+	m.view.State, m.view.UsagePct = st, pct
+	m.view.InUseBytes, m.view.RuntimeInUseBytes = inUse, rtBytes
+	m.view.PrivateRSSBytes, m.view.RSSBytes = privBytes, totalRSS
+	m.view.HostAvailBytes = hostAvail
+	if relieve {
+		m.view.ReliefTotal++
+	}
 	m.state.Store(int32(st))
+	m.viewMu.Unlock()
 	if st == StateDanger && m.lastState != StateDanger {
 		close(m.dangerCh.Load().(chan struct{}))
 	}
@@ -87,14 +97,11 @@ func (m *Monitor) CheckOnce() State {
 		return StateNormal
 	}
 
-	now := m.now()
-	relieve := m.shouldRelieveLocked(st, now)
 	m.lastState = st
 
 	doDump := m.dumpDir != "" && m.limitBytes > 0 && usageBp >= m.dumpThreshold
 	if relieve {
 		m.lastRelief = now
-		m.reliefTotal.Add(1)
 	}
 	doFreeOS := false
 	if st >= StateDanger && m.freeOS != nil {
@@ -152,7 +159,6 @@ func (m *Monitor) evalProcessStateLocked(inUse uint64) (usageBp uint64, pct int,
 		}
 	}
 	pct = int(min(usageBp/100, uint64(math.MaxInt)))
-	m.lastUsagePct.Store(uint64(pct))
 	switch m.lastState {
 	case StateDanger:
 		switch {
@@ -194,7 +200,6 @@ func (m *Monitor) evalHostAvailStateLocked() (hostAvail uint64, st State) {
 		return 0, StateNormal
 	}
 	hostAvail = avail
-	m.lastHostAvail.Store(avail)
 	warnExit := m.hostAvailWarn + m.hostAvailWarn/4
 	dangExit := m.hostAvailDanger + m.hostAvailDanger/4
 	switch m.lastState {

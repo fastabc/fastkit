@@ -291,13 +291,15 @@ func OpenIsolatedStore(t testing.TB, endpoints []string, prefixBase string) (*et
 		prefixBase = "/fastkit-test"
 	}
 	prefix := strings.TrimRight(prefixBase, "/") + "/" + rand.Text()
+	store := etcd.NewBorrowed(client, prefix)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		_ = store.Close()
 		_, _ = client.Delete(ctx, prefix, clientv3.WithPrefix())
 		_ = client.Close()
 	})
-	return etcd.New(client, prefix), client, prefix
+	return store, client, prefix
 }
 
 // CrashableStore wraps *etcd.Store so chaos tests can simulate an abrupt

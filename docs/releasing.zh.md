@@ -2,83 +2,44 @@
 
 [English](releasing.md) · [工具说明](../tools/README.md) · [模块策略](../tools/release-policy.json) · [变更记录](../CHANGELOG.md)
 
-FastKit 仅发布 Go SDK，没有 CLI、容器镜像或二进制制品。[CI](../.github/workflows/ci.yml) 只验收，不发版。v0.3.7 五个 SDK 模块分三阶段发布，标签均不可变：
+FastKit 只发布 Go SDK。CI 验收，但不发布、部署或构建 CLI。使用完整 Git 历史与最新标签，核对本地标签与远端对象、候选提交签名及精确 SHA。以下 `GO125`、`GO126` 与 `PROJECT_GO` 是最低版本与项目工具链的可执行文件绝对路径，FastRelease 固定 v0.1.5。
 
-| 模块 | Go 下限 | 目标与基线 |
-| --- | --- | --- |
-| 根模块 | 1.25.0 | `v0.3.7`，比较已推送、不可变的 `v0.3.6`。保持零外部依赖。 |
-| `geo` | 1.26.0 | 首个标签 `geo/v0.3.7`；无历史公开 API 基线。 |
-| `objstore/bbolt` | 1.26.0 | `objstore/bbolt/v0.3.7` 对比 `objstore/bbolt/v0.3.5`；驱动未发 v0.3.6。 |
-| `automem/sysprobe`、`objstore/etcd` | 1.26.0 | 各自发布 v0.3.7，历史 API 基线为对应 v0.3.5。 |
+离线门禁不证明远端标签齐全，也不替你信任签名公钥。先从已确认的官方 origin 获取全部标签，核对远端标签对象与待发标签不存在，并用受信 SSH 签名名单执行 `git verify-commit "$RELEASE_SHA"`。在独立干净检出中验收；所有 FastRelease 归档检查固定 SHA，源测试和消费者验证结束后再次确认 HEAD 和工作树。推标签前再核对远端是否已存在，禁止强推覆盖。
 
-上表及下方命令记录已经完成的 v0.3.7 批次。新增 `observe/otel` 不属于该批次，
-需要含新 `observe` API 的待发布根 v0.3.8；当前不假定存在标签或根校验和。
-源码验收使用临时 modfile/workspace，不污染清单。后续正式发布时先验收真正发布的根模块，
-再固定子模块的真实根版本及两条校验和、进行 pinned vet/race/tidy，最后使用精确 Go 下限
-严格验收 `observe/otel` 的独立消费者。首次发布建立 API 基线，不把临时源码绑定或跳过
-的 API 比较视为正式发布证据。
+## A：先发根 SDK
 
-## 冻结前
-
-将 `GO125`、`GO126` 设为精确下限版本的可执行文件。PATH 使用项目工具链、etcd 和 FastRelease v0.1.5。冻结前核对两份 README、变更记录、策略、清单及校验和。正式根模块可验收前，可选模块维持公开的根依赖，不提前写入未来版本的校验和。
+v0.4.0 根仅依赖标准库、Go 1.25.0；五个可选模块仍为 Go 1.26.0。根、Geo、bbolt、etcd 与 sysprobe 的上一稳定版为各自 v0.3.7。新 OTel 模块没有 v0.3.7 基线。冻结前先在隔离的源码绑定环境中验证真实宿主入口与 UI，不以临时替换冒充已发布消费。不要提前制造根模块校验和。
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local
 unset FASTKIT_ETCD_ENDPOINTS
-make GO="$GO125" test-root
-make GO="$GO126" test-submodules
-FASTKIT_ROOT_MODE=pinned make GO="$GO126" test-submodules
-make test-all check-platforms check tools-check lint bench-guard vulnerabilities
+make test-root GO="$GO125"
+make test-submodules GO="$GO126"                 # 含 OTel 源码模式
+make check tools-check check-platforms lint bench-guard vulnerabilities GO="$PROJECT_GO"
+export RELEASE_SHA="$(git rev-parse HEAD)" FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0
+make fastrelease-plan fastrelease-status
+make release-check BASE=v0.3.7 GO="$GO125" API_GO="$PROJECT_GO" API_PREFETCH=1
 ```
 
-`make bench` 只覆盖根模块。Geo 同类模块对比须在同机、同 Go 版本下使用相同的文件内容、筛选条件、命中/未命中样本和大小写分布。分开比较载入、稳态查询及前缀缓存冷/热路径，每项至少十个样本，记录 `ns/op`、`B/op`、`allocs/op`、数据版本及 Go 版本。只跑下方 FastKit 的基准不能证明与其它同类模块性能等价。
+`release-check` 要求干净、完整的候选提交及明确的目标、版本、真实历史基线，先比 API，再严格校验清单与独立消费者。日常 `make api-check BASE=none` 的跳过结果不能用于发版。预取 API 依赖后可通过已核准的 `FASTRELEASE_APIDIFF` 独立离线运行。等同 SHA 的原生 CI 通过，区分原生测试和跨平台编译，按授权推根签名标签后，再从公共代理、校验库及直连源验证真实消费，并运行 `make fastrelease-verify GO="$GO125" FASTRELEASE_TARGET=. VERSION=v0.4.0`。绝不移动历史标签或绕过校验。
+
+## B：按依赖顺序发有变更的可选模块
+
+根真实可消费后，再在各目标的 go.mod/go.sum 固定实际版本及两条校验和，冻结新的签名提交并重新验收。Geo 等已发模块填写自己的真实基线 `BASE=v0.3.7`；新 OTel 须明确 `BASE=first` 并确认历史无模块标签。首发不等于 API 兼容比较通过。根阶段的 OTel 源码 vet/race 不代替正式候选。无实质变动的 bbolt、sysprobe 不为版本齐整而重发。
 
 ```sh
-"$GO126" -C geo test -mod=readonly -run '^$' -bench . -benchmem -count=10 .
-"$GO126" -C objstore/bbolt test -mod=readonly -run '^$' -bench 'Benchmark(LiveLeases|ConcurrentPut|WatchHub)$' -benchmem -count=10 .
+set -eu
+export FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.4.0
+export RELEASE_SHA="$(git rev-parse HEAD)"
+make test-submodules GO="$GO126"
+# 一次只选一个已授权模块，例如 geo、objstore/etcd、observe/otel。
+export FASTRELEASE_TARGET=geo BASE=v0.3.7
+dir="$(mktemp -d)"
+export FASTRELEASE_EVIDENCE="$dir/evidence.json"
+make -s fastrelease-prefetch GO="$GO126" > "$dir/receipt.json"
+FASTRELEASE_EVIDENCE_SHA256="$(jq -er .evidence_sha256 "$dir/receipt.json")"
+export FASTRELEASE_EVIDENCE_SHA256
+make release-check GO="$GO126" API_GO="$PROJECT_GO" API_PREFETCH=1
 ```
 
-## 1. 根 SDK
-
-FastRelease 使用已提交源码。核对工作区干净、候选签名、远端标签空位、精确 SHA 的 CI 及独立消费者结果。`BASE=none` 只是跳过，不等于 API 验收通过。
-
-```sh
-make api-check BASE=v0.3.6 API_VERSION=v0.3.7 API_TARGET=. API_PREFETCH=1
-make fastrelease-plan fastrelease-status FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7
-GOPROXY=off make GO="$GO125" release-check FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.3.7 RELEASE_CHECK=1
-```
-
-推送获授权的根签名标签后，运行 `make GO="$GO125" fastrelease-verify FASTRELEASE_TARGET=. VERSION=v0.3.7`，核对标签实际 SHA、公共代理、SumDB 和直连来源校验和。不得移动 v0.3.6 或任何已有标签，也不因代理延迟关闭校验和。
-
-## 2. 可选 SDK：Geo/bbolt，然后 sysprobe/etcd
-
-根模块公开验证通过后，按批次在尚未发布的可选模块固定真实根 v0.3.7 及其校验和，生成新的签名提交，核查该 SHA 的 CI。先 Geo/bbolt，再 sysprobe/etcd；已发布模块不重新打标签。源码联测或本地替换不能替代正式依赖的验收。Geo 首发建立 API 基线：必须通过严格依赖检查、编译与 race 测试，且独立消费者要跑 GeoIP/GeoSite 的命中与未命中测试。不能虚构老版本或把跳过的比较算作兼容。bbolt、sysprobe、etcd 历史 API 用项目 Go 比较，候选消费者使用模块最低 Go 版本。
-
-```sh
-for sdk in objstore/bbolt automem/sysprobe objstore/etcd; do
-    make api-check BASE=v0.3.5 API_VERSION=v0.3.7 API_TARGET="$sdk" API_PREFETCH=1 || exit 1
-done
-export GO="$GO126" FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.3.7
-make test-submodules
-evidence_dir="$(mktemp -d)"
-for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
-    export FASTRELEASE_TARGET="$sdk" FASTRELEASE_EVIDENCE="$evidence_dir/${sdk##*/}.json"
-    make fastrelease-plan fastrelease-status
-    receipt="$evidence_dir/${sdk##*/}.receipt.json"
-    make -s fastrelease-prefetch > "$receipt" || exit 1
-    FASTRELEASE_EVIDENCE_SHA256="$(jq -er '.evidence_sha256' "$receipt")" || exit 1
-    export FASTRELEASE_EVIDENCE_SHA256
-    GOPROXY=off make release-check RELEASE_CHECK=1 || exit 1
-done
-```
-
-获授权并分别推送签名标签之后，再逐个验证真实消费者。分阶段发布的根标签与后续模块标签位于不同提交；FastRelease v0.1.5 的已发布验证不能复用绑定同一提交闭包的候选补充证据。正常 published verify 仍核对真实 Proxy、SumDB、直连来源、已提交校验和及独立消费者：
-
-```sh
-for sdk in geo objstore/bbolt automem/sysprobe objstore/etcd; do
-    unset FASTRELEASE_EVIDENCE FASTRELEASE_EVIDENCE_SHA256
-    make GO="$GO126" fastrelease-verify FASTRELEASE_TAG="$sdk/v0.3.7" || exit 1
-done
-```
-
-逐模块保留标签、实际提交 SHA、CI、预取摘要和消费结果。GitHub Release 标题仅为 **v0.3.7**，仅列已验收模块，无 CLI 资产。已有驱动标签和历史 Release 保持不变。
+严格区分前置联网取证和离线 candidate。各模块标签指向本模块已验收的 SHA。按授权推送后清空候选 evidence 变量，再运行 `make fastrelease-verify GO="$GO126" FASTRELEASE_TAG="$FASTRELEASE_TARGET/v0.4.0"`。逐模块记录 SHA、CI、tag、真实校验和与消费结果。仅创建标题 **v0.4.0** 的根 GitHub Release，说明里只列实际验收的模块；不发布下游。v0.3.7 的五个历史标签均保持不变。

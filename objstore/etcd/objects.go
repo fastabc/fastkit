@@ -12,6 +12,8 @@ import (
 
 // Get implements objstore.Store.
 func (s *Store) Get(ctx context.Context, key objstore.Key) (objstore.Object, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := key.Validate(); err != nil {
 		return objstore.Object{}, err
 	}
@@ -26,17 +28,6 @@ func (s *Store) Get(ctx context.Context, key objstore.Key) (objstore.Object, err
 	return s.decodeObjectKV(resp.Kvs[0])
 }
 
-// rangeOptions deliberately does not push Limit into etcd: escaped key byte
-// order differs from the public decoded (Scope, Kind, Name) order. Applying
-// a backend limit before filtering and ordering could return the wrong objects.
-func rangeOptions(keysOnly bool) []clientv3.OpOption {
-	opts := []clientv3.OpOption{clientv3.WithPrefix()}
-	if keysOnly {
-		opts = append(opts, clientv3.WithKeysOnly())
-	}
-	return opts
-}
-
 func (s *Store) decodeRangeKV(kv *mvccpb.KeyValue, keysOnly bool) (objstore.Object, error) {
 	if !keysOnly {
 		return s.decodeObjectKV(kv)
@@ -48,66 +39,58 @@ func (s *Store) decodeRangeKV(kv *mvccpb.KeyValue, keysOnly bool) (objstore.Obje
 	return objstore.Object{Key: key, Revision: kv.ModRevision}, nil
 }
 
-// List implements objstore.Store, pushing selectors and key-only projection
-// into etcd when possible, and enforcing the portable decoded-key ordering.
+// List pages at a fixed revision, preserving portable logical-key order.
 func (s *Store) List(ctx context.Context, r objstore.Range) ([]objstore.Object, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Get(ctx, s.objectListPrefix(r), rangeOptions(r.KeysOnly)...)
+	result := newTop(r.Limit, func(v objstore.Object) objstore.Key { return v.Key })
+	_, err := s.scanRange(ctx, s.objectListPrefix(r), r.KeysOnly, 0, func(kv *mvccpb.KeyValue) error {
+		v, err := s.decodeRangeKV(kv, r.KeysOnly)
+		if err != nil {
+			return err
+		}
+		if r.Matches(v.Key) {
+			result.add(v)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]objstore.Object, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		obj, err := s.decodeRangeKV(kv, r.KeysOnly)
-		if err != nil {
-			return nil, err
-		}
-		if r.Matches(obj.Key) {
-			out = append(out, obj)
-		}
-	}
-	objstore.SortObjects(out)
-	if r.Limit > 0 && len(out) > r.Limit {
-		out = out[:r.Limit:r.Limit]
-	}
-	return out, nil
+	return result.sorted(), nil
 }
 
-// ListMeta implements objstore.MetaLister without allocating/copying Data.
+// ListMeta omits object Data, including when selecting the first logical keys.
 func (s *Store) ListMeta(ctx context.Context, r objstore.Range) ([]objstore.ObjectMeta, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Get(ctx, s.objectListPrefix(r), rangeOptions(r.KeysOnly)...)
+	result := newTop(r.Limit, func(v objstore.ObjectMeta) objstore.Key { return v.Key })
+	_, err := s.scanRange(ctx, s.objectListPrefix(r), r.KeysOnly, 0, func(kv *mvccpb.KeyValue) error {
+		var meta objstore.ObjectMeta
+		if r.KeysOnly {
+			key, err := s.parseObjectKey(string(kv.Key))
+			if err != nil {
+				return err
+			}
+			meta = objstore.ObjectMeta{Key: key, Revision: kv.ModRevision}
+		} else {
+			v, err := s.decodeObjectMetaKV(kv)
+			if err != nil {
+				return err
+			}
+			meta = v
+		}
+		if r.Matches(meta.Key) {
+			result.add(meta)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]objstore.ObjectMeta, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		var meta objstore.ObjectMeta
-		if r.KeysOnly {
-			obj, err := s.decodeRangeKV(kv, true)
-			if err != nil {
-				return nil, err
-			}
-			meta = objstore.ObjectMeta{Key: obj.Key, Revision: obj.Revision}
-		} else {
-			meta, err = s.decodeObjectMetaKV(kv)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if r.Matches(meta.Key) {
-			out = append(out, meta)
-		}
-	}
-	objstore.SortObjectMeta(out)
-	if r.Limit > 0 && len(out) > r.Limit {
-		out = out[:r.Limit:r.Limit]
-	}
-	return out, nil
+	return result.sorted(), nil
 }
 
 func (s *Store) putObjectCore(
@@ -118,6 +101,8 @@ func (s *Store) putObjectCore(
 	token *objstore.FenceToken,
 	conflictErr func(context.Context, objstore.FenceToken) error,
 ) (objstore.Object, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := obj.Key.Validate(); err != nil {
 		return objstore.Object{}, err
 	}
@@ -205,6 +190,8 @@ func (s fencedStore) Create(ctx context.Context, obj objstore.Object) (objstore.
 }
 
 func (s *Store) deleteObjectCore(ctx context.Context, key objstore.Key, token *objstore.FenceToken) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := key.Validate(); err != nil {
 		return err
 	}
@@ -236,6 +223,8 @@ func (s *Store) deleteObjectCore(ctx context.Context, key objstore.Key, token *o
 }
 
 func (s *Store) deleteBatchCore(ctx context.Context, keys []objstore.Key, token *objstore.FenceToken) (int, error) {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	for _, key := range keys {
 		if err := key.Validate(); err != nil {
 			return 0, err
@@ -295,6 +284,8 @@ func (s *Store) deleteBatchCore(ctx context.Context, keys []objstore.Key, token 
 }
 
 func (s *Store) deleteIfRevisionCore(ctx context.Context, key objstore.Key, rev int64, token *objstore.FenceToken) error {
+	ctx, done := s.requestContext(ctx)
+	defer done()
 	if err := key.Validate(); err != nil {
 		return err
 	}

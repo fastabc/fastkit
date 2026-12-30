@@ -405,7 +405,8 @@ func TestProviderContractAndNilRuntime(t *testing.T) {
 	if err := nilRT.Shutdown(context.Background()); err != nil {
 		t.Fatalf("nil Runtime Shutdown = %v", err)
 	}
-	if err := nilRT.Shutdown(nil); err == nil {
+	var nilCtx context.Context
+	if err := nilRT.Shutdown(nilCtx); err == nil {
 		t.Fatal("nil Runtime Shutdown(nil) should error")
 	}
 

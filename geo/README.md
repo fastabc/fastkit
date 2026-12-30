@@ -14,6 +14,8 @@ Optional Go `1.26.0+` submodule unifying immutable IP geolocation/ASN (**MaxMind
 - **Minimal isolated dependencies**: depends only on `github.com/fastabc/fastkit` and zero-transitive-dep `github.com/gaissmai/bart`. The FastKit root module stays strictly Go `1.25.0` zero-dependency.
 - **Fail-closed updates & LKG retention**: default HTTP client uses `netx/ssrf` (max 5 validated redirects); license key files are read via `fsx.ReadProtectedFile`. Supports `ETag` / `If-Modified-Since` conditional GET (`304 Not Modified`), `ProbeURLSize` (HEAD / jsDelivr weak ETag hex length), O(1)-heap streaming `.dat` validation and atomic replacement, optional `FallbackToLite`, and raw / `.gz` / `.tar.gz` extraction bounded by `MaxBytes`.
 
+For a client address, `geo.LookupPublicRemote(raw, city, asn)` accepts one public IP or numeric IP:port, not proxy header lists. It returns location, ASN, and whether either matched. An absent ASN source falls back to the city database; an independently configured ASN source that misses does not. During conditional refresh, the validator, installed file, and active snapshot must agree. A normal 304 leaves the reload timestamp unchanged; reactivating a restored file advances it.
+
 ## Installation
 
 ```bash

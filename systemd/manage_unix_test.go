@@ -95,7 +95,7 @@ func TestInstallStatusUninstallLifecycle(t *testing.T) {
 	if err != nil || again != (UninstallResult{Path: path}) {
 		t.Fatalf("repeat: %+v %v", again, err)
 	}
-	wantCalls := []string{showSample, "enable " + path, "daemon-reload", showSample, "start sample.service", showSample, "status --no-pager sample.service", showSample, "stop sample.service", "disable sample.service", "daemon-reload"}
+	wantCalls := []string{showSample, "link " + path, "daemon-reload", showSample, "enable " + path, showSample, "start sample.service", showSample, "status --no-pager sample.service", showSample, "stop sample.service", showSample, "disable sample.service", "daemon-reload"}
 	if !slices.Equal(f.calls, wantCalls) {
 		t.Fatalf("calls=%v want=%v", f.calls, wantCalls)
 	}
@@ -103,8 +103,9 @@ func TestInstallStatusUninstallLifecycle(t *testing.T) {
 
 func TestWriteStatusErrors(t *testing.T) {
 	t.Parallel()
-	f := &fakeSystemctl{}
-	mgr := Manager{run: f.run}
+	dest := existingUnit(t)
+	f := &fakeSystemctl{fragment: dest}
+	mgr := Manager{UnitDir: filepath.Dir(dest), run: f.run}
 	for _, writers := range [][2]io.Writer{{brokenWriter{}, nil}, {nil, brokenWriter{}}} {
 		if err := mgr.WriteStatus(t.Context(), "sample", writers[0], writers[1]); !errors.Is(err, io.ErrClosedPipe) {
 			t.Fatal(err)
@@ -112,7 +113,7 @@ func TestWriteStatusErrors(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := mgr.WriteStatus(ctx, "sample", nil, nil); !errors.Is(err, context.Canceled) || len(f.calls) != 2 {
+	if err := mgr.WriteStatus(ctx, "sample", nil, nil); !errors.Is(err, context.Canceled) || len(f.calls) != 4 {
 		t.Fatalf("%v %v", err, f.calls)
 	}
 }
@@ -120,7 +121,7 @@ func TestWriteStatusErrors(t *testing.T) {
 func existingUnit(t *testing.T) string {
 	t.Helper()
 	dest := filepath.Join(t.TempDir(), "sample.service")
-	if err := os.WriteFile(dest, []byte("original"), 0o644); err != nil {
+	if err := os.WriteFile(dest, []byte(markManaged("original")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dest
@@ -128,7 +129,7 @@ func existingUnit(t *testing.T) string {
 
 func assertOriginal(t *testing.T, dest string) {
 	t.Helper()
-	if b, err := os.ReadFile(dest); err != nil || string(b) != "original" {
+	if b, err := os.ReadFile(dest); err != nil || string(b) != markManaged("original") {
 		t.Fatalf("unit changed: %q %v", b, err)
 	}
 }
@@ -272,11 +273,11 @@ func TestInstallCustomLinkAndPartialResult(t *testing.T) {
 			if op != "success" {
 				wantErr = errCommand
 			}
-			want := InstallResult{Path: dest, Written: true, Linked: op != "link" && op != "enable", Enabled: op == "daemon-reload", Reloaded: op == "start" || op == "success", Started: op == "success"}
+			want := InstallResult{Path: dest, Written: true, Linked: op != "link", Enabled: false, Reloaded: op == "enable" || op == "start" || op == "success", Started: op == "success"}
 			if got != want || !errors.Is(err, wantErr) {
 				t.Fatalf("got %+v, %v", got, err)
 			}
-			if b, err := os.ReadFile(dest); err != nil || string(b) != "updated" {
+			if b, err := os.ReadFile(dest); err != nil || string(b) != markManaged("updated") {
 				t.Fatalf("on disk = %q, %v", b, err)
 			}
 		})
@@ -291,15 +292,15 @@ func TestDefaultUnitActivation(t *testing.T) {
 		fail          string
 		want          []string
 	}{
-		{"write", false, false, "", []string{"daemon-reload"}},
-		{"enable", true, false, "", []string{"daemon-reload", "enable sample.service"}},
-		{"start", false, true, "", []string{"daemon-reload", "start sample.service"}},
-		{"both", true, true, "", []string{"daemon-reload", "enable sample.service", "start sample.service"}},
-		{"enable failure", true, true, "enable", []string{"daemon-reload", "enable sample.service"}},
-		{"start failure", true, true, "start", []string{"daemon-reload", "enable sample.service", "start sample.service"}},
+		{"write", false, false, "", []string{"daemon-reload", showSample}},
+		{"enable", true, false, "", []string{"daemon-reload", showSample, "enable sample.service"}},
+		{"start", false, true, "", []string{"daemon-reload", showSample, "start sample.service"}},
+		{"both", true, true, "", []string{"daemon-reload", showSample, "enable sample.service", showSample, "start sample.service"}},
+		{"enable failure", true, true, "enable", []string{"daemon-reload", showSample, "enable sample.service"}},
+		{"start failure", true, true, "start", []string{"daemon-reload", showSample, "enable sample.service", showSample, "start sample.service"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeSystemctl{fail: tc.fail}
+			f := &fakeSystemctl{fail: tc.fail, fragment: DefaultUnitDir + "/sample.service"}
 			mgr := Manager{run: f.run}
 			dest, err := mgr.unitPath("sample.service")
 			if err != nil || dest != DefaultUnitDir+"/sample.service" {

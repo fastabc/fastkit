@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fastabc/fastkit/observe/internal/nilcheck"
 )
 
 // Kind identifies a metric family.
@@ -29,9 +31,12 @@ type Bucket struct {
 
 // HistogramSnapshot omits the implicit +Inf bucket; its count is Count.
 type HistogramSnapshot struct {
-	Count   uint64
-	Sum     float64
-	Buckets []Bucket
+	// NonNegative declares that every observation is known to be non-negative.
+	// Set this only at a trusted source; a positive aggregate sum is not proof.
+	NonNegative bool
+	Count       uint64
+	Sum         float64
+	Buckets     []Bucket
 }
 
 // Sample describes one series. Value applies to counters and gauges; Histogram
@@ -47,8 +52,9 @@ type Sample struct {
 	StartTime  time.Time
 }
 
-// Source exposes caller-owned metric snapshots. No exporter is installed by
-// importing this package.
+// Source provides independent, bounded snapshots. Snapshot may be called
+// concurrently and must return promptly: collect external I/O in the host,
+// not in Snapshot. No exporter is installed by importing this package.
 type Source interface{ Snapshot() []Sample }
 
 // SourceFunc adapts a function into a Source. A nil function produces no samples.
@@ -67,11 +73,12 @@ type multiSource []Source
 // MultiSource combines multiple sources into a single Source, skipping nil and
 // typed-nil entries. Snapshot returns the concatenated samples; duplicate
 // series or conflicting family metadata across sources are rejected during
-// validation or exposition.
+// validation or exposition. An over-budget aggregate is represented by an
+// invalid snapshot: callers must validate before they trust custom sources.
 func MultiSource(sources ...Source) Source {
 	active := make(multiSource, 0, len(sources))
 	for _, src := range sources {
-		if !isNilValue(src) {
+		if !nilcheck.Missing(src) {
 			active = append(active, src)
 		}
 	}
@@ -83,8 +90,19 @@ func (m multiSource) Snapshot() []Sample {
 		return nil
 	}
 	var out []Sample
+	var total cost
 	for _, src := range m {
-		out = append(out, src.Snapshot()...)
+		next := src.Snapshot()
+		if len(next) > MaxSeries-len(out) {
+			return rejectedSnapshot()
+		}
+		for _, sample := range next {
+			c, err := Measure(sample)
+			if err != nil || !total.add(cost{int64(c.Points), int64(c.Bytes)}) {
+				return rejectedSnapshot()
+			}
+		}
+		out = append(out, next...)
 	}
 	return out
 }
@@ -92,7 +110,7 @@ func (m multiSource) Snapshot() []Sample {
 var (
 	errCounterValue   = errors.New("observe: counter increment must be finite and non-negative")
 	errGaugeValue     = errors.New("observe: gauge value must be finite")
-	errHistogramValue = errors.New("observe: histogram observation must be finite")
+	errHistogramValue = errors.New("observe: observation outside histogram measurement domain")
 	errOverflow       = errors.New("observe: metric update would overflow")
 )
 
@@ -168,17 +186,18 @@ func (g *Gauge) read(s *Sample) { s.Value = g.Value() }
 // Histogram records finite observations into fixed buckets. Do not copy it
 // after first use.
 type Histogram struct {
-	mu     sync.Mutex
-	bounds []float64 // immutable
-	bins   []uint64  // per-bin (not cumulative) counts
-	count  uint64
-	sum    float64
+	nonNegative bool
+	mu          sync.Mutex
+	bounds      []float64 // immutable
+	bins        []uint64  // per-bin (not cumulative) counts
+	count       uint64
+	sum         float64
 }
 
 // Observe records value. Errors (including count/sum overflow) do not alter
 // the histogram.
 func (h *Histogram) Observe(value float64) error {
-	if !finite(value) {
+	if !finite(value) || h.nonNegative && value < 0 {
 		return errHistogramValue
 	}
 	i := sort.SearchFloat64s(h.bounds, value)
@@ -206,5 +225,5 @@ func (h *Histogram) read(s *Sample) {
 	}
 	count, sum := h.count, h.sum
 	h.mu.Unlock()
-	s.Histogram = &HistogramSnapshot{Count: count, Sum: sum, Buckets: buckets}
+	s.Histogram = &HistogramSnapshot{NonNegative: h.nonNegative, Count: count, Sum: sum, Buckets: buckets}
 }

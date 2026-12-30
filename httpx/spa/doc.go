@@ -6,5 +6,7 @@
 // loopback-only development proxying.
 //
 // Application-specific shell contracts wrap this package without reimplementing
-// HTTP static transport.
+// HTTP static transport. Static assets negotiate gzip and identity using
+// Accept-Encoding (including wildcard and explicit exclusions); if neither
+// representation is acceptable, the handler returns 406 with no asset body.
 package spa

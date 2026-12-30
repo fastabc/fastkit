@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"time"
 
@@ -197,6 +198,28 @@ func (e *Engine) grantLease(ctx context.Context, ttl time.Duration, token *objst
 	}
 	if err := e.ensureReadyLocked(now); err != nil {
 		return 0, err
+	}
+	// Persistent stores reserve a block in the WAL before exposing any ID.
+	// On recovery Load skips the entire previous reservation, even when the
+	// store contained no bound objects. Legacy live IDs stay valid; new file
+	// IDs start above the old sequential namespace used by normal deployments.
+	if e.persist != nil && e.nextLeaseID >= e.leaseReservedThrough {
+		const firstEpoch int64 = 1 << 48
+		const block int64 = 1024
+		base := max(e.nextLeaseID, firstEpoch)
+		if base == math.MaxInt64 {
+			return 0, errors.New("objstore: lease ID exhausted")
+		}
+		end := base + min(block, math.MaxInt64-base)
+		if err := e.persistLocked(Mutation{Version: e.version, LeaseReservedThrough: end}); err != nil {
+			// An uncertain write never grants an ID. A later successful reservation
+			// must first make a range durable before it can hand out IDs.
+			return 0, err
+		}
+		e.nextLeaseID, e.leaseReservedThrough = base, end
+	}
+	if e.nextLeaseID == math.MaxInt64 {
+		return 0, errors.New("objstore: lease ID exhausted")
 	}
 	e.nextLeaseID++
 	id := objstore.LeaseID(e.nextLeaseID)

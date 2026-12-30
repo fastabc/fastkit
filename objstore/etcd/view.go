@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/fastabc/fastkit/objstore"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -12,6 +13,8 @@ import (
 func (s *Store) View(ctx context.Context, ranges []objstore.Range) (objstore.View, error) {
 	view := objstore.View{Objects: make(map[objstore.Range][]objstore.Object, len(ranges))}
 	if len(ranges) == 0 {
+		ctx, done := s.requestContext(ctx)
+		defer done()
 		resp, err := s.client.Get(ctx, s.objectsRoot(), clientv3.WithPrefix(), clientv3.WithLimit(1))
 		if err != nil {
 			return objstore.View{}, err
@@ -35,6 +38,10 @@ func (s *Store) View(ctx context.Context, ranges []objstore.Range) (objstore.Vie
 		}
 		groups[prefix] = append(groups[prefix], r)
 	}
+	out := make(map[objstore.Range]*top[objstore.Object], len(view.Objects))
+	for r := range view.Objects {
+		out[r] = newTop(r.Limit, func(v objstore.Object) objstore.Key { return v.Key })
+	}
 	for _, prefix := range prefixes {
 		keysOnly := true
 		for _, r := range groups[prefix] {
@@ -43,21 +50,10 @@ func (s *Store) View(ctx context.Context, ranges []objstore.Range) (objstore.Vie
 				break
 			}
 		}
-		opts := rangeOptions(keysOnly)
-		if view.Revision != 0 {
-			opts = append(opts, clientv3.WithRev(view.Revision))
-		}
-		resp, err := s.client.Get(ctx, prefix, opts...)
-		if err != nil {
-			return objstore.View{}, err
-		}
-		if view.Revision == 0 {
-			view.Revision = resp.Header.Revision
-		}
-		for _, kv := range resp.Kvs {
+		rev, err := s.scanRange(ctx, prefix, keysOnly, view.Revision, func(kv *mvccpb.KeyValue) error {
 			obj, err := s.decodeRangeKV(kv, keysOnly)
 			if err != nil {
-				return objstore.View{}, err
+				return err
 			}
 			assigned := false
 			for _, r := range groups[prefix] {
@@ -70,16 +66,18 @@ func (s *Store) View(ctx context.Context, ranges []objstore.Range) (objstore.Vie
 				} else if assigned {
 					owned = obj.Clone()
 				}
-				view.Objects[r] = append(view.Objects[r], owned)
+				out[r].add(owned)
 				assigned = true
 			}
+			return nil
+		})
+		if err != nil {
+			return objstore.View{}, err
 		}
+		view.Revision = rev
 	}
-	for r, objects := range view.Objects {
-		objstore.SortObjects(objects)
-		if r.Limit > 0 && len(objects) > r.Limit {
-			view.Objects[r] = objects[:r.Limit:r.Limit]
-		}
+	for r, x := range out {
+		view.Objects[r] = x.sorted()
 	}
 	return view, nil
 }
