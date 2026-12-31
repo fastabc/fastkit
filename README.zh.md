@@ -20,31 +20,31 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 - 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的五个可选子模块均需要 Go `1.26.0` 及以上。
 
 ```bash
-go get github.com/fastabc/fastkit
+go get github.com/fastabc/fastkit@v0.4.0
 ```
 
 可选内存探针（需 Go 1.26+，仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
 
 ```bash
-go get github.com/fastabc/fastkit/automem/sysprobe
+go get github.com/fastabc/fastkit/automem/sysprobe@v0.4.0
 ```
 
 可选统一 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）子模块（基于 `bart`，需 Go `1.26.0+`）：
 
 ```bash
-go get github.com/fastabc/fastkit/geo
+go get github.com/fastabc/fastkit/geo@v0.4.0
 ```
 
 可选的单机 bbolt 存储驱动需要 Go `1.26.0+`：
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/bbolt
+go get github.com/fastabc/fastkit/objstore/bbolt@v0.4.0
 ```
 
 可选 etcd v3 存储驱动子模块（需 Go `1.26.0+`，仅在多实例 HA 接入 etcd 时引入）：
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/etcd
+go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
 ```
 
 需要直接导出 OTLP/HTTP 指标与链路追踪时，使用独立 [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.zh.md)（Go `1.26.0+`）。该子模块在所需根版本可用后独立验收发布；仅需 Prometheus 抓取时使用 `observe/prom` 即可。
@@ -329,7 +329,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-本轮 [v0.4.0](CHANGELOG.md) 已发布全部六个 SDK 模块：根模块和五个可选模块 `geo`、`objstore/bbolt`、`objstore/etcd`、`automem/sysprobe`、`observe/otel`。五个可选模块均独立固定已发布根 v0.4.0。仅升级根模块不会安装或升级可选模块，请明确选择需要的模块标签。
+本轮 [v0.4.0](CHANGELOG.md#v040) 已发布全部六个 SDK 模块：根模块和五个可选模块 `geo`、`objstore/bbolt`、`objstore/etcd`、`automem/sysprobe`、`observe/otel`。五个可选模块均独立固定已发布根 v0.4.0。仅升级根模块不会安装或升级可选模块，请明确选择需要的模块标签。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

@@ -34,17 +34,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
         with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+          version: v0.2.0
+          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
       - name: Discover SDK Go floors
         id: inventory
         run: |
           set -euo pipefail
-          modules="$("$FASTRELEASE" modules --repo . --policy-path tools/release-policy.json)"
-          sdk_targets="$(jq -c '{include: [.modules[] | select(.role == "sdk") | {target:.dir,go:.go}]}' <<<"$modules")"
-          echo "sdk-targets=$sdk_targets" >> "$GITHUB_OUTPUT"
+          make -s module-matrix RELEASE_SHA="$(git rev-parse HEAD)" |
+            jq -ecr '"sdk-targets=" + ({include} | tojson)' >> "$GITHUB_OUTPUT"
 
   # check, plan, and status read the frozen commit and need no Go toolchain.
   release-gates:
@@ -56,10 +55,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
         with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+          version: v0.2.0
+          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
       - name: Run fastrelease check, selective/full plan, and status preview
         run: |
           set -euo pipefail
@@ -67,6 +66,7 @@ jobs:
           make fastrelease-plan FASTRELEASE_TARGET=.
           make fastrelease-plan
           make fastrelease-status
+          make release-imports release-docs release-notes RELEASE_SHA="$(git rev-parse HEAD)"
 
   native:
     name: native / ${{ matrix.os }} / go ${{ matrix.go }}
@@ -113,16 +113,27 @@ jobs:
           go test -race -count=1 ./...
           python3 -B tools/fk.py modules vet automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel
           python3 -B tools/fk.py modules test automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel
+      - name: Install pinned verifier for native PID1 evidence
+        if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
+        uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+        with:
+          version: v0.2.0
+          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
       - name: Validate generated service against native systemd PID1 (hosted Linux push only)
         if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
         run: |
           set -euo pipefail
-          bin="$(mktemp "$RUNNER_TEMP/fastkit-systemd-test.XXXXXXXX")"
-          trap 'rm -f -- "$bin"' EXIT
-          go test -c -o "$bin" ./systemd
-          sudo env -i PATH=/usr/bin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+          dir="$(mktemp -d "$RUNNER_TEMP/fastkit-systemd-test.XXXXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          go test -c -o "$dir/pid1-test" ./systemd
+          go tool test2json -p github.com/fastabc/fastkit/systemd \
+            sudo env -i PATH=/usr/bin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
-            FASTKIT_SYSTEMD_PID1_TEST=1 "$bin" -test.run '^TestHostedLinuxPID1Smoke$' -test.count=1 -test.timeout=3m
+            FASTKIT_SYSTEMD_PID1_TEST=1 "$dir/pid1-test" -test.v=test2json \
+            -test.run '^TestHostedLinuxPID1Smoke$' -test.count=1 -test.timeout=3m |
+            tee "$dir/results.json"
+          "$FASTRELEASE" assert-tests --repo . --ref "$(git rev-parse HEAD)" \
+            --policy-path tools/release-policy.json --profile systemd-pid1 --input "$dir/results.json"
       - name: Zero-allocation hot-path benchmark guard
         if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
         run: make bench-guard
@@ -148,7 +159,7 @@ jobs:
 
   # Qualify each SDK with its own tag baseline and exact Go floor.
   fastrelease:
-    name: fastrelease / ${{ matrix.target }} / go ${{ matrix.go }}
+    name: fastrelease / ${{ matrix.module }} / go ${{ matrix.go }}
     needs: modules
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -160,69 +171,48 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Discover release stage and target baseline
+      - name: Resolve exact module API baseline
         id: stage
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.module }}
         run: |
           set -euo pipefail
-          mode="$(python3 -B tools/release_guard.py ci-mode "$TARGET")"
           base="$(python3 -B tools/release_guard.py baseline "$TARGET")"
-          printf 'mode=%s\nbase=%s\n' "$mode" "$base" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27.5"
           cache-dependency-path: "**/go.sum"
-      - uses: fastabc/fastrelease@f96f3775e8d1ac0a8c199a7fa69a3c584f4d795a # v0.1.5
+      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
         with:
-          version: v0.1.5
-          sha256: 41e46e1afc6da48d8268c799a7996b141babe1128c1cd72bdd9941c9794aaf64
+          version: v0.2.0
+          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
       - name: Compare published API using the module's real tag
-        if: steps.stage.outputs.base != 'first'
         env:
-          API_TARGET: ${{ matrix.target }}
+          API_TARGET: ${{ matrix.module }}
           BASE: ${{ steps.stage.outputs.base }}
         run: make api-check API_VERSION=next-minor API_PREFETCH=1 GO="$(command -v go)"
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: "**/go.sum"
-      - name: Qualify zero-dependency root without external evidence
-        if: matrix.target == '.'
-        run: GOPROXY=off make fastrelease-candidate FASTRELEASE_TARGET=. GO="$(command -v go)"
-      - name: First OTel adapter, source-stage only (not a release candidate)
-        if: steps.stage.outputs.mode == 'source-before-root'
-        run: |
-          set -euo pipefail
-          python3 -B tools/fk.py modules vet observe/otel
-          python3 -B tools/fk.py modules test observe/otel
-      - name: Verify pinned optional dependencies on their exact floor
-        if: matrix.target != '.' && steps.stage.outputs.mode == 'pinned'
+      - name: Frozen root package and test closure (stdlib only)
+        if: matrix.module == '.'
+        run: make release-closure RELEASE_SHA="$(git rev-parse HEAD)" GO="$(command -v go)"
+      - name: Verify real pinned optional dependencies on their exact floor
+        if: matrix.module != '.'
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.module }}
           FASTKIT_ROOT_MODE: pinned
         run: |
           set -euo pipefail
           python3 -B tools/fk.py modules tidy-check "$TARGET"
           python3 -B tools/fk.py modules vet "$TARGET"
           python3 -B tools/fk.py modules test "$TARGET"
-      - name: Qualify the SDK using published dependencies and verified evidence
-        if: steps.stage.outputs.mode == 'pinned'
+      - name: Rehearse independent consumer against frozen source (not a release)
         env:
-          FASTRELEASE_TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          umask 077
-          evidence_dir="$(mktemp -d "$RUNNER_TEMP/fastrelease-sdk.XXXXXXXX")"
-          trap 'rm -rf -- "$evidence_dir"' EXIT
-          export FASTRELEASE_EVIDENCE="$evidence_dir/external.json"
-          go_bin="$(command -v go)"
-          report="$(make -s fastrelease-prefetch GO="$go_bin")"
-          printf '%s\n' "$report"
-          digest="$(jq -er '.evidence_sha256' <<<"$report")"
-          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s  %s\n' "$digest" "$FASTRELEASE_EVIDENCE" | sha256sum --check --status
-          GOPROXY=off make fastrelease-candidate FASTRELEASE_EVIDENCE_SHA256="$digest" GO="$go_bin"
+          FASTRELEASE_TARGET: ${{ matrix.module }}
+        run: make fastrelease-source RELEASE_SHA="$(git rev-parse HEAD)" GO="$(command -v go)"
 
   vulnerabilities:
     name: vulnerabilities

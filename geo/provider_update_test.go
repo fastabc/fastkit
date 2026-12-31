@@ -330,11 +330,18 @@ func TestUpdateRestoresActiveSnapshotOnValid304(t *testing.T) {
 	if changed, err := p.Reload(t.Context()); err != nil || !changed {
 		t.Fatal(changed, err)
 	}
-	old := p.Status()
+	intermediate := p.snap.Load()
 	addr := netip.MustParseAddr("203.0.113.1")
 	if p.LookupCountry(addr) != "FR" {
 		t.Fatal("wrong intermediate snapshot")
 	}
+	// Consecutive activations can have equal wall-clock timestamps, notably
+	// on Windows. Seed a known past time so we can verify LastReload is
+	// refreshed without requiring a clock tick or sleeping.
+	previousReload := time.Unix(1, 0).UTC()
+	p.stateMu.Lock()
+	p.lastReload = previousReload
+	p.stateMu.Unlock()
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -342,11 +349,15 @@ func TestUpdateRestoresActiveSnapshotOnValid304(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := p.UpdateNow(t.Context())
-	if err != nil || !res.NotModified || hits != 2 || p.LookupCountry(addr) != "US" || !p.Status().LastReload.After(old.LastReload) {
-		t.Fatalf("restore: %+v %v, hits=%d active=%s", res, err, hits, p.LookupCountry(addr))
-	}
+	restored := p.snap.Load()
 	activated := p.Status().LastReload
-	if res, err = p.UpdateNow(t.Context()); err != nil || !res.NotModified || !p.Status().LastReload.Equal(activated) {
+	if err != nil || !res.NotModified || hits != 2 || p.LookupCountry(addr) != "US" ||
+		restored == intermediate || !activated.After(previousReload) {
+		t.Fatalf("restore: %+v %v, hits=%d active=%s, same snapshot=%t, last reload=%v",
+			res, err, hits, p.LookupCountry(addr), restored == intermediate, activated)
+	}
+	if res, err = p.UpdateNow(t.Context()); err != nil || !res.NotModified ||
+		hits != 3 || p.snap.Load() != restored || !p.Status().LastReload.Equal(activated) {
 		t.Fatal("ordinary 304 reloaded", res, err)
 	}
 }

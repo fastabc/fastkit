@@ -40,10 +40,13 @@ target with its exact Go floor and the intended candidate version as described b
 | `make tools-check` | Compile Python tools in memory, syntax-check `tools/*.sh`, and run `actionlint` |
 | `make check` | Run `fmt-check`, `deps-check`, `purity-check`, `docs-check`, `tidy-check`, and `test-tools` |
 | `make vulnerabilities` | Scan every module independently with pinned `govulncheck` |
-| `make module-matrix` | Print module inventory and declared Go floors via `fastrelease modules` |
-| `make fastrelease-check` | Read-only manifest check (`RELEASE_CHECK=1` for strict, `PUBLISHED=1` for local tags) |
+| `make module-matrix` | Print the frozen GitHub SDK matrix and declared Go floors via `fastrelease modules` |
+| `make fastrelease-check` | Read-only manifest check (`RELEASE_CHECK=1` for strict staged mode, `PUBLISHED=1` for local tags) |
 | `make fastrelease-plan` / `make fastrelease-status` | Preview staged release batches and tag/commit status via `fastrelease` |
-| `make fastrelease-prefetch` / `make fastrelease-candidate` | Warm external caches (with optional authenticated evidence) and run offline SDK candidate checks |
+| `make fastrelease-source` | Frozen-source independent consumer rehearsal; never publication evidence |
+| `make fastrelease-staged` / `make release-tidy` | Explicit-version staged SDK consumer / frozen dependency hygiene against real predecessor tags |
+| `make release-imports` / `make release-closure` | All-build-tag test/production internal-import boundaries / frozen root Linux package and module allowlists |
+| `make release-docs` / `make release-notes` | Validate frozen links and version references / extract the exact changelog section |
 | `make fastrelease-verify` | Verify published tags via public Go proxy, SumDB, and direct Git provenance |
 | `make api-check` | Release compatibility gate with an explicit published base. Local default `BASE=none` skips it |
 | `make release-check` | Frozen per-target gate: SHA, explicit API baseline, strict manifest check and independent consumer |
@@ -95,31 +98,29 @@ FastKit uses **staged** releases (root SDK first, optional submodules
 independently after the root tag is reachable); it does **not** set `same_commit`
 or use `prepare-checksums`, and has no tag-triggered binary release workflow.
 
-GitHub Actions installs verified `fastrelease v0.1.5` via its commit-pinned
-composite action with an independently pinned Linux `amd64` archive SHA-256:
+GitHub Actions pins the FastRelease v0.2.0 action commit and Linux amd64 archive digest.
+Each SDK row comes from the frozen official matrix. All six SDKs already have
+published v0.4.0 baselines (including OTel); missing module tags fail closed.
+The daily CI uses `qualify --source-mode --version auto` and separately tests
+real pinned dependencies. This is not the formal staged gate. For a new
+named release, `make release-check` requires a clean exact SHA, explicit module,
+unused version and real module API base. It invokes the staged tidy and
+independent consumer checks with authenticated upstream tags. Historical tags
+are validated through published mode without a candidate ref.
 
-- **module discovery**: enumerate each committed SDK and its exact `go.mod` floor.
-- **toolchain-free gates**: check manifests, plans and status without publishing.
-- **per-SDK jobs**: compare the last real stable module tag with the current SHA
-  using FastRelease API check and the project toolchain (synthetic next minor).
-  Then prefetch authenticated evidence for this SDK and run its independent
-  consumer offline on its own Go floor. Root also runs with no external
-  evidence. Only the reviewed, first `observe/otel` adapter at the root stage
-  gets a source-only floor job. The adapter stage requires actual pinned sums
-  and consumer success, never a fallback on a failed download.
+The only approved cross-module internal import is from `observe/otel` to
+`github.com/fastabc/fastkit/observe/internal/nilcheck`. Its four current
+call sites are the imports in `observe/otel/{config,metrics,propagation,provider}.go`.
+The root registry, Prometheus and OTel intentionally share typed-nil handling.
+The exception does not allow other importers or other private packages.
 
-`make api-check` remains a diagnostic; its default `BASE=none` prints
-**skipped**. `make release-check` cannot skip a historical comparison. Fetch
-full tags, confirm their remote identities and select exactly one SDK in a
-clean checkout. A first adapter needs explicit `BASE=first` and no existing
-module tags. A strict check always verifies manifests and independent consumers.
-See the release guide for using real optional dependencies.
-
-```sh
-make api-check BASE=v0.3.7 API_VERSION=v0.4.0 API_TARGET=. API_PREFETCH=1
-make release-check RELEASE_SHA="$(git rev-parse HEAD)" BASE=v0.3.7 \
-  FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 GO="$GO125" API_GO="$PROJECT_GO"
-```
+Keep `make docs-check` locally to catch broken links in uncommitted and
+untracked documents; the separate `release-docs` and `release-notes` use
+only frozen files. Host-native import graph/race tests and compile-only
+cross-platform checks supplement the frozen Linux root closure. FastKit
+has no CLI assets, so no binary artifact policy applies. On trusted hosted Linux
+push CI, `assert-tests` checks uncached run/pass for the real systemd PID1 smoke
+and its default, custom and adopt cases; a skipped case does not qualify.
 
 A breaking change fails the patch gate. FastRelease reads committed source.
 Run source tests and check the published pins separately. The benchmark

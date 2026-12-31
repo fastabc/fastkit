@@ -82,5 +82,77 @@
       ".",
       "observe/otel"
     ]
+  },
+  "docs": {
+    "include": [
+      "."
+    ],
+    "exclude": {
+      "docs/archive/": "Immutable historical documents",
+      "docs/plans/archive/": "Immutable historical proposals"
+    },
+    "changelog": "CHANGELOG.md",
+    "github": "https://github.com/fastabc/fastkit",
+    "version_refs": [
+      {
+        "path": "README.md",
+        "modules": [
+          "github.com/fastabc/fastkit",
+          "github.com/fastabc/fastkit/automem/sysprobe",
+          "github.com/fastabc/fastkit/geo",
+          "github.com/fastabc/fastkit/objstore/bbolt",
+          "github.com/fastabc/fastkit/objstore/etcd",
+          "github.com/fastabc/fastkit/observe/otel"
+        ],
+        "changelog_link": true
+      },
+      {
+        "path": "README.zh.md",
+        "modules": [
+          "github.com/fastabc/fastkit",
+          "github.com/fastabc/fastkit/automem/sysprobe",
+          "github.com/fastabc/fastkit/geo",
+          "github.com/fastabc/fastkit/objstore/bbolt",
+          "github.com/fastabc/fastkit/objstore/etcd",
+          "github.com/fastabc/fastkit/observe/otel"
+        ],
+        "changelog_link": true
+      }
+    ]
+  },
+  "quality": {
+    "profiles": {
+      "root": {
+        "module": ".",
+        "packages": [
+          "./..."
+        ],
+        "goos": "linux",
+        "goarch": "amd64",
+        "cgo": false,
+        "tests": true,
+        "allow_package_prefixes": [
+          "github.com/fastabc/fastkit"
+        ],
+        "allow_modules": [
+          "github.com/fastabc/fastkit"
+        ]
+      }
+    },
+    "required_tests": {
+      "systemd-pid1": [
+        "github.com/fastabc/fastkit/systemd:TestHostedLinuxPID1Smoke",
+        "github.com/fastabc/fastkit/systemd:TestHostedLinuxPID1Smoke/default",
+        "github.com/fastabc/fastkit/systemd:TestHostedLinuxPID1Smoke/custom",
+        "github.com/fastabc/fastkit/systemd:TestHostedLinuxPID1Smoke/adopt"
+      ]
+    },
+    "internal_import_exceptions": [
+      {
+        "from": "observe/otel",
+        "package": "github.com/fastabc/fastkit/observe/internal/nilcheck",
+        "reason": "The independently published OTel adapter is inside the observe package tree and shares typed-nil detection with the root registry and Prometheus adapter; keep the helper private instead of duplicating it or exporting an SDK API."
+      }
+    ]
   }
 }

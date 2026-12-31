@@ -335,12 +335,14 @@ class CommandsTest(RepoFixture):
                 FASTRELEASE_TARGET=".",
             )
         )
-        self.assertIn("--strict", strict)
+        self.assertIn("--staged", strict)
+        self.assertIn("--ref", strict)
         self.assertEqual(strict[strict.index("--version") + 1], "v0.2.1")
         self.assertEqual(strict[strict.index("--target") + 1], ".")
 
-        pub = json.loads(self.invoke("make", "-s", "fastrelease-check", PUBLISHED="1", VERSION="v0.2.0"))
+        pub = json.loads(self.invoke("make", "-s", "fastrelease-check", PUBLISHED="1", VERSION="v0.2.0", RELEASE_SHA="must-not-be-used"))
         self.assertIn("--published", pub)
+        self.assertNotIn("--ref", pub)
         self.assertEqual(pub[pub.index("--version") + 1], "v0.2.0")
 
         plan_all = json.loads(self.invoke("make", "-s", "fastrelease-plan"))
@@ -355,44 +357,30 @@ class CommandsTest(RepoFixture):
         self.assertEqual(status[0], "status")
         self.assertEqual(status[status.index("--target") + 1], ".")
 
-        evidence = str(self.tmp / "external checksums.json")
-        digest = "a" * 64
-        for action in ("prefetch", "candidate"):
-            args = json.loads(
-                self.invoke(
-                    "make",
-                    "-s",
-                    "fastrelease-" + action,
-                    FASTRELEASE_VERSION="v0.2.1-candidate.0",
-                    FASTRELEASE_TARGET="match-go",
-                    FASTRELEASE_EVIDENCE=evidence,
-                    FASTRELEASE_EVIDENCE_SHA256=digest,
-                )
-            )
-            self.assertEqual(args[0], action)
-            self.assertEqual(args[args.index("--version") + 1], "v0.2.1-candidate.0")
+        self.assertEqual(mat[mat.index("--format") + 1], "github-matrix")
+        self.assertEqual(mat[mat.index("--role") + 1], "sdk")
+        for name, verb, flag in [
+            ("fastrelease-source", "qualify", "--source-mode"),
+            ("fastrelease-staged", "qualify", "--staged"),
+            ("release-tidy", "tidy", "--staged"),
+        ]:
+            args = json.loads(self.invoke("make", "-s", name, RELEASE_SHA="b" * 40,
+                                         FASTRELEASE_TARGET="match-go", FASTRELEASE_VERSION="v9.2.1"))
+            self.assertEqual(args[0], verb)
+            self.assertIn(flag, args)
+            self.assertIn("--network", args)
             self.assertIn("--match-go", args)
             self.assertNotIn("--target", args)
-            if action == "prefetch":
-                self.assertIn("--network", args)
-                self.assertEqual(args[args.index("--evidence-out") + 1], evidence)
-            else:
-                self.assertNotIn("--network", args)
-                self.assertIn("--trust-fixtures", args)
-                self.assertEqual(args[args.index("--evidence") + 1], evidence)
-                self.assertEqual(args[args.index("--evidence-sha256") + 1], digest)
+            self.assertNotIn("--published", args)
+            self.assertEqual(args[args.index("--ref") + 1], "b" * 40)
+            self.assertEqual(args[args.index("--version") + 1], "auto" if flag == "--source-mode" else "v9.2.1")
+            self.assertIn("--trust-source" if verb == "tidy" else "--trust-fixtures", args)
 
-        cand_default = json.loads(self.invoke("make", "-s", "fastrelease-candidate"))
-        self.assertEqual(cand_default[cand_default.index("--target") + 1], "all")
-        self.assertNotIn("--match-go", cand_default)
-
-        verify_ver = json.loads(
-            self.invoke("make", "-s", "fastrelease-verify", VERSION="v0.2.0", FASTRELEASE_TARGET=".")
-        )
-        self.assertEqual(verify_ver[0], "verify")
+        verify_ver = json.loads(self.invoke("make", "-s", "fastrelease-verify", VERSION="v0.2.0",
+                                            FASTRELEASE_TARGET=".", RELEASE_SHA="ignored"))
+        self.assertEqual(verify_ver[0], "qualify")
         self.assertIn("--published", verify_ver)
-        self.assertIn("--network", verify_ver)
-        self.assertEqual(verify_ver[verify_ver.index("--version") + 1], "v0.2.0")
+        self.assertNotIn("--ref", verify_ver)
         self.assertEqual(verify_ver[verify_ver.index("--target") + 1], ".")
 
         verify_tag = json.loads(
@@ -436,7 +424,7 @@ class CommandsTest(RepoFixture):
         fr = self.stub(self.bin / "fastrelease", """
             args = sys.argv[1:]
             assert args[args.index("--ref") + 1] == os.environ["RELEASE_SHA"], args
-            if args[0] == "candidate":
+            if args[0] == "qualify":
                 if os.environ["DRIFT"] == "head":
                     subprocess.run(["git", "commit", "--allow-empty", "-qm", "changed concurrently"], check=True)
                 if os.environ["DRIFT"] == "worktree":
@@ -449,24 +437,14 @@ class CommandsTest(RepoFixture):
         (self.repo / "untracked.txt").unlink()
         self.assertIn("full frozen HEAD", self.invoke("make", "-s", "release-check", DRIFT="head", code=2, **env))
 
-    def test_first_adapter_source_stage_is_not_a_candidate(self):
-        self.write("observe/otel/go.mod", f"module {MODULE}/observe/otel\n\ngo 1.26.0\nrequire {MODULE} v0.4.0\n")
+    def test_every_existing_adapter_requires_its_own_real_baseline(self):
         self.git("add", ".")
-        self.git("commit", "-qm", "root candidate")
-        self.git("tag", "v0.3.7")
-        args = [sys.executable, "-B", "tools/release_guard.py"]
-        self.assertEqual(self.invoke(*args, "baseline", "observe/otel").strip(), "first")
-        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "source-before-root")
-        self.assertIn("before the root", self.invoke(*args, "qualify", "observe/otel", "--sha", self.git("rev-parse", "HEAD"),
-                                                      "--base", "first", "--version", "v0.4.0", code=1))
+        self.git("commit", "-qm", "fixture")
         self.git("tag", "v0.4.0")
-        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "source-before-root")
-        self.git("commit", "--allow-empty", "-qm", "adapter candidate")
-        self.assertEqual(self.invoke(*args, "ci-mode", "observe/otel").strip(), "pinned")
-        self.assertIn("base=first", self.invoke(*args, "qualify", "observe/otel", "--sha", self.git("rev-parse", "HEAD"),
-                                                "--base", "first", "--version", "v0.4.0"))
+        args = [sys.executable, "-B", "tools/release_guard.py", "baseline", "observe/otel"]
+        self.assertIn("no stable module tag", self.invoke(*args, code=1))
         self.git("tag", "observe/otel/v0.4.0")
-        self.assertEqual(self.invoke(*args, "baseline", "observe/otel").strip(), "v0.4.0")
+        self.assertEqual(self.invoke(*args).strip(), "v0.4.0")
 
     def test_api_check_fastrelease_flags(self):
         tool = self.stub(self.bin / "fastrelease", "import json\nprint(json.dumps(sys.argv[1:]))")

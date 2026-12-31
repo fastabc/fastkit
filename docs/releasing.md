@@ -12,70 +12,68 @@ there and run `git verify-commit "$RELEASE_SHA"` using your trusted SSH signers.
 Use an isolated, unmodified checkout. FastRelease archive checks receive the
 full frozen SHA; the gate rechecks clean HEAD after all source tests and fixtures.
 Recheck remote tag absence before pushing a tag; never force an existing tag.
-Set `GO125`, `GO126` and `PROJECT_GO` to the exact minimum and project-toolchain
-executables; FastRelease v0.1.5 and the repository's tools are required.
+FastRelease **v0.2.0** is the trusted checker. CI pins the upstream action
+commit and Linux archive SHA-256. Use verified tool binaries locally; set
+`GO125`, `GO126` and `PROJECT_GO` to the respective Go executables.
 
-## Stage A: root SDK
+## Routine CI: source and pinned tests
 
-For v0.4.0, the root is standard-library only (Go 1.25.0). The five optional
-SDKs remain Go 1.26.0. The prior stable version is v0.3.7 for the root, Geo,
-bbolt, etcd and sysprobe. The new `observe/otel` adapter has no v0.3.7 API.
-Before freezing the root, migrate the actual host entry points using isolated
-source bindings and test them, including the real UI shell; these are not
-published dependency checks. Keep existing published dependency sums intact.
-Do not create an OTel root checksum until the actual root is consumable.
+The six SDKs have independent published v0.4.0 tags. The root has zero external
+requirements and a Go 1.25.0 floor. All five optional SDKs require Go 1.26.0.
+CI discovers each target from frozen source (`make module-matrix`); a
+`fastrelease-source` pass tests its external fixture using a synthetic version.
+It does not prove tag absence, release readiness or published consumption.
+Adapters also run native tests against the actual root pinned in their manifests;
+source tests against a temporary root binding remain separate. Native race,
+platform, dependency-closure, API and project-specific checks still apply.
+
+## Formal candidate: root first, adapters after publication
+
+Choose the next authorized, unused version and a single target. Finalize both
+READMEs, the changelog, installation examples and the six-module cohort before
+freezing a candidate. CI checks the current changelog section, links and install
+versions; set `FASTRELEASE_DOCS_VERSION` for the new intended version. Use the
+real latest stable tag of **that module** as its API base (v0.4.0 today).
+Never republish the examples' baseline. For a new SDK missing its first tag,
+review onboarding explicitly; current SDKs may not skip API checks.
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local
-unset FASTKIT_ETCD_ENDPOINTS
+export FASTRELEASE_VERSION="${VERSION:?set the new authorized version}"
+export RELEASE_SHA="$(git rev-parse HEAD)" FASTRELEASE_TARGET=.
 make test-root GO="$GO125"
-make test-submodules GO="$GO126"                 # includes source-bound OTel
+make test-submodules GO="$GO126"   # source-bound optional modules
 make check tools-check check-platforms lint bench-guard vulnerabilities GO="$PROJECT_GO"
-export RELEASE_SHA="$(git rev-parse HEAD)" FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0
-make fastrelease-plan fastrelease-status
-# API is checked against the real base. API_PREFETCH is for a cold dependency cache.
-make release-check BASE=v0.3.7 GO="$GO125" API_GO="$PROJECT_GO" API_PREFETCH=1
+make release-check BASE=v0.4.0 GO="$GO125" API_GO="$PROJECT_GO" API_PREFETCH=1
 ```
 
-Wait for required native CI on exactly this SHA; distinguish compile-only
-platforms from native tests. Authorize and push only the signed root tag at the
-verified SHA. Verify its peeled commit, public Go proxy/checksum database and
-direct origin with a fresh consumer, then `make fastrelease-verify GO="$GO125"
-FASTRELEASE_TARGET=. VERSION=v0.4.0`. Never rewrite a published tag or disable
-checksum verification. For fully offline API checks, authenticate and warm the
-dependencies and use a preinstalled pinned `FASTRELEASE_APIDIFF` binary.
-
-## Stage B: changed optional SDKs
-
-Once the root is published and verified, pin each changed module to its real
-root version and obtain both real checksums in its own `go.sum`. Freeze another
-signed SHA and verify CI. Publish and verify only authorized modules. The v0.4.0 cohort includes bbolt and sysprobe as an explicitly authorized final dependency-pin stage.
-First-release OTel uses `BASE=first`; historical modules use their real last
-stable module tag (for example Geo uses `BASE=v0.3.7`). First release is not
-an API-compatibility pass. Before the root is available OTel has source-only
-floor vet/race evidence: the independent adapter release gate cannot pass.
+Wait for the required CI for that exact SHA. Only on authorization, sign/tag the
+root, then verify its actual published archive, Go checksums and origin. Pin each
+chosen adapter to the real published root version and both real sums; freeze
+a new signed adapter candidate. For example:
 
 ```sh
-set -eu
-export FASTKIT_ROOT_MODE=pinned FASTRELEASE_VERSION=v0.4.0
+export FASTKIT_ROOT_MODE=pinned FASTRELEASE_TARGET=geo
 export RELEASE_SHA="$(git rev-parse HEAD)"
-make test-submodules GO="$GO126"
-# Choose a single authorized target per run; e.g. geo, objstore/etcd, observe/otel.
-export FASTRELEASE_TARGET=geo BASE=v0.3.7
-dir="$(mktemp -d)"
-export FASTRELEASE_EVIDENCE="$dir/evidence.json"
-make -s fastrelease-prefetch GO="$GO126" > "$dir/receipt.json"
-FASTRELEASE_EVIDENCE_SHA256="$(jq -er .evidence_sha256 "$dir/receipt.json")"
-export FASTRELEASE_EVIDENCE_SHA256
-make release-check GO="$GO126" API_GO="$PROJECT_GO" API_PREFETCH=1
+make release-check BASE=v0.4.0 GO="$GO126" API_GO="$PROJECT_GO" API_PREFETCH=1
 ```
 
-Keep network prefetch and offline candidate qualification separate; FastRelease
-requires an authenticated evidence digest and uses trusted fixtures. Each
-module tag points to the exact accepted candidate. After publication unset
-candidate evidence (stages have distinct commits), verify the actual module:
-`make fastrelease-verify GO="$GO126" FASTRELEASE_TAG="$FASTRELEASE_TARGET/v0.4.0"`.
-Record exact SHA, CI, tag, sums, and public consumer result per module.
-Create the authorized root GitHub Release titled **v0.4.0**, with only verified
-SDKs in its notes. Do not release consumers. See the changelog for historical
-cohorts; v0.3.7's five immutable SDK tags remain unchanged.
+The guarded target enforces identity, API, exact floor, native pinned tests,
+frozen documentation/import checks, staged tidy and `qualify --staged` including
+an independent consumer. FastRelease authenticates its own temporary evidence.
+Published predecessors come from actual tags, never the current root tree.
+No `same_commit` or checksum writeback. Never change a signed upstream tag.
+
+## Published verification
+
+Only after the selected SDK has its real immutable tag:
+
+```sh
+make fastrelease-verify FASTRELEASE_TARGET=geo VERSION="$FASTRELEASE_VERSION" GO="$GO126"
+make release-notes RELEASE_SHA="$RELEASE_SHA" FASTRELEASE_DOCS_VERSION="$FASTRELEASE_VERSION"
+```
+
+Published mode resolves the selected tags rather than HEAD. Record each SHA,
+CI, Go Sum/GoModSum and actual consumer result. An authorized root GitHub
+Release uses the bare version as its title; list only verified SDKs. No CLI,
+binary assets, or downstream release is part of this process.

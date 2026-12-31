@@ -20,31 +20,31 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 - Root SDK: Go `1.25.0` or newer. The five optional modules in this source tree require Go `1.26.0` or newer.
 
 ```bash
-go get github.com/fastabc/fastkit
+go get github.com/fastabc/fastkit@v0.4.0
 ```
 
 Optional cross-platform memory probe submodule (Go 1.26+, needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
 
 ```bash
-go get github.com/fastabc/fastkit/automem/sysprobe
+go get github.com/fastabc/fastkit/automem/sysprobe@v0.4.0
 ```
 
 Optional unified GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) submodule with `bart` (Go `1.26.0+`):
 
 ```bash
-go get github.com/fastabc/fastkit/geo
+go get github.com/fastabc/fastkit/geo@v0.4.0
 ```
 
 Optional embedded bbolt backend for single-node storage (Go `1.26.0+`):
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/bbolt
+go get github.com/fastabc/fastkit/objstore/bbolt@v0.4.0
 ```
 
 Optional etcd v3 `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for multi-node HA etcd storage):
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/etcd
+go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
 ```
 
 For direct OTLP/HTTP metrics and trace export, use the optional [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.md) module (Go `1.26.0+`). The optional module is released independently after its required root version is available. The root `observe/prom` adapter is sufficient for Prometheus scraping.
@@ -328,7 +328,7 @@ make check-platforms
 make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-The [v0.4.0 release](CHANGELOG.md) includes all six SDK modules: the root and five optional modules `geo`, `objstore/bbolt`, `objstore/etcd`, `automem/sysprobe`, and `observe/otel`. Each optional module independently pins the published root v0.4.0. Upgrading only the root does not install or upgrade optional modules; select the desired module tags explicitly.
+The [v0.4.0 release](CHANGELOG.md#v040) includes all six SDK modules: the root and five optional modules `geo`, `objstore/bbolt`, `objstore/etcd`, `automem/sysprobe`, and `observe/otel`. Each optional module independently pins the published root v0.4.0. Upgrading only the root does not install or upgrade optional modules; select the desired module tags explicitly.
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 
