@@ -1,7 +1,9 @@
 package geo
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -224,5 +226,67 @@ func TestGeoSiteUnsupportedRegex(t *testing.T) {
 	err = StreamGeoSiteFile(path, nil, func(_ string, _ uint8, v []byte) { streamed = append(streamed, string(v)) })
 	if err != nil || !slices.Equal(streamed, []string{rules[0].value, rules[1].value, rules[2].value, rules[3].value}) {
 		t.Fatalf("raw stream = %v, %v", streamed, err)
+	}
+}
+
+func TestStreamSkipBounds(t *testing.T) {
+	wanted := map[string]struct{}{"keep": {}}
+	first := buildTestGeoSiteDat(map[string][]testSiteDomain{"KEEP": {{DomainTypeFull, "first.test"}}})
+	skip := appendProtoBytes(nil, 1, []byte("skip"))
+	skip = appendProtoBytes(skip, 3, make([]byte, 40<<10))
+	raw := appendProtoBytes(first, 1, skip)
+	t.Run("truncate during callback", func(t *testing.T) {
+		path := writeDat(t, raw)
+		err := StreamGeoSiteFile(path, wanted, func(_ string, _ uint8, _ []byte) {
+			if err := os.Truncate(path, int64(len(raw)-1)); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated tail: %v", err)
+		}
+	})
+	t.Run("truncated before read", func(t *testing.T) {
+		for _, blob := range [][]byte{raw[:len(raw)-1], {0x1a, 2, 1}, {0x1d, 1}, {0x19, 1}} {
+			err := StreamGeoSiteFile(writeDat(t, blob), wanted, nil)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, errDatCorrupt) {
+				t.Fatalf("truncated span: %v", err)
+			}
+		}
+	})
+	t.Run("skip without materializing", func(t *testing.T) {
+		path := writeDat(t, nil)
+		f, err := os.OpenFile(path, os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		n := uint64(maxDatEntryBytes) + 1
+		head := binary.AppendUvarint([]byte{0x0a}, n)
+		start := len(head)
+		head = appendProtoBytes(head, 1, []byte("skip"))
+		head = binary.AppendUvarint(append(head, 0x1a), n-uint64(len(head)-start)-5)
+		if _, err := f.Write(head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(first, int64(start)+int64(n)); err != nil {
+			t.Fatal(err)
+		}
+		db, err := LoadSiteFile(path, "keep")
+		if err != nil || !db.Match("first.test", "keep") {
+			t.Fatalf("following entry missing: %v", err)
+		}
+		if _, err := LoadSiteFile(path, "skip"); !errors.Is(err, errDatCorrupt) {
+			t.Fatalf("materialized oversized entry: %v", err)
+		}
+	})
+}
+
+func TestStreamSiteValues(t *testing.T) {
+	raw := buildTestGeoSiteDat(map[string][]testSiteDomain{"CN": {{DomainTypeFull, "  First.Test\t"}, {DomainTypePlain, "  "}}})
+	var values []string
+	err := StreamGeoSiteFile(writeDat(t, raw), map[string]struct{}{"cn": {}}, func(tag string, _ uint8, v []byte) { values = append(values, tag+"/"+string(v)) })
+	if err != nil || !slices.Equal(values, []string{"CN/First.Test"}) {
+		t.Fatalf("got %v, %v", values, err)
 	}
 }

@@ -141,7 +141,7 @@ func decodeObjectRecord(k objstore.Key, raw []byte) (objstore.Object, error) {
 		return objstore.Object{}, errCorruptRecord
 	}
 	metaLen := int(binary.BigEndian.Uint32(raw[:4]))
-	if metaLen < 0 || 4+metaLen > len(raw) {
+	if metaLen < 0 || metaLen > len(raw)-4 {
 		return objstore.Object{}, errCorruptRecord
 	}
 	meta, err := decodeMeta(k, raw[4:4+metaLen])

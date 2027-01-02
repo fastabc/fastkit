@@ -213,7 +213,7 @@ func TestWALRecoveryTruncatesTornTailAndFailsClosedOnCorruption(t *testing.T) {
 		var failFile, failDir atomic.Bool
 		l, err := Open(dir, Options{
 			SyncFile: func(f *os.File) error {
-				if failFile.Load() {
+				if failFile.Swap(false) {
 					return errors.New("injected file sync error")
 				}
 				return f.Sync()
@@ -248,6 +248,32 @@ func TestWALRecoveryTruncatesTornTailAndFailsClosedOnCorruption(t *testing.T) {
 		if seq, err := l.Append(ctx, []byte("after-recover"), 1, 1); err != nil || seq != 2 {
 			t.Fatalf("subsequent Append = (%d, %v)", seq, err)
 		}
+
+		// SyncFile failure rolls back cleanly without corrupting subsequent writes.
+		seqBefore := l.LastSeq()
+		failFile.Store(true)
+		if _, err := l.Append(ctx, []byte("will-rollback"), 1, 1); err == nil || errors.Is(err, ErrCommitUncertain) {
+			t.Fatalf("SyncFile rollback err = %v, want non-uncertain error", err)
+		}
+		failFile.Store(false)
+		if l.LastSeq() != seqBefore {
+			t.Fatalf("LastSeq advanced on rollback: got %d, want %d", l.LastSeq(), seqBefore)
+		}
+		seqNext, err := l.Append(ctx, []byte("after-rollback"), 1, 1)
+		if err != nil || seqNext != seqBefore+1 {
+			t.Fatalf("Append after rollback = (%d, %v), want %d", seqNext, err, seqBefore+1)
+		}
+
+		// SyncDir failure when creating a new rotated segment escalates to ErrCommitUncertain.
+		if err := l.Rotate(); err != nil {
+			t.Fatal(err)
+		}
+		failDir.Store(true)
+		if _, err := l.Append(ctx, []byte("dir-fail"), 1, 1); !errors.Is(err, ErrCommitUncertain) {
+			t.Fatalf("SyncDir failure err = %v, want ErrCommitUncertain", err)
+		}
+		failDir.Store(false)
+
 	})
 }
 

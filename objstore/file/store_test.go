@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/objstore"
@@ -30,18 +32,26 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "state")
 
-	var failFile, failDir atomic.Bool
+	var failFile atomic.Bool
+	injected := errors.New("injected WAL file sync failure")
+	backgroundCheckpoint := make(chan struct{}, 1)
 	s, err := file.Open(dir, file.Options{
 		CompactOps: 4,
 		SyncFile: func(f *os.File) error {
-			if failFile.Load() {
-				return errors.New("injected sync file failure")
+			name := filepath.Base(f.Name())
+			// Compaction can sync a snapshot concurrently with the WAL write.
+			// Only the intended WAL sync may consume the one-shot failure.
+			if strings.HasSuffix(name, ".wal") && failFile.Swap(false) {
+				return injected
 			}
-			return f.Sync()
-		},
-		SyncDir: func(d string) error {
-			if failDir.Load() {
-				return errors.New("injected sync dir failure")
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			if strings.HasPrefix(name, ".snapshot.fks.tmp-") {
+				select {
+				case backgroundCheckpoint <- struct{}{}:
+				default:
+				}
 			}
 			return nil
 		},
@@ -50,8 +60,13 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(func() { _ = s.Close() })
+
 	// Second open on same dir is rejected by exclusive lock.
-	if _, err := file.Open(dir, file.Options{}); !errors.Is(err, fsx.ErrLocked) {
+	if second, err := file.Open(dir, file.Options{}); !errors.Is(err, fsx.ErrLocked) {
+		if second != nil {
+			_ = second.Close()
+		}
 		t.Fatalf("second Open = %v, want fsx.ErrLocked", err)
 	}
 
@@ -63,15 +78,21 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 		}
 	}
 
+	// Establish that automatic compaction ran without an explicit Compact.
+	select {
+	case <-backgroundCheckpoint:
+	case <-time.After(5 * time.Second):
+		t.Fatal("automatic checkpoint did not run")
+	}
+
 	// SyncFile failure rolls back in-memory mutation cleanly.
 	failFile.Store(true)
 	if _, err := s.Create(ctx, objstore.Object{
 		Key:  objstore.Key{Scope: "acme", Kind: "route", Name: "rolled-back"},
 		Data: []byte("no"),
-	}); err == nil {
-		t.Fatal("expected sync failure")
+	}); !errors.Is(err, injected) || errors.Is(err, objstore.ErrCommitUncertain) {
+		t.Fatalf("expected confirmed rollback of injected WAL sync failure: %v", err)
 	}
-	failFile.Store(false)
 	if _, err := s.Get(ctx, objstore.Key{Scope: "acme", Kind: "route", Name: "rolled-back"}); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("rolled-back key remained visible: %v", err)
 	}
@@ -88,11 +109,14 @@ func TestFilePersistenceCompactionLockingAndFaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	t.Cleanup(func() { _ = s2.Close() })
 	objs, err := s2.List(ctx, objstore.Range{Scope: "acme", Kind: "route"})
 	if err != nil || len(objs) != 7 {
 		t.Fatalf("reopened list = (%d, %v), want 7", len(objs), err)
 	}
-	_ = s2.Close()
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close reopened store: %v", err)
+	}
 
 	// Empty (0-byte) snapshot.fks fails closed on reopen.
 	if err := os.WriteFile(filepath.Join(dir, "snapshot.fks"), nil, 0o600); err != nil {

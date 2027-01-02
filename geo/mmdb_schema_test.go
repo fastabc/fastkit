@@ -1,42 +1,10 @@
 package geo
 
 import (
-	"bytes"
-	"errors"
 	"math"
 	"net/netip"
-	"slices"
 	"testing"
 )
-
-func TestMMDBMetadataRejectsNumericOverflow(t *testing.T) {
-	for _, tc := range []struct {
-		field   string
-		kind    int
-		encoded []byte
-	}{
-		{"ip_version", mmdbTypeUint32, []byte{1, 0, 4}},
-		{"record_size", mmdbTypeUint32, []byte{1, 0, 24}},
-		{"node_count", mmdbTypeUint64, []byte{1, 0, 0, 0, 1}},
-		{"ip_version", mmdbTypeUint16, []byte{0, 0, 4}},
-	} {
-		t.Run(tc.field, func(t *testing.T) {
-			raw := buildTestMMDB(t, 24, 4, nil, nil, "Country")
-			keyEnd := bytes.Index(raw, []byte(tc.field)) + len(tc.field)
-			if keyEnd < len(tc.field) {
-				t.Fatalf("no %s metadata", tc.field)
-			}
-			var replacement mmdbBuilder
-			replacement.writeCtrl(tc.kind, len(tc.encoded))
-			replacement.data.Write(tc.encoded)
-			// These valid metadata fields occupy one control and one payload byte in the fixture.
-			raw = slices.Replace(raw, keyEnd, keyEnd+2, replacement.data.Bytes()...)
-			if _, err := OpenBytes(raw); !errors.Is(err, errMMDBCorrupt) {
-				t.Fatalf("OpenBytes: %v, want corrupt MMDB", err)
-			}
-		})
-	}
-}
 
 func TestMMDBASNumberRange(t *testing.T) {
 	for _, tc := range []struct {

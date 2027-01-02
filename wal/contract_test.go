@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -219,5 +221,213 @@ func TestSyncNoneDefersDirectoryReachabilityUntilSync(t *testing.T) {
 	}
 	if len(calls) < 3 || calls[0] != dir || calls[1] != dir || calls[2] != root {
 		t.Fatalf("explicit Sync must sync segment and directory reachability: %v", calls)
+	}
+}
+
+func TestSequenceExhaustionDoesNotWrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "wal")
+	sealed := 0
+	opts := Options{NextSeq: math.MaxUint64, SegmentMaxBytes: 1, OnSegmentSealed: func(SegmentMeta) error { sealed++; return nil }}
+	l, err := Open(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	if _, _, err := l.AppendBatch(t.Context(), []Record{{}, {}}); err == nil || len(l.Segments()) != 0 {
+		t.Fatalf("overflowing batch was written: %v %v", err, l.Segments())
+	}
+	if seq, err := l.Append(t.Context(), nil, 0, 1); err != nil || seq != math.MaxUint64 {
+		t.Fatalf("last legal append: %d %v", seq, err)
+	}
+	check := func() {
+		t.Helper()
+		before := l.Segments()
+		if _, err := l.Append(t.Context(), nil, 0, 1); err == nil || l.LastSeq() != math.MaxUint64 || sealed != 0 || !slices.Equal(before, l.Segments()) {
+			t.Fatalf("exhausted append modified log: %v %+v", err, l.Stats())
+		}
+		var seen []uint64
+		if err := l.Replay(0, func(r Record) error { seen = append(seen, r.Seq); return nil }); err != nil || !slices.Equal(seen, []uint64{math.MaxUint64}) {
+			t.Fatalf("replay: %v, %v", seen, err)
+		}
+	}
+	check()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Open(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := l.Reset(100); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := l.Append(t.Context(), nil, 0, 1); err != nil || seq != 100 {
+		t.Fatalf("append after explicit reset: %d, %v", seq, err)
+	}
+}
+
+func TestPartialSegmentRemovalKeepsSurvivors(t *testing.T) {
+	for _, op := range []string{"truncate", "reset"} {
+		t.Run(op, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "wal")
+			l, err := Open(dir, Options{SegmentMaxBytes: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = l.Close() }()
+			for range 3 {
+				if _, err := l.Append(t.Context(), nil, 0, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := l.Segments()
+			// A nonempty directory at the name of a sealed segment gives a
+			// deterministic unlink failure on Unix and Windows.
+			blocked := filepath.Join(dir, before[1].FileName)
+			saved := blocked + ".saved"
+			if err := os.Rename(blocked, saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(blocked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			child := filepath.Join(blocked, "block")
+			if err := os.WriteFile(child, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if op == "truncate" {
+				n, err := l.TruncateBefore(4)
+				if n != 1 || err == nil {
+					t.Fatalf("partial prune: %d %v", n, err)
+				}
+			} else if err := l.Reset(1); err == nil {
+				t.Fatal("reset accepted partial removal")
+			}
+			if !slices.Equal(l.Segments(), before[1:]) || l.LastSeq() != 3 {
+				t.Fatalf("forgot surviving segments: %+v", l.Stats())
+			}
+			if err := os.Remove(child); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(blocked); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(saved, blocked); err != nil {
+				t.Fatal(err)
+			}
+			var got []uint64
+			if err := l.Replay(0, func(r Record) error { got = append(got, r.Seq); return nil }); err != nil || !slices.Equal(got, []uint64{2, 3}) {
+				t.Fatalf("remaining records = %v %v", got, err)
+			}
+			if err := l.Reset(1); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := l.Append(t.Context(), nil, 0, 1); err != nil || seq != 1 {
+				t.Fatalf("retry reset: %d %v", seq, err)
+			}
+		})
+	}
+}
+
+func TestPartialPruneRetriesDirectorySync(t *testing.T) {
+	var unavailable bool
+	injected := errors.New("directory sync unavailable")
+	l, err := Open(filepath.Join(t.TempDir(), "wal"), Options{SyncDir: func(string) error {
+		if unavailable {
+			return injected
+		}
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	if _, err := l.Append(t.Context(), nil, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	unavailable = true
+	for _, removed := range []int{1, 0} {
+		n, err := l.TruncateBefore(2)
+		if n != removed || !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, injected) {
+			t.Fatalf("removed=%d, error=%v; want %d and uncertain sync", n, err, removed)
+		}
+	}
+	if err := l.Reset(100); !errors.Is(err, injected) || l.LastSeq() != 1 {
+		t.Fatalf("reset after pending sync moved sequence: %d %v", l.LastSeq(), err)
+	}
+	unavailable = false
+	if n, err := l.TruncateBefore(2); n != 0 || err != nil {
+		t.Fatalf("retry: %d %v", n, err)
+	}
+	if err := l.Reset(100); err != nil || l.LastSeq() != 99 {
+		t.Fatalf("reset: %d %v", l.LastSeq(), err)
+	}
+}
+
+func TestUnconfirmedRollbackStopsIOUntilReopen(t *testing.T) {
+	for _, seeded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing-segment=%t", seeded), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "wal")
+			// On a new segment, directory sync confirms its unlink. On an existing
+			// segment, a second file sync confirms the truncated length.
+			unavailable := false
+			injected := errors.New("rollback sync unavailable")
+			l, err := Open(dir, Options{
+				SyncFile: func(f *os.File) error {
+					if unavailable {
+						return injected
+					}
+					return f.Sync()
+				},
+				SyncDir: func(dir string) error {
+					if unavailable {
+						return injected
+					}
+					return syncDirPath(dir)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = l.Close() }()
+			if seeded {
+				if _, err := l.Append(t.Context(), nil, 0, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			last := l.LastSeq()
+			unavailable = true
+			if seq, err := l.Append(t.Context(), nil, 0, 1); seq != 0 || !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, injected) {
+				t.Fatalf("receipt: %d %v", seq, err)
+			}
+			unavailable = false
+			for _, op := range []func() error{
+				func() error { _, err := l.Append(t.Context(), nil, 0, 1); return err },
+				l.Sync, l.Rotate, func() error { _, err := l.TruncateBefore(math.MaxUint64); return err },
+				func() error { return l.Reset(9) }, func() error { return l.Replay(0, func(Record) error { return nil }) },
+			} {
+				if err := op(); !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, injected) {
+					t.Fatalf("expected sticky failure, got %v", err)
+				}
+			}
+			if l.LastSeq() != last {
+				t.Fatalf("advanced watermark %d", l.LastSeq())
+			}
+			if err = l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(dir, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if seq, err := reopened.Append(t.Context(), nil, 0, 1); err != nil || seq != last+1 {
+				t.Fatalf("recovered: %d %v", seq, err)
+			}
+		})
 	}
 }

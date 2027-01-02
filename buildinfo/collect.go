@@ -47,9 +47,9 @@ func FormatShortVersion(v string) string {
 	if clean == "" {
 		return "dev"
 	}
-	parts := strings.Split(clean, "-")
-	if len(parts) == 3 && strings.HasPrefix(parts[0], "v") && len(parts[1]) == 14 && len(parts[2]) >= 7 && isAllDigits(parts[1]) {
-		return parts[0] + "-" + parts[2][:7]
+	if match := pseudoVersion.FindStringSubmatch(clean); match != nil {
+		base, _, _ := strings.Cut(clean, "-")
+		return base + "-" + match[2][:7]
 	}
 	if strings.HasPrefix(clean, "v") || clean == "dev" {
 		return clean
@@ -57,46 +57,31 @@ func FormatShortVersion(v string) string {
 	return "v" + clean
 }
 
-func isAllDigits(s string) bool {
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
 func parseGoModRequires(raw string) map[string]string {
 	out := make(map[string]string)
 	inBlock := false
 	for line := range strings.SplitSeq(raw, "\n") {
-		if idx := strings.Index(line, "//"); idx >= 0 {
-			line = line[:idx]
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		content, _, _ := strings.Cut(line, "//")
+		fields := strings.Fields(content)
+		if len(fields) == 0 {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "require (") {
-			inBlock = true
-			continue
-		}
-		if inBlock && trimmed == ")" {
+		if fields[0] == ")" {
 			inBlock = false
 			continue
 		}
-		if strings.HasPrefix(trimmed, "require ") {
-			fields := strings.Fields(strings.TrimPrefix(trimmed, "require "))
-			if len(fields) >= 2 {
-				out[fields[0]] = fields[1]
+		if !inBlock {
+			if fields[0] != "require" {
+				continue
 			}
-			continue
+			fields = fields[1:]
+			if len(fields) == 1 && fields[0] == "(" {
+				inBlock = true
+				continue
+			}
 		}
-		if inBlock {
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 2 {
-				out[fields[0]] = fields[1]
-			}
+		if len(fields) == 2 {
+			out[fields[0]] = fields[1]
 		}
 	}
 	return out
@@ -133,6 +118,11 @@ func collectComponentsFromBuildInfo(bi *debug.BuildInfo, appVersion string, opts
 		}
 	}
 
+	resolvedApp := strings.TrimSpace(appVersion)
+	if resolvedApp == "" {
+		resolvedApp = "dev"
+	}
+
 	modBaseline := parseGoModRequires(opts.GoModFallback)
 	resolveDep := func(spec ComponentSpec) (string, bool) {
 		paths := append([]string{spec.Module}, spec.FallbackModules...)
@@ -152,6 +142,9 @@ func collectComponentsFromBuildInfo(bi *debug.BuildInfo, appVersion string, opts
 				if base := strings.TrimSpace(modBaseline[p]); base != "" {
 					return base, true
 				}
+				if bi != nil && d == &bi.Main {
+					return resolvedApp, true
+				}
 				if localDev || ver == "(devel)" {
 					return "dev", true
 				}
@@ -165,17 +158,9 @@ func collectComponentsFromBuildInfo(bi *debug.BuildInfo, appVersion string, opts
 		return "dev", false
 	}
 
-	resolvedApp := strings.TrimSpace(appVersion)
-	if resolvedApp == "" {
-		resolvedApp = "dev"
-	}
-
 	components := make([]ComponentVersion, 0, len(opts.Components))
 	for _, spec := range opts.Components {
 		ver, localDev := resolveDep(spec)
-		if ver == "dev" && resolvedApp != "dev" && bi != nil && spec.Module == bi.Main.Path {
-			ver = resolvedApp
-		}
 		components = append(components, ComponentVersion{
 			Name:        spec.Name,
 			Module:      spec.Module,

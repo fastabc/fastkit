@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -66,26 +65,10 @@ func TestWALConcurrentCloseVsMaintenanceNoPanic(t *testing.T) {
 	}
 }
 
-func TestWALGroupCommitMaxWaitEarlyWakeupAndRollback(t *testing.T) {
+func TestWALGroupCommitMaxWaitEarlyWakeup(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "gc-wait")
-	var failFile, failDir atomic.Bool
-	l, err := Open(dir, Options{
-		GroupCommitMaxBatch: 2,
-		GroupCommitMaxWait:  2 * time.Second,
-		SyncFile: func(f *os.File) error {
-			if failFile.Load() {
-				return errors.New("injected sync file")
-			}
-			return f.Sync()
-		},
-		SyncDir: func(string) error {
-			if failDir.Load() {
-				return errors.New("injected sync dir")
-			}
-			return nil
-		},
-	})
+	l, err := Open(dir, Options{GroupCommitMaxBatch: 2, GroupCommitMaxWait: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,30 +97,6 @@ func TestWALGroupCommitMaxWaitEarlyWakeupAndRollback(t *testing.T) {
 		t.Fatalf("GroupCommitMaxWait did not wake early on full batch: %v", elapsed)
 	}
 
-	// SyncFile failure rolls back cleanly without corrupting subsequent writes.
-	seqBefore := l.LastSeq()
-	failFile.Store(true)
-	if _, err := l.Append(ctx, []byte("will-rollback"), 1, 1); err == nil || errors.Is(err, ErrCommitUncertain) {
-		t.Fatalf("SyncFile rollback err = %v, want non-uncertain error", err)
-	}
-	failFile.Store(false)
-	if l.LastSeq() != seqBefore {
-		t.Fatalf("LastSeq advanced on rollback: got %d, want %d", l.LastSeq(), seqBefore)
-	}
-	seqNext, err := l.Append(ctx, []byte("after-rollback"), 1, 1)
-	if err != nil || seqNext != seqBefore+1 {
-		t.Fatalf("Append after rollback = (%d, %v), want %d", seqNext, err, seqBefore+1)
-	}
-
-	// SyncDir failure when creating a new rotated segment escalates to ErrCommitUncertain.
-	if err := l.Rotate(); err != nil {
-		t.Fatal(err)
-	}
-	failDir.Store(true)
-	if _, err := l.Append(ctx, []byte("dir-fail"), 1, 1); !errors.Is(err, ErrCommitUncertain) {
-		t.Fatalf("SyncDir failure err = %v, want ErrCommitUncertain", err)
-	}
-	failDir.Store(false)
 }
 
 func TestWALTornSegmentHeaderZeroTailAndOnSegmentSealedNoDeadlock(t *testing.T) {

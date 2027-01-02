@@ -2,7 +2,7 @@
 
 [English](releasing.md) · [工具说明](../tools/README.md) · [模块策略](../tools/release-policy.json) · [变更记录](../CHANGELOG.md)
 
-FastKit 只发 Go SDK，CI 不发布。使用正式 FastRelease **v0.2.0**；CI 固定 Action 完整提交和 Linux 归档 SHA-256。所有六个 SDK 都有各自不可变的 v0.4.0 标签。根为零外部依赖的 Go 1.25.0；五个可选 SDK 均为 Go 1.26.0。
+FastKit 只发 Go SDK，CI 不发布。使用正式 FastRelease **v0.2.1**；CI 固定 Action 完整提交和 Linux 归档 SHA-256。v0.5.0 有两层依赖、三批发布：① 根；② `automem/sysprobe`、`geo`、`objstore/bbolt`；③ `objstore/etcd`、`observe/otel`。后两批是五个平级 SDK 按批量上限拆分，第三批不依赖第二批。六个 SDK 各自的已发布 API 基线均为 v0.4.0。根的真实 v0.5.0 未发布并验证前，不更新子模块根 pin 或校验和。根为零外部依赖的 Go 1.25.0；五个可选 SDK 均为 Go 1.26.0。
 
 ## 日常 CI：源码与已固定依赖分开
 
@@ -10,11 +10,11 @@ FastKit 只发 Go SDK，CI 不发布。使用正式 FastRelease **v0.2.0**；CI 
 
 ## 候选：根先发，有变更的子模块在后
 
-获取官方全部真实标签，核对目标标签未占用、基线来自对应模块；用受信任的 SSH 公钥执行 `git verify-commit "$RELEASE_SHA"`。冻结前同步 README 中英文、CHANGELOG、安装示例、六模块发版计划及 `FASTRELEASE_DOCS_VERSION`。选用新授权版本，不得复用 v0.4.0；当前六个模块的上一稳定基线均为 v0.4.0。新增 SDK 需专门审核，现有适配器不能冒充首发而跳过 API 比较。
+获取官方全部真实标签，核对目标标签未占用、基线来自对应模块；正式门禁会拒绝未签名或不受信任的提交；独立于候选配置受信任的 SSH 签名人并执行 `git verify-commit "$RELEASE_SHA"`。冻结前同步 README 中英文、CHANGELOG、安装示例、六模块发版计划及 `FASTRELEASE_DOCS_VERSION`。选用新授权版本，不得复用 v0.4.0；当前六个模块的上一稳定基线均为 v0.4.0。新增 SDK 需专门审核，现有适配器不能冒充首发而跳过 API 比较。
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local
-export FASTRELEASE_VERSION="${VERSION:?请设为新的获授权版本}"
+export FASTRELEASE_VERSION=v0.5.0
 export RELEASE_SHA="$(git rev-parse HEAD)" FASTRELEASE_TARGET=.
 make test-root GO="$GO125"
 make test-submodules GO="$GO126"   # 临时绑定根源码

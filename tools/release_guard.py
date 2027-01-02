@@ -58,6 +58,15 @@ def main(argv):
         raise ValueError("select an unused explicit stable release version")
     if stable_key(a.version) <= stable_key(want):
         raise ValueError("candidate must be newer than the published baseline")
+    # Qualification is an operator gate, not an ordinary PR/source rehearsal.
+    # Use the operator's independently configured SSH signers, never keys from
+    # the candidate itself. Limit inspection to commit headers, not its message.
+    headers = git("cat-file", "commit", a.sha).partition("\n\n")[0].splitlines()
+    if not any(line in ("gpgsig -----BEGIN SSH SIGNATURE-----",
+                        "gpgsig-sha256 -----BEGIN SSH SIGNATURE-----") for line in headers):
+        raise ValueError("candidate must be SSH-signed by a trusted signer")
+    if subprocess.run(["git", "verify-commit", a.sha], check=False).returncode:
+        raise ValueError("candidate SSH signature is untrusted; configure independent allowed signers")
     print(f"candidate={a.sha} target={a.target} version={a.version} base={want}")
 
 

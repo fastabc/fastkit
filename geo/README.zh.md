@@ -19,7 +19,7 @@
 ## 安装
 
 ```bash
-go get github.com/fastabc/fastkit/geo
+go get github.com/fastabc/fastkit/geo@v0.5.0
 ```
 
 ## 快速上手
@@ -120,7 +120,9 @@ _, _ = u.UpdateGeoIPFile(ctx, "/var/lib/geo/geoip.dat", 64<<20, geo.DefaultMetaC
 _, _ = u.UpdateGeoSiteFile(ctx, "/var/lib/geo/geosite.dat", 64<<20, geo.DefaultMetaCubeXGeoSiteFullURLs, true)
 ```
 
-仅当本地文件仍与校验器匹配时接受 304：只推进 `LastUpdate`，不推进 `LastReload`。每个镜像（含 Lite fallback）都遵守 `MaxBytes` 与 Provider `MaxFileBytes`；tar.gz 限制整个解压流，替换前验证 gzip 完整性。注册预设才自动扩展同版镜像；自定义或固定版本 URL 不会静默切换发布方或版本。内建日志与错误不暴露含凭据的 URL 路径和查询参数；调用方也不要原样记录 `UpdateResult.UsedURL`。
+若 Provider 正在执行另一项更新或重载，排队的调用可在上下文取消后直接返回，无需等待持有者结束。
+
+仅当本地文件仍与校验器匹配时接受 304：只推进 `LastUpdate`，不推进 `LastReload`。每个镜像（含 Lite fallback）都遵守 `MaxBytes` 与 Provider `MaxFileBytes`；tar.gz 限制整个解压流，替换前验证 gzip 完整性。注册预设才自动扩展同版镜像；自定义或固定版本 URL 不会静默切换发布方或版本。内建日志与错误不暴露含凭据的 URL 路径和查询参数；调用方也不要原样记录 `UpdateResult.UsedURL`。`errors.Is` / `errors.As` 仍可识别底层原因；显式展开后的传输错误可能带有原始签名 URL，不可原样写入日志。
 
 ## 常用数据源清单（已内置预设）
 

@@ -20,34 +20,38 @@ FastKit 是一个轻量级 Go 基础设施库，提供域名/IP 匹配、可分�
 - 根 SDK 需要 Go `1.25.0` 及以上；当前源码中的五个可选子模块均需要 Go `1.26.0` 及以上。
 
 ```bash
-go get github.com/fastabc/fastkit@v0.4.0
+go get github.com/fastabc/fastkit@v0.5.0
 ```
 
 可选内存探针（需 Go 1.26+，仅在需要 `darwin`/`ios`/`bsd`/`windows` 平台内存探测或 Linux `sysinfo`/`statfs` 回退时引入）：
 
 ```bash
-go get github.com/fastabc/fastkit/automem/sysprobe@v0.4.0
+go get github.com/fastabc/fastkit/automem/sysprobe@v0.5.0
 ```
 
 可选统一 GeoIP（MMDB v2 + `GeoIP.dat`）与 GeoSite（`GeoSite.dat`）子模块（基于 `bart`，需 Go `1.26.0+`）：
 
 ```bash
-go get github.com/fastabc/fastkit/geo@v0.4.0
+go get github.com/fastabc/fastkit/geo@v0.5.0
 ```
 
 可选的单机 bbolt 存储驱动需要 Go `1.26.0+`：
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/bbolt@v0.4.0
+go get github.com/fastabc/fastkit/objstore/bbolt@v0.5.0
 ```
 
 可选 etcd v3 存储驱动子模块（需 Go `1.26.0+`，仅在多实例 HA 接入 etcd 时引入）：
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
+go get github.com/fastabc/fastkit/objstore/etcd@v0.5.0
 ```
 
 需要直接导出 OTLP/HTTP 指标与链路追踪时，使用独立 [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.zh.md)（Go `1.26.0+`）。该子模块在所需根版本可用后独立验收发布；仅需 Prometheus 抓取时使用 `observe/prom` 即可。
+
+```bash
+go get github.com/fastabc/fastkit/observe/otel@v0.5.0
+```
 
 ## 包一览
 
@@ -70,7 +74,7 @@ go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
 | `automem` | 纯 stdlib 的 Linux cgroup v1/v2 与 `/proc` 内存配额探测、`GOMEMLIMIT`/`GOGC` `AutoTune`、`ByteBudget`、无锁压力闸门 `Gate`（统一 `NewGate(maxInflight, PressureSource)`）、`Semaphore`、三态水位 `Monitor` 以及 `PlatformProber` 注册点。 |
 | `netx` | 严格 `ParseAuthority`、`ParseExplicitBind` 语法，IP/CIDR 解析（`ParsePrefixOrAddr` 保留 `<96` 位映射 IPv6）、`CoalescePrefixes`、`IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`、TCP 辅助及 0 分配、8 KiB 预算的 `TrustedProxyMatcher`。 |
 | `netx/ssrf` | 零信任外呼 `ValidateAddr`/`ValidateURL`（严格 `DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`、复用 `netx.ParseAuthority` 拦截数字别名与前导零端口、已知 /96 NAT64 解包、拒绝未知 local-use NAT64 布局、阻断 6to4/Teredo/zone ID）、双记录 fail-closed 与 RFC 8305 Happy Eyeballs 的 `SafeDialer`，以及禁代理、默认阻断重定向的 HTTP `Transport`/`Client`。 |
-| `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`AuthenticateKeyID`、并发安全 `Close()` 及导出错误哨兵）、外部 `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing`（`FileKeyRingOf`、`KeyRingUnwrapper`）与 HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing` 域子密钥派生、受保护 32 字节密钥解析与加载（`DecodeKey32`、`ParseKey32String`、`ReadKey32File`）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`/`RandomBase64URL`、`ConstantTimeEqual` 与 `RedactSecret`。 |
+| `cryptox` | 多 `keyID` 版本化 AES-256-GCM `SecretBox`（支持 `WithPrefix`、`AuthenticateKeyID`、并发安全 `Close()` 及导出错误哨兵）、外部 `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing`（`FileKeyRingOf`、`KeyRingUnwrapper`；私有目录可显式使用 `OpenOrInitFileKeyRing` 初始化）与 HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing` 域子密钥派生、受保护 32 字节密钥解析与加载（`DecodeKey32`、`ParseKey32String`、`ReadKey32File`）、长度前缀域分离 `TokenRing`、`RandomID`/`RandomHex`/`RandomBase64URL`、`ConstantTimeEqual` 与 `RedactSecret`。 |
 | [`tlsstore`](tlsstore/) | `OpenServingFileSource` 从导出的 PEM 提供证书并热加载；`Store` 和 `Slot` 用于内存 SNI 路由。另提供 X.509 密钥对验证、会话票据密钥加载、回环采纳探针和 RFC 8737 握手钩子。不依赖签发器、DNS 服务商或 Worker。 |
 | `wal` | 崩溃安全、排他锁保护的滚动分段 CRC32C 预写日志（16B 段头 + 24B 记录帧），内置无人工睡眠 leader-follower Group Commit、`Sync`/`Stats`/`NextSeq`、缓冲恢复与回放、无锁只读探测与活尾容错回放（`HasSegments`、`ReplayReadOnly`）、`Rotate`/`TruncateBefore`/`Reset` 整段回收、尾残写安全截断与中部损坏 fail-closed。 |
 | `objstore` | 领域中立的版本化 `Store` 与 `LeaseStore` 契约（`Key.Validate`、`LeaseRequest.Validate`、`Range{NamePrefix}`、`MetaLister`、`ResumeWatcher`/`WatchFrom`/`SupportsResumeWatch`、`Follow`、`NewReadOnly`/`ErrReadOnly`/`IsReadOnly`、`LeaseStoreOf`、`Apply`/`CheckOnly` 原子事务、`View`/`Watch`、TTL 对象租约与 `FenceError`），内置零依赖 `memory`（`NewWithOptions`）、`file`（严格二进制 `FKM1`/`FKS1` `snapshot.fks`、无锁后台 `Rotate+TruncateBefore` 压缩、并发写 Group Commit 流水线、无锁 `HasState`/`OpenReadOnly`）、`encrypted`（严格二进制 `FKE2`、AEAD 缓存、`ProtectAll`/`Kinds`、零解密 `ListMeta`、`RekeyWithReport`、`Close`）与 `conformance` 一致性测试套件。 |
@@ -78,7 +82,7 @@ go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
 | `httpx/sse` | `WriteJSON` 将压紧的 JSON、可选 ID 和事件名一次写成 UTF-8 SSE 帧，上限 1 MiB。刷新、鉴权与重放由调用方负责；写失败时停止发送。 |
 | `httpx/spa` | 有界 SPA/静态资源服务（`AssetLimits`、gzip/CRC 验证、index/cache 限制、按表示形式校验 ETag）、API/静态 404 隔离、`SharedFS`、`IndexRewriter`、`NewModuleBundleHandler` 和仅限回环开发代理。 |
 | `pagex` | 泛型 `Page[T]`（`NewPage` 永不输出 `null`）、互斥查询参数校验 `ParseQuery`/`ParseValues` 与可选 HMAC 签名过期游标 `CursorCodec`。 |
-| `buildinfo` | 统一的模块版本、VCS revision 与 Go pseudo-version 元数据解析器（`Resolve`）。 |
+| `buildinfo` | 统一的模块版本、VCS revision 与 Go pseudo-version 元数据解析器（`Resolve`）；`CollectComponents` 按宿主清单汇总组件，`FormatShortVersion` 提供短展示版本。 |
 | `errx` | 隐藏底层敏感文本且保留 `errors.Is`/`As` 的 `SafeError`，以及省略 panic 值的 `RecoverPanic` 调用栈首帧捕获。 |
 
 ### 可选独立子模块
@@ -137,7 +141,7 @@ if err != nil {
 
 Linux 上的 `Manager` 零值使用 `/etc/systemd/system`。`InstallRaw` 只接收可信的已渲染内容。所有 `UnitDir` 均在按名称操作前核对已加载的 `FragmentPath`。自定义目录先 link 并 reload，再启用；默认拒绝接管非本库管理的文件，显式接管须指定准确 `AdoptFragment`。写入或移除成功但 reload 失败时可单独调用 `Manager.Reload` 收尾。同一单元的变更须串行执行。`Install` 和 `Uninstall` 出错时也返回已完成的步骤，后续失败不会回滚写入。停止或禁用失败会保留文件，文件已不存在时卸载直接成功且 `Removed` 为假。`WriteStatus` 分别转发标准输出和错误输出。
 
-服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接 `CREDENTIALS_DIRECTORY` 与文件名；读取凭据时优先使用 `ReadCredential(name, maxBytes)`，统一经 `fsx.ReadProtectedFile`（`GroupReadable`、`OwnerCurrentUserOrRoot`）防范软链、FIFO、越界大小与异常权限。
+服务进程导入 `github.com/fastabc/fastkit/systemd/daemon`，用 `NotifyReady`、`NotifyReloading`、`NotifyStopping` 和 `NotifyStatus` 上报状态。`NotifyRaw` 只发送可信协议字段。`WatchdogTimeout()` 返回完整超时。`stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` 每半个超时周期尝试发送心跳。探针须响应取消，返回假或超时会跳过本次心跳。发送失败会调用 `OnError`，下次继续尝试。回调串行执行，须及时返回，请从回调外调用 `stop()` 并等待退出。其他平台的通知和看门狗为空操作。`CredentialPath` 仅拼接 `CREDENTIALS_DIRECTORY` 与文件名；读取凭据时优先使用 `ReadCredential(name, maxBytes)`，统一经 `fsx.ReadProtectedFile`（`GroupReadable`、`OwnerCurrentUserOrRoot`）防范软链、FIFO、越界大小与异常权限。`ReadCredentialOrEnv` 仅在未设置凭据名时才读取环境变量；显式选择的凭据不可读或空白时直接报错。
 
 ## 快速示例
 
@@ -325,11 +329,11 @@ make check-root-deps check-submodule-deps
 # 五目标编译库与测试制品（并非异平台运行测试）
 make check-platforms
 
-# 用精确最低 Go 版本验收冻结的根模块候选。
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
+# 用精确最低 Go 版本执行根模块发布验收。
+make release-check GO="$GO125" API_GO="$PROJECT_GO" FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.5.0 BASE=v0.4.0 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-本轮 [v0.4.0](CHANGELOG.md#v040) 已发布全部六个 SDK 模块：根模块和五个可选模块 `geo`、`objstore/bbolt`、`objstore/etcd`、`automem/sysprobe`、`observe/otel`。五个可选模块均独立固定已发布根 v0.4.0。仅升级根模块不会安装或升级可选模块，请明确选择需要的模块标签。
+[v0.5.0](CHANGELOG.md#v050) 包含根 SDK 和五个独立版本的可选 SDK。只需安装实际使用的模块；升级根不会安装或升级适配器。标签按依赖顺序发布，先根后子模块。
 
 详见[模块发布验收](docs/releasing.zh.md)与[仓库工具说明](tools/README.md)，包括 Go 1.25 最低基线、独立消费者、CI 门禁和嵌套标签。
 

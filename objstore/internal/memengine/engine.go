@@ -67,6 +67,7 @@ type revisionWatcher struct {
 type Engine struct {
 	mu                   sync.RWMutex
 	closed               bool
+	released             bool // Close runs backend cleanup even after a fatal halt
 	version              int64
 	logSeq               int64
 	objects              map[objstore.Key]objstore.Object
@@ -318,20 +319,26 @@ func (e *Engine) load(snap Snapshot, now time.Time, frozen bool) {
 func (e *Engine) Close(release func(Snapshot) error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
+	if e.released {
 		return nil
 	}
-	e.closed = true
-	if e.leaseTimer != nil {
-		e.leaseTimer.Stop()
-		e.leaseTimer = nil
-	}
-	e.earliestLeaseExpiry = time.Time{}
-	e.invalidateWatchesLocked()
+	e.released = true
+	HaltLocked(e)
 	if release != nil {
 		return release(e.SnapshotLocked())
 	}
 	return nil
+}
+
+// HaltLocked stops all operations and invalidates watches without running the
+// backend's Close cleanup. The caller holds the engine write lock.
+func HaltLocked(e *Engine) {
+	if e.closed {
+		return
+	}
+	e.closed = true
+	e.rescheduleLeaseTimerLocked(time.Time{})
+	e.invalidateWatchesLocked()
 }
 
 func (e *Engine) persistLocked(mut Mutation) error {

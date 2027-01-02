@@ -25,7 +25,7 @@ func encodeStoredObject(updatedAt time.Time, labels map[string]string, data []by
 	if err != nil {
 		return nil, err
 	}
-	if len(metaBytes) > math.MaxUint32 {
+	if uint64(len(metaBytes)) > math.MaxUint32 || len(metaBytes) > math.MaxInt-8-len(data) {
 		return nil, errors.New("objstore/etcd: object metadata exceeds frame limit")
 	}
 	buf := make([]byte, 8+len(metaBytes)+len(data))
@@ -37,19 +37,12 @@ func encodeStoredObject(updatedAt time.Time, labels map[string]string, data []by
 }
 
 func decodeStoredObject(raw []byte) (storedObject, error) {
-	if len(raw) < 8 || !bytes.Equal(raw[:4], objectFrameMagic[:]) {
-		return storedObject{}, errors.New("objstore/etcd: invalid object frame magic")
-	}
-	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if 8+metaLen > len(raw) {
-		return storedObject{}, errors.New("objstore/etcd: corrupt object frame metadata length")
-	}
-	var meta storedObjectMeta
-	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
+	meta, tail, err := splitStoredObject(raw)
+	if err != nil {
 		return storedObject{}, err
 	}
 	var data []byte
-	if tail := raw[8+metaLen:]; len(tail) > 0 {
+	if len(tail) > 0 {
 		data = append([]byte(nil), tail...)
 	}
 	return storedObject{
@@ -60,16 +53,20 @@ func decodeStoredObject(raw []byte) (storedObject, error) {
 }
 
 func decodeStoredObjectMeta(raw []byte) (storedObjectMeta, error) {
+	meta, _, err := splitStoredObject(raw)
+	return meta, err
+}
+func splitStoredObject(raw []byte) (storedObjectMeta, []byte, error) {
 	if len(raw) < 8 || !bytes.Equal(raw[:4], objectFrameMagic[:]) {
-		return storedObjectMeta{}, errors.New("objstore/etcd: invalid object frame magic")
+		return storedObjectMeta{}, nil, errors.New("objstore/etcd: invalid object frame magic")
 	}
 	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if 8+metaLen > len(raw) {
-		return storedObjectMeta{}, errors.New("objstore/etcd: corrupt object frame metadata length")
+	if metaLen < 0 || metaLen > len(raw)-8 {
+		return storedObjectMeta{}, nil, errors.New("objstore/etcd: corrupt object frame metadata length")
 	}
 	var meta storedObjectMeta
 	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
-		return storedObjectMeta{}, err
+		return storedObjectMeta{}, nil, err
 	}
-	return meta, nil
+	return meta, raw[8+metaLen:], nil
 }

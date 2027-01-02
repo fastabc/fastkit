@@ -79,14 +79,46 @@ func BenchmarkParseProcCounter(b *testing.B) {
 	}
 }
 
-func TestSetMonitorForwarding(t *testing.T) {
-	var g *Gate
-	g.SetMonitor(nil)
-	g = NewGate(1, nil)
-	for _, m := range []*Monitor{new(Monitor), new(Monitor), nil} {
-		g.SetMonitor(m)
-		if g.Monitor() != m {
-			t.Fatal("unexpected monitor")
+func TestCgroupWorkingSet(t *testing.T) {
+	dir := t.TempDir()
+	usage, stat := filepath.Join(dir, "memory.current"), filepath.Join(dir, "memory.stat")
+	if err := os.WriteFile(usage, []byte("95\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stat string
+		want uint64
+	}{
+		{"inactive_file 0", 95}, {"inactive_file 15", 80}, {"inactive_file 95", 0},
+		{"inactive_file 100", 0}, {"inactive_file invalid", 95}, {"active_file 95", 95},
+	} {
+		if err := os.WriteFile(stat, []byte(tc.stat), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, total, ok := ReadCgroupWorkingSetZeroAlloc(usage, stat, "inactive_file")
+		if !ok || total != 95 || got != tc.want {
+			t.Errorf("%q: working set=%d total=%d ok=%t; want %d/95/true", tc.stat, got, total, ok, tc.want)
+		}
+	}
+}
+
+func TestHostAvailFallbackAtZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meminfo")
+	for _, tc := range []struct {
+		input string
+		ok    bool
+	}{
+		{"MemFree: 0 kB\nBuffers: 0 kB\nCached: 0 kB\n", true},
+		{"MemAvailable: 0 kB\n", true},
+		{"MemTotal: 100 kB\nSomethingElse: 0 kB\n", false},
+		{"MemFree: 0 kB\nCached: 0 kB\n", false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := ReadHostMemAvailableZeroAlloc(path)
+		if got != 0 || ok != tc.ok {
+			t.Errorf("input %q reported %d/%t; want 0/%t", tc.input, got, ok, tc.ok)
 		}
 	}
 }

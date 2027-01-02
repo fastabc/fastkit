@@ -317,3 +317,15 @@ func TestMonitorHeapDumpPrivateDir0700(t *testing.T) {
 		}
 	}
 }
+
+func TestSetMonitorForwarding(t *testing.T) {
+	var g *Gate
+	g.SetMonitor(nil)
+	g = NewGate(1, nil)
+	for _, m := range []*Monitor{new(Monitor), new(Monitor), nil} {
+		g.SetMonitor(m)
+		if g.Monitor() != m {
+			t.Fatal("unexpected monitor")
+		}
+	}
+}

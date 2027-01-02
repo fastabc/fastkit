@@ -20,34 +20,38 @@ FastKit is a lightweight Go infrastructure library providing reusable primitives
 - Root SDK: Go `1.25.0` or newer. The five optional modules in this source tree require Go `1.26.0` or newer.
 
 ```bash
-go get github.com/fastabc/fastkit@v0.4.0
+go get github.com/fastabc/fastkit@v0.5.0
 ```
 
 Optional cross-platform memory probe submodule (Go 1.26+, needed only for `darwin`/`ios`/`bsd`/`windows` OS memory probes or Linux `sysinfo`/`statfs` fallbacks):
 
 ```bash
-go get github.com/fastabc/fastkit/automem/sysprobe@v0.4.0
+go get github.com/fastabc/fastkit/automem/sysprobe@v0.5.0
 ```
 
 Optional unified GeoIP (MMDB v2 + `GeoIP.dat`) and GeoSite (`GeoSite.dat`) submodule with `bart` (Go `1.26.0+`):
 
 ```bash
-go get github.com/fastabc/fastkit/geo@v0.4.0
+go get github.com/fastabc/fastkit/geo@v0.5.0
 ```
 
 Optional embedded bbolt backend for single-node storage (Go `1.26.0+`):
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/bbolt@v0.4.0
+go get github.com/fastabc/fastkit/objstore/bbolt@v0.5.0
 ```
 
 Optional etcd v3 `objstore.Store` & `objstore.LeaseStore` submodule (requires Go `1.26.0+`, needed only for multi-node HA etcd storage):
 
 ```bash
-go get github.com/fastabc/fastkit/objstore/etcd@v0.4.0
+go get github.com/fastabc/fastkit/objstore/etcd@v0.5.0
 ```
 
 For direct OTLP/HTTP metrics and trace export, use the optional [`github.com/fastabc/fastkit/observe/otel`](observe/otel/README.md) module (Go `1.26.0+`). The optional module is released independently after its required root version is available. The root `observe/prom` adapter is sufficient for Prometheus scraping.
+
+```bash
+go get github.com/fastabc/fastkit/observe/otel@v0.5.0
+```
 
 ## Packages
 
@@ -70,7 +74,7 @@ For direct OTLP/HTTP metrics and trace export, use the optional [`github.com/fas
 | `automem` | Pure-stdlib Linux cgroup v1/v2 & `/proc` memory quota detection, `GOMEMLIMIT`/`GOGC` `AutoTune`, `ByteBudget`, lock-free pressure `Gate` (`NewGate(maxInflight, PressureSource)`), `Semaphore`, three-tier watermark `Monitor`, and `PlatformProber` registration hook. |
 | `netx` | Strict `ParseAuthority` and `ParseExplicitBind` syntax, IP/CIDR parsing (`ParsePrefixOrAddr` preserves `<96`-bit mapped IPv6), `CoalescePrefixes`, `IsLoopbackBind`/`IsPrivateBind`/`ParseRemoteAddr`, TCP helpers, and zero-allocation 8 KiB-bounded `TrustedProxyMatcher`. |
 | `netx/ssrf` | Zero-trust outbound `ValidateAddr`/`ValidateURL` (`DenyCIDRs > AllowCIDRs > BuiltinDefaultDeny`, strict `netx.ParseAuthority` host/port checking, well-known NAT64 unwrapping, unknown local-use NAT64 layouts and 6to4/Teredo/zone blocking), dual-record fail-closed `SafeDialer` with RFC 8305 Happy Eyeballs, and proxy-free redirect-safe HTTP `Transport`/`Client`. |
-| `cryptox` | Versioned multi-`keyID` AES-256-GCM `SecretBox` (`WithPrefix`, `AuthenticateKeyID`, concurrency-safe `Close()` with error sentinels), external `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing` (`FileKeyRingOf`, `KeyRingUnwrapper`) with HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing`, protected 32-byte key decoding (`DecodeKey32`, `ParseKey32String`, `ReadKey32File`), domain-separated HMAC-SHA256 `TokenRing`, `RandomID`/`RandomHex`/`RandomBase64URL`, `ConstantTimeEqual`, and `RedactSecret`. |
+| `cryptox` | Versioned multi-`keyID` AES-256-GCM `SecretBox` (`WithPrefix`, `AuthenticateKeyID`, concurrency-safe `Close()` with error sentinels), external `KeyRing`/`FileKeyRing`/`StaticKeyRing`/`CachedKeyRing` (`FileKeyRingOf`, `KeyRingUnwrapper`, opt-in `OpenOrInitFileKeyRing` for private directories) with HKDF-SHA256 `DeriveSubKey`/`NewDomainKeyRing`, protected 32-byte key decoding (`DecodeKey32`, `ParseKey32String`, `ReadKey32File`), domain-separated HMAC-SHA256 `TokenRing`, `RandomID`/`RandomHex`/`RandomBase64URL`, `ConstantTimeEqual`, and `RedactSecret`. |
 | [`tlsstore`](tlsstore/) | Serve and hot-reload exported PEM pairs with `OpenServingFileSource`; use `Store` and `Slot` for in-memory SNI routing. Also includes X.509 pair verification, ticket-key loading, loopback adoption probes and an RFC 8737 challenge hook. No issuer, DNS provider, or worker dependency. |
 | `wal` | Crash-safe, exclusive-locked, rolling CRC32C write-ahead log (`16B` segment header + `24B` framed records) with zero-sleep leader-follower Group Commit, `Sync`/`Stats`/`NextSeq`, buffered recovery/replay, non-locking read-only inspection (`HasSegments`, `ReplayReadOnly` with live-tail tolerance), `Rotate`/`TruncateBefore`/`Reset` reclamation, torn-tail truncation, and fail-closed corruption checks. |
 | `objstore` | Domain-neutral versioned `Store` & `LeaseStore` contracts (`Key.Validate`, `LeaseRequest.Validate`, `Range{NamePrefix}`, `MetaLister`, `ResumeWatcher`/`WatchFrom`/`SupportsResumeWatch`, `Follow`, `NewReadOnly`/`ErrReadOnly`/`IsReadOnly`, `LeaseStoreOf`, atomic `Apply` with `CheckOnly`, `View`/`Watch`, TTL object leases, `FenceError`), built-in `memory` (`NewWithOptions`), `file` (strict binary `FKM1`/`FKS1` `snapshot.fks`, lock-free background `Rotate+TruncateBefore` compaction, concurrent group-commit write pipeline, non-locking `HasState`/`OpenReadOnly`), `encrypted` (strict binary `FKE2`, AEAD cache, `ProtectAll`/`Kinds`, zero-decryption `ListMeta`, `RekeyWithReport`, `Close`), and `conformance` suites. |
@@ -78,7 +82,7 @@ For direct OTLP/HTTP metrics and trace export, use the optional [`github.com/fas
 | `httpx/sse` | `WriteJSON` emits a bounded (1 MiB), single-write UTF-8 SSE frame with compact JSON data and optional ID/event. The caller owns flushing, authorization and replay; stop on write errors. |
 | `httpx/spa` | Bounded embedded SPA/static asset serving (`AssetLimits`, validated gzip/CRC, bounded index/cache, representation-aware ETag), strict API/static 404 isolation, `SharedFS`, `IndexRewriter`, `NewModuleBundleHandler` and loopback-only development proxy. |
 | `pagex` | Generic `Page[T]` (`NewPage` never emits `null`), mutually exclusive `ParseQuery`/`ParseValues`, and optional HMAC-signed expiring `CursorCodec`. |
-| `buildinfo` | Module version, VCS revision, and Go pseudo-version metadata resolver (`Resolve`). |
+| `buildinfo` | Module version, VCS revision, and Go pseudo-version metadata resolver (`Resolve`). Use `CollectComponents` for a host-selected component inventory and `FormatShortVersion` for display. |
 | `errx` | Secret-safe error wrapper (`SafeError`, preserves `errors.Is`/`As`) and non-sensitive `RecoverPanic` frame capture. |
 
 ### Optional Submodules
@@ -135,7 +139,7 @@ if err != nil {
 
 On Linux the zero-value `Manager` uses `/etc/systemd/system`. Reserve `InstallRaw` for trusted, pre-rendered units. For any `UnitDir`, the manager verifies the actual loaded fragment before name-based operations. Custom units are linked and reloaded before enabling; foreign unit files are refused unless explicitly adopted via the expected fragment. Use `Manager.Reload` to retry a reload after a completed write/removal. Serialize changes to the same unit. `Install` and `Uninstall` report completed steps even on error. Later failures do not roll back writes. A failed stop or disable leaves the file in place. Uninstalling an absent file succeeds with `Removed` false. `WriteStatus` forwards stdout and stderr separately.
 
-Inside the service, import `github.com/fastabc/fastkit/systemd/daemon`. Use `NotifyReady`, `NotifyReloading`, `NotifyStopping` and `NotifyStatus` for status updates. Reserve `NotifyRaw` for trusted protocol fields. `WatchdogTimeout()` reports the full timeout. `stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` attempts a heartbeat every half timeout. Probes must honor cancellation. False or late probes suppress that heartbeat. Failed sends call `OnError` and retry on the next tick. Callbacks run serially and must return promptly. Call `stop()` outside callbacks to wait for exit. Notifications and watchdogs are no-ops outside Linux. `CredentialPath` only resolves the filename under `CREDENTIALS_DIRECTORY`; prefer `ReadCredential(name, maxBytes)` to read credentials through `fsx.ReadProtectedFile` (`GroupReadable`, `OwnerCurrentUserOrRoot`) with symlink, FIFO and size protection.
+Inside the service, import `github.com/fastabc/fastkit/systemd/daemon`. Use `NotifyReady`, `NotifyReloading`, `NotifyStopping` and `NotifyStatus` for status updates. Reserve `NotifyRaw` for trusted protocol fields. `WatchdogTimeout()` reports the full timeout. `stop := daemon.StartWatchdog(ctx, daemon.WatchdogOptions{Healthy: probe, OnError: report})` attempts a heartbeat every half timeout. Probes must honor cancellation. False or late probes suppress that heartbeat. Failed sends call `OnError` and retry on the next tick. Callbacks run serially and must return promptly. Call `stop()` outside callbacks to wait for exit. Notifications and watchdogs are no-ops outside Linux. `CredentialPath` only resolves the filename under `CREDENTIALS_DIRECTORY`; prefer `ReadCredential(name, maxBytes)` to read credentials through `fsx.ReadProtectedFile` (`GroupReadable`, `OwnerCurrentUserOrRoot`) with symlink, FIFO and size protection. `ReadCredentialOrEnv` uses the environment only when no credential name was selected. A named but unreadable or blank credential fails closed.
 
 ## Quick Examples
 
@@ -324,11 +328,11 @@ make check-root-deps check-submodule-deps
 # Compile production and test packages for five targets (not remote execution)
 make check-platforms
 
-# Check the frozen root candidate using the exact minimum Go.
-make release-check GO=/path/to/go1.25.0 FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.4.0 BASE=v0.3.7 RELEASE_SHA="$(git rev-parse HEAD)"
+# Run the root release gates using the exact minimum Go.
+make release-check GO="$GO125" API_GO="$PROJECT_GO" FASTRELEASE_TARGET=. FASTRELEASE_VERSION=v0.5.0 BASE=v0.4.0 RELEASE_SHA="$(git rev-parse HEAD)"
 ```
 
-The [v0.4.0 release](CHANGELOG.md#v040) includes all six SDK modules: the root and five optional modules `geo`, `objstore/bbolt`, `objstore/etcd`, `automem/sysprobe`, and `observe/otel`. Each optional module independently pins the published root v0.4.0. Upgrading only the root does not install or upgrade optional modules; select the desired module tags explicitly.
+[v0.5.0](CHANGELOG.md#v050) covers the root and five independently versioned SDKs. Install only the modules you use: upgrading the root alone does not install or upgrade adapters. Tags follow the dependency order (root first, then adapters).
 
 See [release qualification](docs/releasing.md) and [repository tooling](tools/README.md) for the exact Go 1.25 baseline, isolated consumers, CI gates, and nested-module tags.
 

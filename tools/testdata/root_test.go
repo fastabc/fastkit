@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/fastabc/fastkit/automem"
+	"github.com/fastabc/fastkit/buildinfo"
 	"github.com/fastabc/fastkit/cryptox"
 	"github.com/fastabc/fastkit/fsx"
 	"github.com/fastabc/fastkit/httpx"
@@ -456,6 +457,27 @@ func TestObserveScrape(t *testing.T) {
 	}
 }
 
+func TestHostProvisioningConsumer(t *testing.T) {
+	info := buildinfo.CollectComponents("v0.5.0", buildinfo.CollectOptions{
+		Components: []buildinfo.ComponentSpec{{Name: "kit", Module: "github.com/fastabc/fastkit"}},
+	})
+	if info.AppVersion != "v0.5.0" || len(info.Components) != 1 || info.Components[0].Name != "kit" {
+		t.Fatalf("unexpected build manifest: %+v", info)
+	}
+	dir := t.TempDir()
+	check(t, os.Chmod(dir, 0700))
+	check(t, os.WriteFile(filepath.Join(dir, "active"), []byte("k1\n"), 0600))
+	check(t, os.WriteFile(filepath.Join(dir, "k1.key"), bytes.Repeat([]byte{42}, 32), 0600))
+	keys, err := cryptox.OpenOrInitFileKeyRing(dir, false)
+	check(t, err)
+	defer keys.Close()
+	id, _, err := keys.Active(t.Context())
+	check(t, err)
+	if id != "k1" {
+		t.Fatalf("unexpected active key id: %q", id)
+	}
+}
+
 func TestServiceAndTraceConsumer(t *testing.T) {
 	rendered, err := systemd.Render(systemd.ServiceSpec{Name: "example-dev.service", ExecStart: "/usr/bin/example"})
 	check(t, err)
@@ -474,6 +496,12 @@ func TestServiceAndTraceConsumer(t *testing.T) {
 	name := "fixture"
 	f := filepath.Join(dir, name)
 	check(t, os.WriteFile(f, []byte("ok"), 0600))
+	t.Setenv("FASTKIT_FIXTURE_CREDENTIAL", "env")
+	selected, err := daemon.ReadCredentialOrEnv(name, "FASTKIT_FIXTURE_CREDENTIAL", 2)
+	check(t, err)
+	if selected != "ok" {
+		t.Fatal("named credential must win over the environment")
+	}
 	data, err := daemon.ReadCredential(name, 2)
 	check(t, err)
 	if string(data) != "ok" {

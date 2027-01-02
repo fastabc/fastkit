@@ -1,8 +1,8 @@
 package httpx
 
 import (
-	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,64 +57,38 @@ func TestDecodeJSONStrictAndOptional(t *testing.T) {
 	}
 }
 
-func TestCORSNeverPairsWildcardWithCredentials(t *testing.T) {
-	h := WithCORS(CORSConfig{
-		AllowedOrigins:   []string{"*", "https://app.example"},
-		AllowCredentials: true,
-	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	// Evil origin preflight must be denied (wildcard ignored when AllowCredentials=true).
-	req := httptest.NewRequest(http.MethodOptions, "/api", nil)
-	req.Header.Set("Origin", "https://evil.example")
-	req.Header.Set("Access-Control-Request-Method", "POST")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("evil origin preflight = %d, want 403", rec.Code)
-	}
-
-	// Allowed origin gets exact echo + credentials.
-	req2 := httptest.NewRequest(http.MethodGet, "/api", nil)
-	req2.Header.Set("Origin", "https://app.example")
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-	if rec2.Header().Get("Access-Control-Allow-Origin") != "https://app.example" ||
-		rec2.Header().Get("Access-Control-Allow-Credentials") != "true" {
-		t.Fatalf("unexpected CORS headers: %v", rec2.Header())
-	}
+type countBody struct {
+	io.Reader
+	read int
 }
 
-func TestServeUntrustedAndHealthAndBearer(t *testing.T) {
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/x.svg", nil)
-	ServeUntrusted(rec, req, UntrustedObject{
-		MIMEType: "image/svg+xml",
-		Filename: "evil.svg",
-		Body:     strings.NewReader("<svg/>"),
-	})
-	if !strings.Contains(rec.Header().Get("Content-Disposition"), "attachment") ||
-		rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
-		!strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
-		t.Fatalf("unsafe passive headers: %v", rec.Header())
-	}
+func (b *countBody) Read(p []byte) (int, error) { n, e := b.Reader.Read(p); b.read += n; return n, e }
+func (*countBody) Close() error                 { return nil }
 
-	hh := HealthHandler(HealthOptions{
-		Version: "v1.0.0",
-		Checks: []HealthCheck{
-			{Name: "db", Check: func(context.Context) error { return errors.New("secret dsn password") }},
-		},
-	})
-	hr := httptest.NewRecorder()
-	hh.ServeHTTP(hr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-	if hr.Code != http.StatusServiceUnavailable || strings.Contains(hr.Body.String(), "secret") {
-		t.Fatalf("health = (%d, %q)", hr.Code, hr.Body.String())
-	}
-
-	br := httptest.NewRequest(http.MethodGet, "/", nil)
-	br.Header.Set("Authorization", "Bearer tok_123")
-	if ExtractBearerToken(br) != "tok_123" {
-		t.Fatal("ExtractBearerToken mismatch")
+func TestDecodeKnownAndActualBodyLimits(t *testing.T) {
+	for _, optional := range []bool{false, true} {
+		decode := DecodeJSON
+		if optional {
+			decode = DecodeOptionalJSON
+		}
+		body := &countBody{Reader: strings.NewReader("!" + strings.Repeat("x", 2048))}
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Body = body
+		r.ContentLength = 2049
+		var dst map[string]any
+		if err := decode(httptest.NewRecorder(), r, 8, &dst); !errors.Is(err, ErrBodyTooLarge) || body.read != 0 {
+			t.Fatal("known oversized body not rejected before decoding", err, body.read)
+		}
+		body = &countBody{Reader: strings.NewReader(`{"k":"` + strings.Repeat("x", 128) + `"}`)}
+		r = httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Body = body
+		r.ContentLength = -1
+		if err := decode(httptest.NewRecorder(), r, 8, &dst); !errors.Is(err, ErrBodyTooLarge) || body.read > 9 {
+			t.Fatal("actual streamed body cap weakened", err, body.read)
+		}
+		r = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"k":1}`))
+		if err := decode(httptest.NewRecorder(), r, 7, &dst); err != nil {
+			t.Fatal("exact byte boundary rejected", err)
+		}
 	}
 }

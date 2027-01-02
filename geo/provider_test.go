@@ -426,3 +426,47 @@ func TestDBIPPreviousMonthAtMonthEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderSameStampAtomicReplacement(t *testing.T) {
+	before := netip.MustParsePrefix("192.0.2.0/24")
+	after := netip.MustParsePrefix("198.0.2.0/24")
+	dat := func(pfx netip.Prefix) []byte {
+		return buildTestGeoIPDat(map[string][]netip.Prefix{"CN": {pfx}})
+	}
+	first, second := dat(before), dat(after)
+	if len(first) != len(second) {
+		t.Fatal("fixture sizes differ")
+	}
+	path := writeDat(t, first)
+	stamp := time.Unix(1700000000, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProvider(ProviderConfig{Path: path, DisableWatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if !p.MatchCode(before.Addr(), "CN") || p.MatchCode(after.Addr(), "CN") {
+		t.Fatal("wrong initial snapshot")
+	}
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, second, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded, err := p.Reload(t.Context()); err != nil || !reloaded {
+		t.Fatalf("replacement not detected: %v, %v", reloaded, err)
+	}
+	if !p.MatchCode(after.Addr(), "CN") || p.MatchCode(before.Addr(), "CN") {
+		t.Fatal("wrong replacement snapshot")
+	}
+	if reloaded, err := p.Reload(t.Context()); err != nil || reloaded {
+		t.Fatalf("unchanged snapshot reloaded: %v,%v", reloaded, err)
+	}
+}

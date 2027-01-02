@@ -19,7 +19,9 @@ var (
 
 	// ErrCommitUncertain indicates record bytes were flushed to the segment
 	// file, but durability or rollback could not be confirmed.
-	// The record may be visible after restart; reconcile before retrying.
+	// A nonzero sequence receipt means the record is visible. Without a
+	// sequence receipt rollback was not confirmed: close and reopen to
+	// reconcile the log before performing any other I/O.
 	ErrCommitUncertain = errors.New("wal: commit durability uncertain")
 
 	// ErrRecordTooLarge indicates a single record exceeds MaxRecordBytes.
@@ -130,17 +132,18 @@ type Log struct {
 
 	// viewMu protects segment names and the root during streamed Replay.
 	// Destructive operations acquire viewMu before ioMu. Ordinary appends do not.
-	viewMu     sync.RWMutex
-	ioMu       sync.Mutex
-	ioClosed   bool
-	segments   []SegmentMeta
-	activeFile *os.File
-	activeSize int64
-	dirSynced  bool
-	pathSynced bool // durable reachability of the WAL directory itself
-	lastSeq    uint64
-	nextSeq    uint64
-	writeBuf   []byte
+	viewMu      sync.RWMutex
+	ioMu        sync.Mutex
+	ioClosed    bool
+	rollbackErr error // an unconfirmed rollback requires Close and recovery from disk
+	segments    []SegmentMeta
+	activeFile  *os.File
+	activeSize  int64
+	dirSynced   bool
+	pathSynced  bool // durable reachability of the WAL directory itself
+	lastSeq     uint64
+	nextSeq     uint64
+	writeBuf    []byte
 }
 
 // Open opens or initializes a WAL inside dir (must be an absolute, non-symlink
@@ -242,6 +245,11 @@ func (l *Log) lockIO() error {
 	if l.ioClosed || l.root == nil {
 		l.ioMu.Unlock()
 		return ErrClosed
+	}
+	if l.rollbackErr != nil {
+		err := l.rollbackErr
+		l.ioMu.Unlock()
+		return err
 	}
 	return nil
 }

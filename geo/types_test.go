@@ -80,3 +80,25 @@ func TestParseClientIPRejectsMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestParseClientIPAndNonPublic(t *testing.T) {
+	for raw, want := range map[string]string{
+		"203.0.113.10":            "203.0.113.10",
+		"203.0.113.10:443":        "203.0.113.10",
+		"203.0.113.10, 10.0.0.1":  "203.0.113.10",
+		"198.51.100.0/24":         "198.51.100.0",
+		"[2001:db8::1%eth0]:8443": "2001:db8::1",
+		"::ffff:8.8.8.8":          "8.8.8.8",
+	} {
+		got, ok := ParseClientIP(raw)
+		if !ok || got.String() != want {
+			t.Fatalf("ParseClientIP(%q) = (%v, %v), want %s", raw, got, ok, want)
+		}
+	}
+	if !IsNonPublicAddr(netip.MustParseAddr("10.0.0.1")) ||
+		!IsNonPublicAddr(netip.MustParseAddr("100.64.0.1")) ||
+		!IsNonPublicAddr(netip.MustParseAddr("203.0.113.1")) ||
+		IsNonPublicAddr(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("IsNonPublicAddr classification mismatch")
+	}
+}

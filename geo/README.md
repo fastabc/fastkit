@@ -19,7 +19,7 @@ For a client address, `geo.LookupPublicRemote(raw, city, asn)` accepts one publi
 ## Installation
 
 ```bash
-go get github.com/fastabc/fastkit/geo
+go get github.com/fastabc/fastkit/geo@v0.5.0
 ```
 
 ## Quick Start
@@ -122,6 +122,8 @@ _, _ = u.UpdateGeoIPFile(ctx, "/var/lib/geo/geoip.dat", 64<<20, geo.DefaultMetaC
 _, _ = u.UpdateGeoSiteFile(ctx, "/var/lib/geo/geosite.dat", 64<<20, geo.DefaultMetaCubeXGeoSiteFullURLs, true)
 ```
 
+Provider operations waiting for another update or reload respect caller cancellation; they need not wait for the operation holding the gate to finish.
+
 A conditional response (304) is accepted only for a matching installed file: it advances `LastUpdate`, not `LastReload`. Every mirror, including Lite fallback, respects `MaxBytes` and provider `MaxFileBytes`; tar.gz limits apply to the entire decompressed stream with gzip integrity checked before replacement.
 
 ## Curated Data Sources
@@ -161,4 +163,4 @@ All presets are exported from [`presets.go`](presets.go) (`Source*`, `Default*UR
 | `metacubex-geosite-full` (`SourceMetaCubeXSiteFull`) | `geosite.dat` | [`MetaCubeX/meta-rules-dat`](https://github.com/MetaCubeX/meta-rules-dat) | Full domain categories |
 | `loyalsoldier-geosite` (`SourceLoyalsoldierSite`) | `geosite.dat` | [`Loyalsoldier/v2ray-rules-dat`](https://github.com/Loyalsoldier/v2ray-rules-dat) | Community full `GeoSite.dat` |
 
-Registered GitHub-hosted presets try mirrors in order: `https://testingcf.jsdelivr.net/gh/...` → `https://cdn.jsdelivr.net/gh/...` → GitHub Release direct URL fallback. A custom or revision-pinned URL is not silently switched to another publisher or revision. Built-in logs and errors omit credential-bearing paths and queries; callers should not log the full `UpdateResult.UsedURL`. Note that `sapics/ip-location-db` splits City MMDB into separate IPv4/IPv6 files with flat fields; unified dual-stack City sources (`dbip-city-lite`, `maxmind-city`, `p3terx-city`) are recommended.
+Registered GitHub-hosted presets try mirrors in order: `https://testingcf.jsdelivr.net/gh/...` → `https://cdn.jsdelivr.net/gh/...` → GitHub Release direct URL fallback. A custom or revision-pinned URL is not silently switched to another publisher or revision. Built-in logs and errors omit credential-bearing paths and queries; callers should not log the full `UpdateResult.UsedURL`. Wrapped causes remain inspectable with `errors.Is` and `errors.As`; do not log an explicitly unwrapped transport error, which may contain the original signed URL. Note that `sapics/ip-location-db` splits City MMDB into separate IPv4/IPv6 files with flat fields; unified dual-stack City sources (`dbip-city-lite`, `maxmind-city`, `p3terx-city`) are recommended.

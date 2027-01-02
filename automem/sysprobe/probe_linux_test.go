@@ -37,3 +37,20 @@ func TestLinuxSampleFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestHeapDumpRelativePathOnRAM(t *testing.T) {
+	if !isRAMBackedDir("/dev/shm") {
+		t.Skip("requires a writable tmpfs at /dev/shm")
+	}
+	dir, err := os.MkdirTemp("/dev/shm", "fastkit-sysprobe-")
+	if err != nil {
+		t.Skipf("no writable tmpfs fixture: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(dir) })
+	t.Chdir(dir)
+	for _, path := range []string{".", "future/dump"} {
+		if !isRAMBackedDir(path) {
+			t.Errorf("missed tmpfs for %q", path)
+		}
+	}
+}

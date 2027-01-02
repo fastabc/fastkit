@@ -9,10 +9,12 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -39,6 +41,59 @@ func testURLProvider(t *testing.T, cfg ProviderConfig, rt updateTransport) *Prov
 	}
 	t.Cleanup(func() { _ = p.Close() })
 	return p
+}
+
+func TestZeroProviderRefresh(t *testing.T) {
+	var p Provider
+	if changed, err := p.Reload(t.Context()); changed || err != nil {
+		t.Fatalf("zero Provider.Reload = (%v, %v)", changed, err)
+	}
+	if _, err := p.UpdateNow(t.Context()); err == nil {
+		t.Fatal("unconfigured zero Provider updated")
+	}
+}
+
+func TestRefreshWaitHonorsCancellation(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := testURLProvider(t, ProviderConfig{Path: filepath.Join(t.TempDir(), "geo.dat")}, func(req *http.Request) (*http.Response, error) {
+		close(entered)
+		select {
+		case <-release:
+			return updateReply(http.StatusOK, updateFixture("US")), nil
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	})
+	active := make(chan error, 1)
+	go func() { _, err := p.UpdateNow(t.Context()); active <- err }()
+	defer func() {
+		close(release)
+		if err := <-active; err != nil {
+			t.Errorf("original update: %v", err)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("original update did not reach transport")
+	}
+	for _, op := range []func(context.Context) error{
+		func(ctx context.Context) error { _, err := p.Reload(ctx); return err },
+		func(ctx context.Context) error { _, err := p.UpdateNow(ctx); return err },
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() { result <- op(ctx) }()
+		cancel()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("queued refresh = %v, want canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("queued refresh waited for unrelated download after cancellation")
+		}
+	}
 }
 
 func TestUpdateValidatorsFollowInstalledArtifact(t *testing.T) {
@@ -248,7 +303,7 @@ func TestProbeRejectsMalformedMetadata(t *testing.T) {
 
 func TestUpdateTelemetryOmitsSensitiveURL(t *testing.T) {
 	const endpoint = "https://a-user:a-password@fixtures.invalid/a-token-path/file?signature=a-secret-value"
-	transportErr := errors.New("transport unavailable")
+	transportErr := errors.New("transport unavailable for " + endpoint)
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	p, err := NewProvider(ProviderConfig{Path: filepath.Join(t.TempDir(), "geo.dat"), AllowMissingInitial: true, DisableWatch: true, Logger: logger,
@@ -258,7 +313,8 @@ func TestUpdateTelemetryOmitsSensitiveURL(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 	_, err = p.UpdateNow(t.Context())
-	if !errors.Is(err, transportErr) {
+	var urlErr *url.Error
+	if !errors.Is(err, transportErr) || !errors.As(err, &urlErr) {
 		t.Fatal(err)
 	}
 	assertSafe := func(label, msg string) {
@@ -279,6 +335,19 @@ func TestUpdateTelemetryOmitsSensitiveURL(t *testing.T) {
 	} else {
 		assertSafe("probe", err.Error())
 	}
+
+	// A response-body read error need not be a url.Error.
+	p.updater.client = &http.Client{Transport: updateTransport(func(*http.Request) (*http.Response, error) {
+		resp := updateReply(http.StatusOK, nil)
+		resp.ContentLength = -1
+		resp.Body = io.NopCloser(iotest.ErrReader(transportErr))
+		return resp, nil
+	})}
+	if _, err = p.UpdateNow(t.Context()); !errors.Is(err, transportErr) {
+		t.Fatalf("response body cause: %v", err)
+	}
+	assertSafe("response body", err.Error())
+	assertSafe("response body status", p.Status().LastError)
 
 	// Successful initial download logs the source; do not log its full signed URL.
 	success := func(req *http.Request) (*http.Response, error) { return updateReply(200, updateFixture("US")), nil }

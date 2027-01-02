@@ -85,12 +85,13 @@ type Store struct {
 	walBytes     atomic.Int64
 	walUncertain atomic.Bool
 
-	compactMu   sync.Mutex
-	compactCh   chan struct{}
-	stopCompact chan struct{}
-	compactDone chan struct{}
-	stopOnce    sync.Once
-	closed      bool
+	compactMu        sync.Mutex
+	compactCh        chan struct{}
+	stopCompact      chan struct{}
+	compactDone      chan struct{}
+	stopOnce         sync.Once
+	recoveryRequired bool // protected by commitMu; only a fresh Open recovers
+	closed           bool
 }
 
 var (
@@ -282,7 +283,7 @@ func (s *Store) Close() error {
 	return s.Engine.Close(func(snap memengine.Snapshot) error {
 		s.closed = true
 		var errs []error
-		if s.walOps.Load() > 0 && !s.walUncertain.Load() && s.log != nil && s.root != nil {
+		if s.walOps.Load() > 0 && !s.walUncertain.Load() && !s.recoveryRequired && s.log != nil && s.root != nil {
 			if err := s.writeSnapshotAtomic(snap); err != nil {
 				errs = append(errs, err)
 			} else {
@@ -373,8 +374,11 @@ func (s *Store) persistLocked(mut memengine.Mutation, _ func() memengine.Snapsho
 	if err != nil {
 		return err
 	}
-	if _, err := s.log.Append(context.Background(), payload, flagMutation, 1); err != nil {
+	if seq, err := s.log.Append(context.Background(), payload, flagMutation, 1); err != nil {
 		if errors.Is(err, wal.ErrCommitUncertain) {
+			if seq == 0 {
+				s.haltForRecoveryLocked()
+			}
 			s.walUncertain.Store(true)
 			return errors.Join(objstore.ErrCommitUncertain, err)
 		}
@@ -387,4 +391,11 @@ func (s *Store) persistLocked(mut memengine.Mutation, _ func() memengine.Snapsho
 		s.triggerBackgroundCompact()
 	}
 	return nil
+}
+
+// Caller holds both the commit and engine locks. Only disk recovery can decide
+// the result when the WAL could neither commit nor confirm rollback.
+func (s *Store) haltForRecoveryLocked() {
+	s.recoveryRequired = true
+	memengine.HaltLocked(s.Engine)
 }

@@ -21,23 +21,25 @@ func unwrapConnStep(conn net.Conn) net.Conn {
 	}
 }
 
+// Interface equality is not safe for arbitrary net.Conn implementations. The
+// hop limit also terminates self-references and longer wrapper cycles.
+func findConn[T any](conn net.Conn) (found T) {
+	for depth := 0; conn != nil; depth++ {
+		if v, ok := conn.(T); ok {
+			return v
+		}
+		if depth == 16 {
+			break
+		}
+		conn = unwrapConnStep(conn)
+	}
+	return found
+}
+
 // UnwrapTCPConn walks up to 16 wrapper layers supporting either NetConn()
 // (*tls.Conn, PeekConn, etc.) or Unwrap() to locate the underlying *net.TCPConn.
 func UnwrapTCPConn(conn net.Conn) *net.TCPConn {
-	for range 16 {
-		if conn == nil {
-			return nil
-		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			return tc
-		}
-		next := unwrapConnStep(conn)
-		if next == nil || next == conn {
-			return nil
-		}
-		conn = next
-	}
-	return nil
+	return findConn[*net.TCPConn](conn)
 }
 
 // CloseWrite sends a FIN without closing the read side, walking up to 16
@@ -45,18 +47,8 @@ func UnwrapTCPConn(conn net.Conn) *net.TCPConn {
 // implement CloseWrite directly.
 func CloseWrite(conn net.Conn) error {
 	type closeWriter interface{ CloseWrite() error }
-	for range 16 {
-		if conn == nil {
-			return errors.ErrUnsupported
-		}
-		if cw, ok := conn.(closeWriter); ok {
-			return cw.CloseWrite()
-		}
-		next := unwrapConnStep(conn)
-		if next == nil || next == conn {
-			return errors.ErrUnsupported
-		}
-		conn = next
+	if cw := findConn[closeWriter](conn); cw != nil {
+		return cw.CloseWrite()
 	}
 	return errors.ErrUnsupported
 }

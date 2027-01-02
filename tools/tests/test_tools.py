@@ -390,7 +390,20 @@ class CommandsTest(RepoFixture):
         self.assertNotIn("--version", verify_tag)
         self.assertNotIn("--target", verify_tag)
 
+    def enable_fixture_signing(self):
+        # Fixture-only key and trust file outside the fixture repository. Never
+        # consult or mutate the developer's keys or global Git configuration.
+        key = self.tmp / "fixture-signing-key"
+        self.invoke("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
+        signers = self.tmp / "fixture-allowed-signers"
+        signers.write_text("test@example.test " + key.with_suffix(".pub").read_text())
+        for k, v in (("gpg.format", "ssh"), ("user.signingkey", str(key)),
+                     ("gpg.ssh.allowedSignersFile", str(signers)), ("commit.gpgsign", "true")):
+            self.git("config", k, v)
+        return signers
+
     def test_release_qualification_requires_identity_and_historical_base(self):
+        signers = self.enable_fixture_signing()
         self.git("add", ".")
         self.git("commit", "-qm", "baseline")
         self.git("tag", "v0.3.7")
@@ -401,6 +414,9 @@ class CommandsTest(RepoFixture):
                                "--base", base, "--version", version, "--sha", commit, code=code)
 
         self.assertIn("target=.", qualify())
+        signers.write_text("")
+        self.assertIn("untrusted", qualify(code=1))
+        signers.write_text("test@example.test " + (self.tmp / "fixture-signing-key.pub").read_text())
         for bad in ["none", "", "latest", "first", "v0.3.6"]:
             self.assertIn("expected explicit BASE", qualify(base=bad, code=1))
         self.assertIn("full frozen HEAD", qualify(commit=sha[:7], code=1))
@@ -409,8 +425,12 @@ class CommandsTest(RepoFixture):
         self.assertIn("newer", qualify(version="v0.3.6", code=1))
         self.write("unfrozen.txt", "new")
         self.assertIn("clean checkout", qualify(code=1))
+        (self.repo / "unfrozen.txt").unlink()
+        self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "unsigned")
+        self.assertIn("SSH-signed", qualify(commit=self.git("rev-parse", "HEAD"), code=1))
 
     def test_release_check_pins_ref_and_refuses_head_or_dirty_drift(self):
+        self.enable_fixture_signing()
         self.git("add", ".")
         self.git("commit", "-qm", "candidate")
         self.git("tag", "v0.3.7")

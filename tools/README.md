@@ -63,7 +63,7 @@ without changing tracked files. After updating an adapter to a published root, s
 Explicit pinned mode also applies to tidy and tidy-check; it never falls
 back to local source. The local source-mode fallback
 for a pending root pin with neither an archive checksum nor a local tag is not release evidence.
-All five optional modules now pin the published root v0.4.0. Use source qualification for development and the pinned gate plus independent consumer verification for releases.
+Before publishing v0.5.0, keep the five adapters on their verified v0.4.0 root pins until the target root can be consumed. Do not write simulated checksums into tracked manifests. Use source qualification for development and the pinned gate plus independent consumer verification for releases.
 
 ## Dependency and platform scripts
 
@@ -96,9 +96,9 @@ Use this single repository policy for new releases; historical policy snapshots 
 
 FastKit uses **staged** releases (root SDK first, optional submodules
 independently after the root tag is reachable); it does **not** set `same_commit`
-or use `prepare-checksums`, and has no tag-triggered binary release workflow.
+or use `prepare-checksums`, and has no tag-triggered binary release workflow. For v0.5.0, `make fastrelease-plan FASTRELEASE_VERSION=v0.5.0` groups the six SDKs into batches of 1, 3 and 2.
 
-GitHub Actions pins the FastRelease v0.2.0 action commit and Linux amd64 archive digest.
+GitHub Actions pins the FastRelease v0.2.1 action commit and Linux amd64 archive digest.
 Each SDK row comes from the frozen official matrix. All six SDKs already have
 published v0.4.0 baselines (including OTel); missing module tags fail closed.
 The daily CI uses `qualify --source-mode --version auto` and separately tests

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fastabc/fastkit/syncx"
 )
 
 const defaultReloadInterval = 5 * time.Minute
@@ -52,8 +54,8 @@ type Provider struct {
 	updater  *updater
 	logger   *slog.Logger
 
-	snap     atomic.Pointer[snapshot]
-	reloadMu sync.Mutex
+	snap        atomic.Pointer[snapshot]
+	refreshGate syncx.Gate
 
 	stateMu    sync.Mutex
 	lastReload time.Time
@@ -113,12 +115,13 @@ func NewProvider(cfg ProviderConfig) (*Provider, error) {
 
 	lifetime, stop := context.WithCancel(context.Background())
 	p := &Provider{
-		lifetime: lifetime,
-		stop:     stop,
-		cfg:      cfg,
-		openOpts: openOpts,
-		updater:  upd,
-		logger:   logger,
+		refreshGate: syncx.NewGate(),
+		lifetime:    lifetime,
+		stop:        stop,
+		cfg:         cfg,
+		openOpts:    openOpts,
+		updater:     upd,
+		logger:      logger,
 	}
 
 	if cfg.Path != "" {
@@ -203,11 +206,10 @@ func (p *Provider) Reload(ctx context.Context) (bool, error) {
 	}
 	ctx, release := p.whileOpen(ctx)
 	defer release()
-	p.reloadMu.Lock()
-	defer p.reloadMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := p.refreshGate.Acquire(ctx); err != nil {
 		return false, err
 	}
+	defer p.refreshGate.Release()
 
 	stamp, err := statFileStamp(p.cfg.Path)
 	if err != nil {
@@ -237,11 +239,10 @@ func (p *Provider) UpdateNow(ctx context.Context) (UpdateResult, error) {
 	}
 	ctx, release := p.whileOpen(ctx)
 	defer release()
-	p.reloadMu.Lock()
-	defer p.reloadMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := p.refreshGate.Acquire(ctx); err != nil {
 		return UpdateResult{}, err
 	}
+	defer p.refreshGate.Release()
 
 	res, snap, err := p.updater.fetchAndCommit(ctx, p.cfg.Path)
 	if err == nil && res.NotModified {

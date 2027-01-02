@@ -333,3 +333,98 @@ func TestFileKeyRingOfAndCachedKeyRing(t *testing.T) {
 		t.Fatalf("Active after Close = %v, want ErrKeyRingClosed", err)
 	}
 }
+
+// A wrapper can be a non-comparable value; walking two such wrappers must not
+// depend on interface comparison. The depth budget also stops cyclic chains.
+type ringLink []KeyRing
+
+func (r ringLink) Active(ctx context.Context) (string, [32]byte, error) {
+	return r[0].Active(ctx)
+}
+func (r ringLink) Lookup(ctx context.Context, id string) ([32]byte, error) {
+	return r[0].Lookup(ctx, id)
+}
+func (r ringLink) Unwrap() KeyRing { return r[0] }
+
+func TestFileKeyRingOfValueWrappers(t *testing.T) {
+	file := &FileKeyRing{}
+	if got, ok := FileKeyRingOf(ringLink{ringLink{file}}); !ok || got != file {
+		t.Fatal("could not locate wrapped file ring")
+	}
+	cycle := make(ringLink, 1)
+	cycle[0] = cycle
+	if got, ok := FileKeyRingOf(cycle); ok || got != nil {
+		t.Fatal("cyclic wrapper resolved")
+	}
+	if got, ok := FileKeyRingOf((*FileKeyRing)(nil)); ok || got != nil {
+		t.Fatal("typed nil reported as usable file key ring")
+	}
+}
+
+type blockedRing struct {
+	entered, resume chan struct{}
+	calls           atomic.Int32
+}
+
+func (r *blockedRing) first() bool {
+	if r.calls.Add(1) != 1 {
+		return false
+	}
+	close(r.entered)
+	<-r.resume
+	return true
+}
+func (r *blockedRing) Active(context.Context) (string, [32]byte, error) {
+	if r.first() {
+		return "old", [32]byte{1}, nil
+	}
+	return "new", [32]byte{2}, nil
+}
+func (r *blockedRing) Lookup(context.Context, string) ([32]byte, error) {
+	if r.first() {
+		return [32]byte{1}, nil
+	}
+	return [32]byte{}, ErrKeyNotFound // old key has been retired, not reused
+}
+
+func TestInvalidationDuringLoad(t *testing.T) {
+	for _, operation := range []string{"rotate active", "retire lookup"} {
+		t.Run(operation, func(t *testing.T) {
+			inner := &blockedRing{entered: make(chan struct{}), resume: make(chan struct{})}
+			c, err := NewCachedKeyRing(inner, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			active := operation == "rotate active"
+			read := func() (string, error) {
+				if active {
+					id, _, err := c.Active(t.Context())
+					return id, err
+				}
+				_, err := c.Lookup(t.Context(), "old")
+				return "", err
+			}
+			result := make(chan error, 1)
+			go func() { _, err := read(); result <- err }()
+			<-inner.entered
+			c.Invalidate()
+			checkNew := func() {
+				t.Helper()
+				id, err := read()
+				if active && (err != nil || id != "new") || !active && !errors.Is(err, ErrKeyNotFound) {
+					t.Errorf("unexpected result after invalidation: id=%q, err=%v", id, err)
+				}
+			}
+			checkNew() // complete a post-invalidation read before releasing the old one
+			close(inner.resume)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			checkNew()
+			if _, err := c.Lookup(t.Context(), "old"); !errors.Is(err, ErrKeyNotFound) {
+				t.Fatal("pre-invalidation fill restored a retired lookup entry")
+			}
+		})
+	}
+}

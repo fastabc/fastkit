@@ -34,10 +34,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+      - uses: fastabc/fastrelease@c72e642f644891292cf5c7374e8e735837c72e74 # v0.2.1
         with:
-          version: v0.2.0
-          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
+          version: v0.2.1
+          sha256: 14311dd6c04769b8d31e72bfb72208cabd30d2fa862327b4fd9458a6ca4dc68f
       - name: Discover SDK Go floors
         id: inventory
         run: |
@@ -55,10 +55,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+      - uses: fastabc/fastrelease@c72e642f644891292cf5c7374e8e735837c72e74 # v0.2.1
         with:
-          version: v0.2.0
-          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
+          version: v0.2.1
+          sha256: 14311dd6c04769b8d31e72bfb72208cabd30d2fa862327b4fd9458a6ca4dc68f
       - name: Run fastrelease check, selective/full plan, and status preview
         run: |
           set -euo pipefail
@@ -115,10 +115,10 @@ jobs:
           python3 -B tools/fk.py modules test automem/sysprobe geo objstore/bbolt objstore/etcd observe/otel
       - name: Install pinned verifier for native PID1 evidence
         if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
-        uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+        uses: fastabc/fastrelease@c72e642f644891292cf5c7374e8e735837c72e74 # v0.2.1
         with:
-          version: v0.2.0
-          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
+          version: v0.2.1
+          sha256: 14311dd6c04769b8d31e72bfb72208cabd30d2fa862327b4fd9458a6ca4dc68f
       - name: Validate generated service against native systemd PID1 (hosted Linux push only)
         if: github.event_name == 'push' && matrix.os == 'ubuntu-latest' && matrix.go == '1.25.0'
         run: |
@@ -183,10 +183,10 @@ jobs:
         with:
           go-version: "1.27.5"
           cache-dependency-path: "**/go.sum"
-      - uses: fastabc/fastrelease@b7e9553648b8016e5998346945fa1141095b8cdd # v0.2.0
+      - uses: fastabc/fastrelease@c72e642f644891292cf5c7374e8e735837c72e74 # v0.2.1
         with:
-          version: v0.2.0
-          sha256: b1ee440ddb2d1240ba1721e59068438645a1c7ae885b007e946ed1a779e5eec9
+          version: v0.2.1
+          sha256: 14311dd6c04769b8d31e72bfb72208cabd30d2fa862327b4fd9458a6ca4dc68f
       - name: Compare published API using the module's real tag
         env:
           API_TARGET: ${{ matrix.module }}

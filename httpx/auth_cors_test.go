@@ -1,14 +1,11 @@
 package httpx
 
 import (
-	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestBearerExtractionRequiresOneUnambiguousCredential(t *testing.T) {
@@ -33,6 +30,41 @@ func TestBearerExtractionRequiresOneUnambiguousCredential(t *testing.T) {
 		if ExtractBearerToken(r) != "" {
 			t.Fatal("ambiguous authorization field accepted")
 		}
+	}
+
+	br := httptest.NewRequest(http.MethodGet, "/", nil)
+	br.Header.Set("Authorization", "Bearer tok_123")
+	if ExtractBearerToken(br) != "tok_123" {
+		t.Fatal("ExtractBearerToken mismatch")
+	}
+}
+
+func TestCORSNeverPairsWildcardWithCredentials(t *testing.T) {
+	h := WithCORS(CORSConfig{
+		AllowedOrigins:   []string{"*", "https://app.example"},
+		AllowCredentials: true,
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Evil origin preflight must be denied (wildcard ignored when AllowCredentials=true).
+	req := httptest.NewRequest(http.MethodOptions, "/api", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("evil origin preflight = %d, want 403", rec.Code)
+	}
+
+	// Allowed origin gets exact echo + credentials.
+	req2 := httptest.NewRequest(http.MethodGet, "/api", nil)
+	req2.Header.Set("Origin", "https://app.example")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("Access-Control-Allow-Origin") != "https://app.example" ||
+		rec2.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("unexpected CORS headers: %v", rec2.Header())
 	}
 }
 
@@ -95,98 +127,6 @@ func TestCORSAmbiguousFieldsNeverGrantPermission(t *testing.T) {
 			if got != (len(private) == 1) {
 				t.Fatal("ambiguous PNA request granted permission")
 			}
-		}
-	}
-}
-
-func TestReadinessInvalidAndExpiredChecksFailClosed(t *testing.T) {
-	laterCalled := false
-	for _, tc := range []struct {
-		name   string
-		checks []HealthCheck
-		want   int
-	}{
-		{"healthy", []HealthCheck{{"db", func(context.Context) error { return nil }}}, http.StatusOK},
-		{"missing callback", []HealthCheck{{Name: "db"}}, http.StatusServiceUnavailable},
-		{"missing name", []HealthCheck{{Check: func(context.Context) error { return nil }}}, http.StatusServiceUnavailable},
-		{"duplicate name", []HealthCheck{{"db", func(context.Context) error { return nil }}, {"db", func(context.Context) error { return nil }}}, http.StatusServiceUnavailable},
-		{"expired success", []HealthCheck{{"db", func(ctx context.Context) error { <-ctx.Done(); return nil }}, {"later", func(context.Context) error { laterCalled = true; return nil }}}, http.StatusServiceUnavailable},
-		{"failure", []HealthCheck{{"db", func(context.Context) error { return errors.New("fixture-private-dsn") }}}, http.StatusServiceUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			timeout := time.Second
-			if tc.name == "expired success" {
-				timeout = 5 * time.Millisecond
-			}
-			HealthHandler(HealthOptions{Checks: tc.checks, Timeout: timeout}).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-			if w.Code != tc.want || strings.Contains(w.Body.String(), "fixture-private-dsn") || w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("readiness=%d want=%d", w.Code, tc.want)
-			}
-			if tc.want == http.StatusServiceUnavailable && (!strings.Contains(w.Body.String(), `"status":"unavailable"`) || !strings.Contains(w.Body.String(), `"failed"`)) {
-				t.Fatal("missing unavailable/failed evidence")
-			}
-		})
-	}
-	if laterCalled {
-		t.Fatal("called check after deadline")
-	}
-}
-
-func TestPassiveHeadersFailClosedAndMissingBody(t *testing.T) {
-	for _, value := range []string{"", "invalid-corp", "same-origin,cross-origin", "same-origin\r\n", "cross-origin\r\n"} {
-		h := make(http.Header)
-		SetPassiveHeaders(h, value)
-		if h.Get("Cross-Origin-Resource-Policy") != "same-origin" || h.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(h.Get("Content-Security-Policy"), "sandbox") {
-			t.Fatal("ineffective passive isolation")
-		}
-	}
-	for _, value := range []string{"same-origin", "same-site", "cross-origin"} {
-		h := make(http.Header)
-		SetPassiveHeaders(h, value)
-		if h.Get("Cross-Origin-Resource-Policy") != value {
-			t.Fatal("explicit valid CORP changed")
-		}
-	}
-	w := httptest.NewRecorder()
-	ServeUntrusted(w, httptest.NewRequest(http.MethodGet, "/missing", nil), UntrustedObject{MIMEType: "image/png"})
-	if w.Code != http.StatusInternalServerError || w.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
-		t.Fatal("missing object didn't fail safely")
-	}
-}
-
-type countBody struct {
-	io.Reader
-	read int
-}
-
-func (b *countBody) Read(p []byte) (int, error) { n, e := b.Reader.Read(p); b.read += n; return n, e }
-func (*countBody) Close() error                 { return nil }
-
-func TestDecodeKnownAndActualBodyLimits(t *testing.T) {
-	for _, optional := range []bool{false, true} {
-		decode := DecodeJSON
-		if optional {
-			decode = DecodeOptionalJSON
-		}
-		body := &countBody{Reader: strings.NewReader("!" + strings.Repeat("x", 2048))}
-		r := httptest.NewRequest(http.MethodPost, "/", nil)
-		r.Body = body
-		r.ContentLength = 2049
-		var dst map[string]any
-		if err := decode(httptest.NewRecorder(), r, 8, &dst); !errors.Is(err, ErrBodyTooLarge) || body.read != 0 {
-			t.Fatal("known oversized body not rejected before decoding", err, body.read)
-		}
-		body = &countBody{Reader: strings.NewReader(`{"k":"` + strings.Repeat("x", 128) + `"}`)}
-		r = httptest.NewRequest(http.MethodPost, "/", nil)
-		r.Body = body
-		r.ContentLength = -1
-		if err := decode(httptest.NewRecorder(), r, 8, &dst); !errors.Is(err, ErrBodyTooLarge) || body.read > 9 {
-			t.Fatal("actual streamed body cap weakened", err, body.read)
-		}
-		r = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"k":1}`))
-		if err := decode(httptest.NewRecorder(), r, 7, &dst); err != nil {
-			t.Fatal("exact byte boundary rejected", err)
 		}
 	}
 }

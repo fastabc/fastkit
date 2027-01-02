@@ -43,3 +43,20 @@ func TestBufferAndBytesPool(t *testing.T) {
 		t.Fatalf("TieredBytesPool Discarded = %d, want 1", tp.Discarded())
 	}
 }
+
+func TestBytesPoolReslicedCapacity(t *testing.T) {
+	p := NewBytesPool(64, 256)
+	for range 16 {
+		buf := p.Get(32)
+		*buf = (*buf)[:8:8]
+		p.Put(buf)
+		buf = p.Get(0)
+		if len(*buf) != 0 || cap(*buf) < 64 {
+			t.Fatalf("Get(0) returned len=%d cap=%d; want 0 and at least 64", len(*buf), cap(*buf))
+		}
+		p.Put(buf)
+	}
+	if p.Discarded() != 0 {
+		t.Fatal("undersized returns must not count as oversized discards")
+	}
+}

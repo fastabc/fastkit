@@ -5,20 +5,19 @@
 FastKit publishes Go SDKs, not CLI assets or images. CI verifies, never publishes.
 Use immutable module tags, a full checkout with current tags, and an exact clean,
 SSH-signed candidate SHA. Verify local tag objects against the intended remote.
-The offline gate cannot establish remote tag completeness or your trust in the
-signing key. Before qualification, fetch all official tags from the verified
+The gate refuses unsigned or untrusted SSH commits. It cannot establish remote tag completeness or choose your trust roots; configure allowed signers independently of the candidate. Before qualification, fetch all official tags from the verified
 origin, compare tag objects with the remote, check the target tag is absent
 there and run `git verify-commit "$RELEASE_SHA"` using your trusted SSH signers.
 Use an isolated, unmodified checkout. FastRelease archive checks receive the
 full frozen SHA; the gate rechecks clean HEAD after all source tests and fixtures.
 Recheck remote tag absence before pushing a tag; never force an existing tag.
-FastRelease **v0.2.0** is the trusted checker. CI pins the upstream action
+FastRelease **v0.2.1** is the trusted checker. CI pins the upstream action
 commit and Linux archive SHA-256. Use verified tool binaries locally; set
 `GO125`, `GO126` and `PROJECT_GO` to the respective Go executables.
 
 ## Routine CI: source and pinned tests
 
-The six SDKs have independent published v0.4.0 tags. The root has zero external
+The v0.5.0 plan has two dependency layers and three release batches: (1) the root, (2) `automem/sysprobe`, `geo` and `objstore/bbolt`, (3) `objstore/etcd` and `observe/otel`. The last two batches split five sibling SDKs; SDKs in batch 3 do not depend on batch 2. Each has its own published v0.4.0 baseline. Do not replace adapter pins or checksums until the new root can actually be downloaded and verified. The root has zero external
 requirements and a Go 1.25.0 floor. All five optional SDKs require Go 1.26.0.
 CI discovers each target from frozen source (`make module-matrix`); a
 `fastrelease-source` pass tests its external fixture using a synthetic version.
@@ -39,7 +38,7 @@ review onboarding explicitly; current SDKs may not skip API checks.
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local
-export FASTRELEASE_VERSION="${VERSION:?set the new authorized version}"
+export FASTRELEASE_VERSION=v0.5.0
 export RELEASE_SHA="$(git rev-parse HEAD)" FASTRELEASE_TARGET=.
 make test-root GO="$GO125"
 make test-submodules GO="$GO126"   # source-bound optional modules

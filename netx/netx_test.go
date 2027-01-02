@@ -1,6 +1,7 @@
 package netx
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -8,36 +9,16 @@ import (
 )
 
 func TestParsePrefixOrAddr(t *testing.T) {
-	p, err := ParsePrefixOrAddr("10.1.2.3")
-	if err != nil || p.String() != "10.1.2.3/32" {
-		t.Fatalf("ParsePrefixOrAddr(v4) = (%v, %v)", p, err)
-	}
-	p, err = ParsePrefixOrAddr("10.1.2.3/24")
-	if err != nil || p.String() != "10.1.2.0/24" {
-		t.Fatalf("ParsePrefixOrAddr(v4 cidr) = (%v, %v)", p, err)
-	}
-	p, err = ParsePrefixOrAddr("::ffff:192.0.2.5/120")
-	if err != nil || p.String() != "192.0.2.0/24" {
-		t.Fatalf("ParsePrefixOrAddr(v4-in-v6) = (%v, %v)", p, err)
-	}
-	p, err = ParsePrefixOrAddr("2001:db8::1")
-	if err != nil || p.String() != "2001:db8::1/128" {
-		t.Fatalf("ParsePrefixOrAddr(v6) = (%v, %v)", p, err)
-	}
-	// FK-R05: <96-bit IPv4-mapped IPv6 prefixes must remain IPv6, never collapse to 0.0.0.0/0.
-	p, err = ParsePrefixOrAddr("::ffff:10.0.0.1/80")
-	if err != nil || p.String() != "::/80" || !p.Addr().Is6() {
-		t.Fatalf("ParsePrefixOrAddr(::ffff:10.0.0.1/80) = (%v, %v), want ::/80", p, err)
-	}
-	p, err = ParsePrefixOrAddr("::ffff:10.1.0.0/112")
-	if err != nil || p.String() != "10.1.0.0/16" || !p.Addr().Is4() {
-		t.Fatalf("ParsePrefixOrAddr(::ffff:10.1.0.0/112) = (%v, %v), want 10.1.0.0/16", p, err)
-	}
-	if !IsIPv6("::ffff:10.0.0.1/80") {
-		t.Fatal("IsIPv6(::ffff:10.0.0.1/80) = false, want true")
-	}
-	if IsIPv6("::ffff:10.1.0.0/112") {
-		t.Fatal("IsIPv6(::ffff:10.1.0.0/112) = true, want false")
+	for _, tc := range []struct{ input, want string }{
+		{"10.1.2.3", "10.1.2.3/32"}, {"10.1.2.3/24", "10.1.2.0/24"},
+		{"::ffff:192.0.2.5/120", "192.0.2.0/24"}, {"2001:db8::1", "2001:db8::1/128"},
+		{"::ffff:10.0.0.1/80", "::/80"}, {"::ffff:10.1.0.0/112", "10.1.0.0/16"},
+	} {
+		want := netip.MustParsePrefix(tc.want)
+		p, err := ParsePrefixOrAddr(tc.input)
+		if p != want || err != nil || IsIPv6(tc.input) != want.Addr().Is6() {
+			t.Errorf("ParsePrefixOrAddr(%q) = (%v, %v); want %v with matching family", tc.input, p, err, want)
+		}
 	}
 }
 
@@ -67,6 +48,16 @@ func TestBareIPv6HasNoPort(t *testing.T) {
 }
 
 func TestCoalescePrefixes(t *testing.T) {
+	if got := CoalescePrefixes([]netip.Prefix{{}}); len(got) != 0 {
+		t.Errorf("invalid singleton: %v", got)
+	}
+	for _, raw := range []string{"192.0.2.123/24", "192.0.2.0/24", "2001:db8::1/64"} {
+		p := netip.MustParsePrefix(raw)
+		in := []netip.Prefix{p}
+		if got := CoalescePrefixes(in); len(got) != 1 || got[0] != p.Masked() || in[0] != p {
+			t.Errorf("CoalescePrefixes(%v) = %v; input after call: %v", p, got, in)
+		}
+	}
 	in := []netip.Prefix{
 		netip.MustParsePrefix("10.0.0.0/24"),
 		netip.MustParsePrefix("10.0.1.0/24"),
@@ -98,6 +89,7 @@ func TestBindHelpersAndRemoteAddr(t *testing.T) {
 
 type wrapConn struct {
 	net.Conn
+	_ []byte // legal value wrapper that cannot be compared for equality
 }
 
 func (w wrapConn) Unwrap() net.Conn { return w.Conn }
@@ -121,9 +113,19 @@ func TestUnwrapAndCloseWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = raw.Close() }()
-	w := wrapConn{Conn: raw}
-	if UnwrapTCPConn(w) == nil {
-		t.Fatal("UnwrapTCPConn returned nil")
+	w := raw
+	for range 16 {
+		w = wrapConn{Conn: w}
+	}
+	if UnwrapTCPConn(w) != raw {
+		t.Fatal("underlying connection not found after exactly 16 wrappers")
+	}
+	cycle := &wrapConn{}
+	cycle.Conn = cycle
+	for _, bad := range []net.Conn{wrapConn{Conn: w}, cycle} {
+		if UnwrapTCPConn(bad) != nil || !errors.Is(CloseWrite(bad), errors.ErrUnsupported) {
+			t.Error("wrapper depth limit not enforced")
+		}
 	}
 	TuneTCP(w)
 	ApplySocketBuffers(w, 64<<10, 64<<10)

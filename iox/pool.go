@@ -119,13 +119,14 @@ func (p *BytesPool) Get(size int) *[]byte {
 	return bufp
 }
 
-// Put returns bufp to the pool if cap(*bufp) <= maxCap; oversized slices are discarded.
+// Put retains buffers with capacity in [initCap, maxCap]. Callers may replace
+// or reslice the buffer; smaller returns cannot satisfy the next Get(0).
 func (p *BytesPool) Put(bufp *[]byte) {
 	if p == nil || bufp == nil {
 		return
 	}
 	buf := *bufp
-	if cap(buf) == 0 || cap(buf) > p.maxCap {
+	if cap(buf) < p.initCap || cap(buf) > p.maxCap {
 		if cap(buf) > p.maxCap {
 			p.discarded.Add(1)
 		}

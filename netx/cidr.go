@@ -9,7 +9,16 @@ import (
 // CoalescePrefixes merges overlapping and adjacent IPv4/IPv6 CIDR prefixes into
 // a minimal equivalent set of supernets without changing membership semantics.
 func CoalescePrefixes(in []netip.Prefix) []netip.Prefix {
-	if len(in) <= 1 {
+	switch len(in) {
+	case 0:
+		return in
+	case 1:
+		if !in[0].IsValid() {
+			return nil
+		}
+		if masked := in[0].Masked(); masked != in[0] {
+			return []netip.Prefix{masked}
+		}
 		return in
 	}
 

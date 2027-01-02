@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"time"
 )
@@ -206,10 +207,20 @@ func (l *Log) writeGroup(batch []*commitReq) {
 		}
 	}
 
-	l.ioMu.Lock()
-	if l.ioClosed || l.root == nil {
-		l.ioMu.Unlock()
-		failAll(ErrClosed)
+	// Check the entire group before rotating; also recheck after an unlocked
+	// rotation callback because a concurrent Reset may change the watermark.
+	lockGroup := func() error {
+		if err := l.lockIO(); err != nil {
+			return err
+		}
+		if l.nextSeq == 0 || uint64(totalRecords-1) > math.MaxUint64-l.nextSeq {
+			l.ioMu.Unlock()
+			return errors.New("wal: sequence space exhausted")
+		}
+		return nil
+	}
+	if err := lockGroup(); err != nil {
+		failAll(err)
 		return
 	}
 
@@ -230,10 +241,8 @@ func (l *Log) writeGroup(batch []*commitReq) {
 				failAll(cbErr)
 				return
 			}
-			l.ioMu.Lock()
-			if l.ioClosed || l.root == nil {
-				l.ioMu.Unlock()
-				failAll(ErrClosed)
+			if err := lockGroup(); err != nil {
+				failAll(err)
 				return
 			}
 		}
@@ -299,19 +308,21 @@ func (l *Log) writeGroup(batch []*commitReq) {
 		var rollbackErr error
 		if createdSeg {
 			rollbackErr = errors.Join(f.Close(), l.root.Remove(newSegName))
+			if rollbackErr == nil && l.opts.SyncMode == SyncAlways {
+				rollbackErr = l.syncDir(l.dir)
+			}
 		} else {
 			rollbackErr = f.Truncate(prevSize)
-			if rollbackErr == nil {
-				_, rollbackErr = f.Seek(prevSize, io.SeekStart)
+			if rollbackErr == nil && l.opts.SyncMode == SyncAlways {
+				l.syncCalls.Add(1)
+				rollbackErr = l.syncF(f)
 			}
 		}
 		if rollbackErr != nil {
-			if !createdSeg && l.activeFile != nil {
-				_ = l.activeFile.Close()
-				l.activeFile = nil
-				l.activeSize = 0
-			}
-			failAll(errors.Join(ErrCommitUncertain, err, rollbackErr))
+			// No receipt is issued. Do not reuse sequences, rotate, or compact
+			// around bytes whose final state is unknown; Open revalidates them.
+			l.rollbackErr = errors.Join(ErrCommitUncertain, err, rollbackErr)
+			failAll(l.rollbackErr)
 			return
 		}
 		failAll(err)

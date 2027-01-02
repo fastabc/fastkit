@@ -111,26 +111,36 @@ func (l *Log) TruncateBefore(minKeepSeq uint64) (int, error) {
 	if l.activeFile != nil {
 		limit-- // keep the currently open active tail segment
 	}
-	if limit <= 0 {
-		return 0, nil
+	n := 0
+	for n < limit && l.segments[n].LastSeq < minKeepSeq {
+		n++
 	}
+	return l.removePrefixLocked(n)
+}
+
+// removePrefixLocked records each successful unlink even if a later one fails.
+// Keeping the first surviving segment and its successors allows safe retries.
+func (l *Log) removePrefixLocked(n int) (int, error) {
+	var unlinkErr error
 	removed := 0
-	for removed < limit && l.segments[removed].LastSeq < minKeepSeq {
+	for removed < n {
 		if err := l.root.Remove(l.segments[removed].FileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return removed, err
+			unlinkErr = err
+			break
 		}
 		removed++
 	}
-	if removed == 0 {
-		return 0, nil
+	if removed > 0 {
+		l.segments = slices.Delete(l.segments, 0, removed)
+		l.dirSynced = false
 	}
-	l.segments = append(l.segments[:0], l.segments[removed:]...)
-	if l.opts.SyncMode == SyncAlways {
+	if !l.dirSynced && l.opts.SyncMode == SyncAlways {
 		if err := l.syncDir(l.dir); err != nil {
-			return removed, errors.Join(ErrCommitUncertain, err)
+			return removed, errors.Join(unlinkErr, ErrCommitUncertain, err)
 		}
+		l.dirSynced = true
 	}
-	return removed, nil
+	return removed, unlinkErr
 }
 
 // Reset removes all segments and starts future appends at nextSeq (or
@@ -147,36 +157,21 @@ func (l *Log) Reset(nextSeq uint64) error {
 	}
 	defer l.ioMu.Unlock()
 
-	var errs []error
 	if l.activeFile != nil {
-		if err := l.activeFile.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		err := l.activeFile.Close()
 		l.activeFile = nil
 		l.activeSize = 0
-	}
-	for _, seg := range l.segments {
-		if err := l.root.Remove(seg.FileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, err)
+		if err != nil {
+			return err
 		}
 	}
-	l.segments = nil
-	l.dirSynced = false
+	if _, err := l.removePrefixLocked(len(l.segments)); err != nil {
+		return err
+	}
 	if nextSeq > 0 {
-		l.nextSeq = nextSeq
-		if nextSeq > 1 {
-			l.lastSeq = nextSeq - 1
-		} else {
-			l.lastSeq = 0
-		}
-	} else {
-		l.nextSeq = l.lastSeq + 1
+		l.lastSeq = nextSeq - 1
 	}
+	l.nextSeq = l.lastSeq + 1
 	l.lastSeqAtomic.Store(l.lastSeq)
-	if l.opts.SyncMode == SyncAlways {
-		if err := l.syncDir(l.dir); err != nil {
-			errs = append(errs, errors.Join(ErrCommitUncertain, err))
-		}
-	}
-	return errors.Join(errs...)
+	return nil
 }

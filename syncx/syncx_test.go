@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -93,57 +92,43 @@ func TestGateContextCancellation(t *testing.T) {
 }
 
 func TestSingleflightIndependentCancelAndDedup(t *testing.T) {
-	var sf Singleflight[string, int]
-	var runs atomic.Int32
-	started := make(chan struct{})
-	release := make(chan struct{})
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	var v2 int
-	var shared2 bool
-	var err1, err2 error
-
-	go func() {
-		defer wg.Done()
-		ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel1()
-		_, _, err1 = sf.Do(ctx1, "k", func(ctx context.Context) (int, error) {
-			if runs.Add(1) == 1 {
+	synctest.Test(t, func(t *testing.T) {
+		var g Singleflight[string, int]
+		first, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		started, finish := make(chan struct{}), make(chan struct{})
+		firstErr := make(chan error, 1)
+		go func() {
+			_, _, err := g.Do(first, "k", func(ctx context.Context) (int, error) {
 				close(started)
+				select {
+				case <-finish:
+					return 42, nil
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			})
+			firstErr <- err
+		}()
+		<-started
+		secondDone := make(chan struct{})
+		go func() {
+			defer close(secondDone)
+			v, shared, err := g.Do(t.Context(), "k", func(context.Context) (int, error) {
+				t.Error("second waiter started duplicate work")
+				return 99, nil
+			})
+			if v != 42 || !shared || err != nil {
+				t.Errorf("second waiter: %d/%t/%v", v, shared, err)
 			}
-			select {
-			case <-release:
-				return 42, nil
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			}
-		})
-	}()
-
-	<-started
-	go func() {
-		defer wg.Done()
-		v2, shared2, err2 = sf.Do(context.Background(), "k", func(ctx context.Context) (int, error) {
-			runs.Add(1)
-			return 99, nil
-		})
-	}()
-	time.Sleep(15 * time.Millisecond)
-	time.Sleep(40 * time.Millisecond)
-	close(release)
-	wg.Wait()
-
-	if !errors.Is(err1, context.DeadlineExceeded) {
-		t.Fatalf("waiter1 err = %v, want DeadlineExceeded", err1)
-	}
-	if err2 != nil || v2 != 42 || !shared2 {
-		t.Fatalf("waiter2 = (%d, %v, %v), want (42, true, nil)", v2, shared2, err2)
-	}
-	if runs.Load() != 1 {
-		t.Fatalf("runs = %d, want 1", runs.Load())
-	}
+		}()
+		synctest.Wait() // The second waiter has actually joined the first call.
+		if err := <-firstErr; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("first waiter: %v", err)
+		}
+		close(finish)
+		<-secondDone
+	})
 }
 
 func TestSingleflightRecoversPanic(t *testing.T) {

@@ -188,17 +188,15 @@ func FileKeyRingOf(kr KeyRing) (*FileKeyRing, bool) {
 			return nil, false
 		}
 		if fkr, ok := kr.(*FileKeyRing); ok {
-			return fkr, true
+			return fkr, fkr != nil
 		}
 		u, ok := kr.(KeyRingUnwrapper)
 		if !ok {
 			return nil, false
 		}
-		next := u.Unwrap()
-		if next == kr {
-			return nil, false
-		}
-		kr = next
+		// Interface values can wrap slices, maps, or structs with
+		// non-comparable fields. The depth budget already bounds cycles.
+		kr = u.Unwrap()
 	}
 	return nil, false
 }

@@ -91,6 +91,7 @@ func readHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
 		return 0, false
 	}
 	var buffersKB, cachedKB, freeKB uint64
+	var hasFree, hasBuffers, hasCached bool
 	for i := 0; i < n; {
 		end := i
 		for end < n && buf[end] != '\n' {
@@ -102,11 +103,11 @@ func readHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
 			return kb * 1024, true
 		}
 		if kb, ok := parseMeminfoKeyKB(line, "MemFree:"); ok {
-			freeKB = kb
+			freeKB, hasFree = kb, true
 		} else if kb, ok := parseMeminfoKeyKB(line, "Buffers:"); ok {
-			buffersKB = kb
+			buffersKB, hasBuffers = kb, true
 		} else if kb, ok := parseMeminfoKeyKB(line, "Cached:"); ok {
-			cachedKB = kb
+			cachedKB, hasCached = kb, true
 		}
 	}
 	const maxKB = math.MaxUint64 / 1024
@@ -114,5 +115,6 @@ func readHostMemAvailableZeroAlloc(meminfoPath string) (uint64, bool) {
 		return 0, false
 	}
 	sum := freeKB + buffersKB + cachedKB
-	return sum * 1024, sum > 0
+	// Zero is a valid exhaustion signal when the complete fallback is present.
+	return sum * 1024, sum > 0 || hasFree && hasBuffers && hasCached
 }

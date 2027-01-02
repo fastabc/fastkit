@@ -268,11 +268,20 @@ func (p *writePipeline) executeBatch(batch []*writeReq) []*writeReq {
 		totalBytes += int64(len(payload))
 	}
 
-	if _, _, err := s.log.AppendBatch(context.Background(), records); err != nil {
+	if first, _, err := s.log.AppendBatch(context.Background(), records); err != nil {
 		if errors.Is(err, wal.ErrCommitUncertain) {
 			s.walUncertain.Store(true)
-			s.CommitBatch(sb, true)
 			wrapped := errors.Join(objstore.ErrCommitUncertain, err)
+			if first == 0 {
+				s.Lock()
+				s.haltForRecoveryLocked()
+				s.Unlock()
+				for _, r := range batch {
+					r.done <- memengine.BatchResult{Err: wrapped}
+				}
+				return nil
+			}
+			s.CommitBatch(sb, true)
 			for i, r := range batch {
 				if sb.Results[i].HasMutation {
 					r.done <- memengine.BatchResult{Err: wrapped}

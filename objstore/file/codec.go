@@ -71,7 +71,7 @@ func encodeMutation(mut memengine.Mutation) ([]byte, error) {
 				Labels:    o.Labels,
 				Lease:     o.Lease,
 			}
-			if len(o.Data) > math.MaxUint32 {
+			if uint64(len(o.Data)) > math.MaxUint32 {
 				return nil, errors.New("objstore/file: object payload too large")
 			}
 			payloadBytes += 4 + int64(len(o.Data))
@@ -81,10 +81,14 @@ func encodeMutation(mut memengine.Mutation) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(metaJSON) > math.MaxUint32 {
+	if uint64(len(metaJSON)) > math.MaxUint32 {
 		return nil, errors.New("objstore/file: mutation metadata too large")
 	}
-	buf := make([]byte, 0, 8+int64(len(metaJSON))+payloadBytes)
+	size := 8 + int64(len(metaJSON)) + payloadBytes
+	if size > math.MaxInt {
+		return nil, errors.New("objstore/file: mutation exceeds addressable size")
+	}
+	buf := make([]byte, 0, size)
 	buf = append(buf, mutationMagic[:]...)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(metaJSON)))
 	buf = append(buf, metaJSON...)
@@ -100,7 +104,7 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 		return memengine.Mutation{}, errors.New("invalid binary mutation magic")
 	}
 	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if 8+metaLen > len(raw) {
+	if metaLen < 0 || metaLen > len(raw)-8 {
 		return memengine.Mutation{}, errors.New("truncated binary mutation metadata")
 	}
 	var meta binaryMutationMeta
@@ -133,35 +137,10 @@ func decodeMutation(raw []byte) (memengine.Mutation, error) {
 		}
 		leaseIDs[lease.ID] = struct{}{}
 	}
-	off := 8 + metaLen
-	if len(meta.PutObjects) > 0 {
-		mut.PutObjects = make([]objstore.Object, len(meta.PutObjects))
-		for i, hdr := range meta.PutObjects {
-			if off+4 > len(raw) {
-				return memengine.Mutation{}, errors.New("truncated binary mutation object length")
-			}
-			dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
-			off += 4
-			if off+dLen > len(raw) {
-				return memengine.Mutation{}, errors.New("truncated binary mutation object data")
-			}
-			var data []byte
-			if dLen > 0 {
-				data = append([]byte(nil), raw[off:off+dLen]...)
-			}
-			off += dLen
-			mut.PutObjects[i] = objstore.Object{
-				Key:       hdr.Key,
-				Revision:  hdr.Revision,
-				UpdatedAt: hdr.UpdatedAt,
-				Data:      data,
-				Labels:    hdr.Labels,
-				Lease:     hdr.Lease,
-			}
-		}
-	}
-	if off != len(raw) {
-		return memengine.Mutation{}, fmt.Errorf("trailing %d bytes in binary mutation", len(raw)-off)
+	var err error
+	mut.PutObjects, err = decodeObjectPayloads(raw[8+metaLen:], meta.PutObjects, "mutation")
+	if err != nil {
+		return memengine.Mutation{}, err
 	}
 	return mut, nil
 }
@@ -185,7 +164,7 @@ func encodeSnapshot(snap memengine.Snapshot, maxBytes int64) ([]byte, error) {
 				Labels:    o.Labels,
 				Lease:     o.Lease,
 			}
-			if len(o.Data) > math.MaxUint32 {
+			if uint64(len(o.Data)) > math.MaxUint32 {
 				return nil, errors.New("objstore/file: snapshot object payload too large")
 			}
 			payloadBytes += 4 + int64(len(o.Data))
@@ -195,10 +174,13 @@ func encodeSnapshot(snap memengine.Snapshot, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(metaJSON) > math.MaxUint32 {
+	if uint64(len(metaJSON)) > math.MaxUint32 {
 		return nil, errors.New("objstore/file: snapshot metadata too large")
 	}
 	size := 8 + int64(len(metaJSON)) + payloadBytes
+	if size > math.MaxInt {
+		return nil, errors.New("objstore/file: snapshot exceeds addressable size")
+	}
 	if size > maxBytes {
 		return nil, fmt.Errorf("objstore/file: checkpoint size %d exceeds MaxSnapshotBytes %d", size, maxBytes)
 	}
@@ -218,7 +200,7 @@ func decodeSnapshot(raw []byte) (memengine.Snapshot, error) {
 		return memengine.Snapshot{}, errors.New("invalid binary snapshot magic")
 	}
 	metaLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if 8+metaLen > len(raw) {
+	if metaLen < 0 || metaLen > len(raw)-8 {
 		return memengine.Snapshot{}, errors.New("truncated binary snapshot metadata")
 	}
 	var meta binarySnapshotMeta
@@ -235,35 +217,36 @@ func decodeSnapshot(raw []byte) (memengine.Snapshot, error) {
 		Leases:               meta.Leases,
 		ObjectLeases:         meta.ObjectLeases,
 	}
-	off := 8 + metaLen
-	if len(meta.Objects) > 0 {
-		snap.Objects = make([]objstore.Object, len(meta.Objects))
-		for i, hdr := range meta.Objects {
-			if off+4 > len(raw) {
-				return memengine.Snapshot{}, errors.New("truncated binary snapshot object length")
-			}
-			dLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
-			off += 4
-			if off+dLen > len(raw) {
-				return memengine.Snapshot{}, errors.New("truncated binary snapshot object data")
-			}
-			var data []byte
-			if dLen > 0 {
-				data = append([]byte(nil), raw[off:off+dLen]...)
-			}
-			off += dLen
-			snap.Objects[i] = objstore.Object{
-				Key:       hdr.Key,
-				Revision:  hdr.Revision,
-				UpdatedAt: hdr.UpdatedAt,
-				Data:      data,
-				Labels:    hdr.Labels,
-				Lease:     hdr.Lease,
-			}
-		}
-	}
-	if off != len(raw) {
-		return memengine.Snapshot{}, fmt.Errorf("trailing %d bytes in binary snapshot", len(raw)-off)
+	var err error
+	snap.Objects, err = decodeObjectPayloads(raw[8+metaLen:], meta.Objects, "snapshot")
+	if err != nil {
+		return memengine.Snapshot{}, err
 	}
 	return snap, nil
+}
+
+// decodeObjectPayloads validates bounded lengths before slicing and detaches each
+// payload from the input buffer. Mutations and snapshots use the same framing.
+func decodeObjectPayloads(raw []byte, headers []objectHeader, kind string) ([]objstore.Object, error) {
+	var objs []objstore.Object
+	if len(headers) > 0 {
+		objs = make([]objstore.Object, len(headers))
+	}
+	for i, hdr := range headers {
+		if len(raw) < 4 {
+			return nil, fmt.Errorf("truncated binary %s object length", kind)
+		}
+		n := int(binary.BigEndian.Uint32(raw[:4]))
+		raw = raw[4:]
+		if n < 0 || n > len(raw) {
+			return nil, fmt.Errorf("truncated binary %s object data", kind)
+		}
+		objs[i] = objstore.Object{Key: hdr.Key, Revision: hdr.Revision, UpdatedAt: hdr.UpdatedAt,
+			Data: append([]byte(nil), raw[:n]...), Labels: hdr.Labels, Lease: hdr.Lease}
+		raw = raw[n:]
+	}
+	if len(raw) != 0 {
+		return nil, fmt.Errorf("trailing %d bytes in binary %s", len(raw), kind)
+	}
+	return objs, nil
 }

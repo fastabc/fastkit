@@ -89,13 +89,36 @@ func sourceOrigin(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// Preserve the cause for errors.Is/As, but never format untrusted error text:
+// transports, response-body readers and archive entries can echo signed URLs.
+type sourceFailure struct {
+	summary string
+	cause   error
+}
+
+func (e sourceFailure) Error() string { return e.summary }
+func (e sourceFailure) Unwrap() error { return e.cause }
+
+type sourceHTTPStatus int
+
+func (s sourceHTTPStatus) Error() string { return fmt.Sprintf("HTTP %d", s) }
+
+var errUnconditional304 = errors.New("unexpected HTTP 304 for unconditional request")
+
 func sourceError(op, raw string, err error) error {
-	// net/http wraps transport failures with the full request URL.
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		err = ue.Err
+	summary := op + " " + sourceOrigin(raw)
+	var status sourceHTTPStatus
+	if errors.As(err, &status) {
+		summary += ": " + status.Error()
+	} else {
+		for _, known := range []error{context.Canceled, context.DeadlineExceeded, ErrSizeLimit, ErrUnsupportedFormat, errUnconditional304, errDatCorrupt, errMMDBCorrupt, io.ErrUnexpectedEOF} {
+			if errors.Is(err, known) {
+				summary += ": " + known.Error()
+				break
+			}
+		}
 	}
-	return fmt.Errorf("%s %s: %w", op, sourceOrigin(raw), err)
+	return sourceFailure{summary: summary, cause: err}
 }
 
 // ParseJSDelivrETagSize decodes the exact byte length from jsDelivr weak ETags
@@ -142,7 +165,7 @@ func ProbeURLSize(ctx context.Context, client *http.Client, targetURL string) (i
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, "", sourceHTTPStatus(resp.StatusCode)
 	}
 	if resp.ContentLength > 0 {
 		return resp.ContentLength, "content-length", nil
@@ -263,7 +286,7 @@ func streamURLToWriter(ctx context.Context, client *http.Client, rawURL string, 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, sourceHTTPStatus(resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
 		return 0, fmt.Errorf("%w: remote content-length %d > %d", ErrSizeLimit, resp.ContentLength, maxBytes)
@@ -509,12 +532,12 @@ func (u *updater) downloadPayload(ctx context.Context, rawURL, licenseKey string
 
 	if resp.StatusCode == http.StatusNotModified {
 		if req.Header.Get("If-None-Match") == "" && req.Header.Get("If-Modified-Since") == "" {
-			return nil, "", "", false, errors.New("unexpected HTTP 304 for unconditional request")
+			return nil, "", "", false, errUnconditional304
 		}
 		return nil, u.etag, u.lastModified, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", false, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, "", "", false, sourceHTTPStatus(resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
 		return nil, "", "", false, fmt.Errorf("%w: remote content-length %d > %d", ErrSizeLimit, resp.ContentLength, limit)

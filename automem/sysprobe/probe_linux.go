@@ -41,9 +41,11 @@ func isRAMBackedDir(dir string) bool {
 		return false
 	}
 	var st unix.Statfs_t
-	for cur := filepath.Clean(dir); cur != "" && cur != "."; {
+	for cur := filepath.Clean(dir); ; {
 		if err := unix.Statfs(cur, &st); err == nil {
-			magic := uint64(st.Type)
+			// Linux filesystem magic numbers are 32-bit, including on systems
+			// where statfs.Type sign-extends the high bit (ramfs).
+			magic := uint32(st.Type)
 			return magic == linuxTmpfsMagic || magic == linuxRamfsMagic
 		}
 		parent := filepath.Dir(cur)

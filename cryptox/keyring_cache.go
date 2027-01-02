@@ -26,6 +26,7 @@ type CachedKeyRing struct {
 
 	mu           sync.RWMutex
 	closed       bool
+	epoch        uint64 // invalidation barrier for in-flight fills
 	activeID     string
 	activeExpiry time.Time
 	keys         map[string]cachedKeyEntry
@@ -60,13 +61,15 @@ func (c *CachedKeyRing) Unwrap() KeyRing {
 	return c.inner
 }
 
-// Invalidate zeroizes and drops all cached entries so the next call reloads.
+// Invalidate clears cached entries; reads already in flight may complete but
+// cannot refill the invalidated cache. Subsequent calls reload from inner.
 func (c *CachedKeyRing) Invalidate() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.epoch++
 	c.clearCacheLocked()
 }
 
@@ -117,6 +120,7 @@ func (c *CachedKeyRing) Active(ctx context.Context) (string, [32]byte, error) {
 			return id, k, nil
 		}
 	}
+	epoch := c.epoch
 	c.mu.RUnlock()
 
 	id, key, err := c.inner.Active(ctx)
@@ -128,6 +132,10 @@ func (c *CachedKeyRing) Active(ctx context.Context) (string, [32]byte, error) {
 		c.mu.Unlock()
 		clear(key[:])
 		return "", [32]byte{}, ErrKeyRingClosed
+	}
+	if epoch != c.epoch {
+		c.mu.Unlock()
+		return id, key, nil // result is for this caller only
 	}
 	exp := c.now().Add(c.ttl)
 	if len(c.keys) >= maxCachedKeyEntries {
@@ -162,6 +170,7 @@ func (c *CachedKeyRing) Lookup(ctx context.Context, keyID string) ([32]byte, err
 		c.mu.RUnlock()
 		return k, nil
 	}
+	epoch := c.epoch
 	c.mu.RUnlock()
 
 	key, err := c.inner.Lookup(ctx, keyID)
@@ -173,6 +182,10 @@ func (c *CachedKeyRing) Lookup(ctx context.Context, keyID string) ([32]byte, err
 		c.mu.Unlock()
 		clear(key[:])
 		return [32]byte{}, ErrKeyRingClosed
+	}
+	if epoch != c.epoch {
+		c.mu.Unlock()
+		return key, nil // do not refill a generation invalidated during I/O
 	}
 	if len(c.keys) >= maxCachedKeyEntries {
 		c.clearCacheLocked()

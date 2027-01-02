@@ -1,5 +1,15 @@
 # FastKit changelog
 
+## v0.5.0
+
+This minor release adds root SDK APIs while keeping the Go floor and module boundaries unchanged.
+
+- **Root SDK** (Go 1.25.0; no external requirements): `buildinfo.CollectComponents` and `FormatShortVersion` expose build diagnostics; `cryptox.OpenOrInitFileKeyRing` supports explicit initial provisioning; `daemon.ReadCredentialOrEnv` selects a protected credential file or an explicitly named environment variable. Credential-file failure does not silently fall back to the environment.
+- **WAL and object stores**: reject sequence exhaustion before writing; keep segment metadata consistent after partial deletion. In `SyncAlways` mode, rollback syncs the truncated segment or removed segment’s directory. If rollback cannot establish a durable state, reject further mutations until the log or file store is reopened. File, bbolt and etcd now validate frame lengths without integer overflow on 32-bit targets.
+- **Key material and process diagnostics**: reject an empty file-keyring directory rather than using the working directory, and prevent a read begun before cache invalidation from filling the new cache with stale keys. Build diagnostics handle Go pseudo-versions and tab-separated module requirements. Memory probes preserve zero readings and saturate separately sampled cgroup counters instead of reporting full usage.
+- **Geo and network helpers**: canceled Geo refreshes no longer wait behind another refresh. Ordinary updater errors do not print a signed source URL and still support `errors.Is` / `errors.As`. Prefix coalescing normalizes a single prefix; connection unwrapping no longer requires comparable connection values.
+- **Module versions**: root `v0.5.0`; optional SDKs `automem/sysprobe/v0.5.0`, `geo/v0.5.0`, `objstore/bbolt/v0.5.0`, `objstore/etcd/v0.5.0` and `observe/otel/v0.5.0`. All five retain Go 1.26.0 and are versioned independently after the root.
+
 ## v0.4.0
 
 - **Root SDK** (Go 1.25.0, no external requirements): introduce `observe` (bounded pure metric registry), `observe/prom` (Prometheus exposition), `observe/trace` (W3C propagation), and `systemd` / `systemd/daemon` (explicit unit, independent managed directories, readiness/watchdog). Add `jsonx.StrictObject` for common strict object decoding; retain established root API signatures.

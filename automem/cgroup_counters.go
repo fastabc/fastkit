@@ -49,8 +49,10 @@ func readCgroupWorkingSetZeroAlloc(usageFile, statFile, inactiveKey string) (wor
 	if statFile == "" || inactiveKey == "" {
 		return usage, usage, true
 	}
-	if inactive, hasStat := readCgroupStatKeyZeroAlloc(statFile, inactiveKey); hasStat && usage > inactive {
-		return usage - inactive, usage, true
+	if inactive, hasStat := readCgroupStatKeyZeroAlloc(statFile, inactiveKey); hasStat {
+		// Counters are sampled separately; reclaimable pages may meet or exceed
+		// the earlier usage sample. Working set saturates at zero, not full usage.
+		return usage - min(usage, inactive), usage, true
 	}
 	return usage, usage, true
 }
