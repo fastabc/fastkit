@@ -17,6 +17,32 @@ const DefaultMaxCredentialBytes = 1 << 20
 // configured as an absolute directory in the current process environment.
 var ErrCredentialsUnavailable = errors.New("daemon: CREDENTIALS_DIRECTORY is not configured")
 
+// ErrEmptyCredential reports that a credential file contained only whitespace.
+var ErrEmptyCredential = errors.New("daemon: empty credential")
+
+// ReadCredentialOrEnv loads a secret from a systemd LoadCredential file (when
+// credName is non-empty, trimming whitespace and clearing the temporary buffer)
+// or falls back to the environment variable named by envName.
+// Empty credential files fail closed with ErrEmptyCredential.
+func ReadCredentialOrEnv(credName, envName string, maxBytes int64) (string, error) {
+	if name := strings.TrimSpace(credName); name != "" {
+		raw, err := ReadCredential(name, maxBytes)
+		if err != nil {
+			return "", err
+		}
+		val := strings.TrimSpace(string(raw))
+		clear(raw)
+		if val == "" {
+			return "", fmt.Errorf("%w %q", ErrEmptyCredential, name)
+		}
+		return val, nil
+	}
+	if env := strings.TrimSpace(envName); env != "" {
+		return os.Getenv(env), nil
+	}
+	return "", nil
+}
+
 // CredentialPath joins a single credential name to the absolute
 // CREDENTIALS_DIRECTORY on any platform. It does not check file existence,
 // permissions or symlinks. The caller is responsible for opening the file.
