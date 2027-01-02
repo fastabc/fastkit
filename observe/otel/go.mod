@@ -3,7 +3,7 @@ module github.com/fastabc/fastkit/observe/otel
 go 1.26.0
 
 require (
-	github.com/fastabc/fastkit v0.4.0
+	github.com/fastabc/fastkit v0.5.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0

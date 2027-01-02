@@ -3,7 +3,7 @@ module github.com/fastabc/fastkit/objstore/etcd
 go 1.26.0
 
 require (
-	github.com/fastabc/fastkit v0.4.0
+	github.com/fastabc/fastkit v0.5.0
 	go.etcd.io/etcd/api/v3 v3.7.5
 	go.etcd.io/etcd/client/v3 v3.7.5
 )
